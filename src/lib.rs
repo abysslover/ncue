@@ -5,6 +5,7 @@ pub mod procfs;
 pub mod server;
 pub mod ssh;
 pub mod tui;
+pub mod x11_gui;
 
 use crate::gpu::GpuInfo;
 use crate::json::Json;

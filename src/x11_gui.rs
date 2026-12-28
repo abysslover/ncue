@@ -1,0 +1,1451 @@
+use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::gpu::GpuCollector;
+use crate::gui::has_display;
+use crate::procfs::{self_rss_kib, ProcCollector};
+use crate::ssh::SshManager;
+use crate::DashboardSnapshot;
+
+const RTLD_LAZY: c_int = 1;
+
+extern "C" {
+    fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    fn dlclose(handle: *mut c_void) -> c_int;
+}
+
+type Display = c_void;
+type Window = c_ulong;
+type Drawable = c_ulong;
+type Pixmap = c_ulong;
+type GC = *mut c_void;
+type Atom = c_ulong;
+type Font = c_ulong;
+type KeySym = c_ulong;
+
+// X11 Event masks & types
+const KEY_PRESS_MASK: c_long = 1 << 0;
+const BUTTON_PRESS_MASK: c_long = 1 << 2;
+const EXPOSURE_MASK: c_long = 1 << 15;
+const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
+
+const KEY_PRESS: c_int = 2;
+const BUTTON_PRESS: c_int = 4;
+const EXPOSE: c_int = 12;
+const CONFIGURE_NOTIFY: c_int = 22;
+const CLIENT_MESSAGE: c_int = 33;
+
+// KeySyms
+const XK_ESCAPE: KeySym = 0xff1b;
+const XK_UP: KeySym = 0xff52;
+const XK_DOWN: KeySym = 0xff54;
+const XK_PAGE_UP: KeySym = 0xff55;
+const XK_PAGE_DOWN: KeySym = 0xff56;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XKeyEvent {
+    r#type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    window: Window,
+    root: Window,
+    subwindow: Window,
+    time: c_ulong,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    keycode: c_uint,
+    same_screen: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XButtonEvent {
+    r#type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    window: Window,
+    root: Window,
+    subwindow: Window,
+    time: c_ulong,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    button: c_uint,
+    same_screen: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XConfigureEvent {
+    r#type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    event: Window,
+    window: Window,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    border_width: c_int,
+    above: Window,
+    override_redirect: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XClientMessageEvent {
+    r#type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    window: Window,
+    message_type: Atom,
+    format: c_int,
+    data: [c_long; 5],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+union XEvent {
+    r#type: c_int,
+    xkey: XKeyEvent,
+    xbutton: XButtonEvent,
+    xconfigure: XConfigureEvent,
+    xclient: XClientMessageEvent,
+    pad: [c_long; 24],
+}
+
+type FnXOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut Display;
+type FnXCloseDisplay = unsafe extern "C" fn(*mut Display) -> c_int;
+type FnXDefaultScreen = unsafe extern "C" fn(*mut Display) -> c_int;
+type FnXRootWindow = unsafe extern "C" fn(*mut Display, c_int) -> Window;
+type FnXDefaultDepth = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
+type FnXCreateSimpleWindow = unsafe extern "C" fn(
+    *mut Display,
+    Window,
+    c_int,
+    c_int,
+    c_uint,
+    c_uint,
+    c_uint,
+    c_ulong,
+    c_ulong,
+) -> Window;
+type FnXDestroyWindow = unsafe extern "C" fn(*mut Display, Window) -> c_int;
+type FnXStoreName = unsafe extern "C" fn(*mut Display, Window, *const c_char) -> c_int;
+type FnXSelectInput = unsafe extern "C" fn(*mut Display, Window, c_long) -> c_int;
+type FnXMapWindow = unsafe extern "C" fn(*mut Display, Window) -> c_int;
+type FnXFlush = unsafe extern "C" fn(*mut Display) -> c_int;
+type FnXPending = unsafe extern "C" fn(*mut Display) -> c_int;
+type FnXNextEvent = unsafe extern "C" fn(*mut Display, *mut XEvent) -> c_int;
+type FnXInternAtom = unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> Atom;
+type FnXSetWMProtocols = unsafe extern "C" fn(*mut Display, Window, *mut Atom, c_int) -> c_int;
+type FnXCreateGC = unsafe extern "C" fn(*mut Display, Drawable, c_ulong, *mut c_void) -> GC;
+type FnXFreeGC = unsafe extern "C" fn(*mut Display, GC) -> c_int;
+type FnXCreatePixmap =
+    unsafe extern "C" fn(*mut Display, Drawable, c_uint, c_uint, c_uint) -> Pixmap;
+type FnXFreePixmap = unsafe extern "C" fn(*mut Display, Pixmap) -> c_int;
+type FnXCopyArea = unsafe extern "C" fn(
+    *mut Display,
+    Drawable,
+    Drawable,
+    GC,
+    c_int,
+    c_int,
+    c_uint,
+    c_uint,
+    c_int,
+    c_int,
+) -> c_int;
+type FnXSetForeground = unsafe extern "C" fn(*mut Display, GC, c_ulong) -> c_int;
+type FnXFillRectangle =
+    unsafe extern "C" fn(*mut Display, Drawable, GC, c_int, c_int, c_uint, c_uint) -> c_int;
+type FnXDrawRectangle =
+    unsafe extern "C" fn(*mut Display, Drawable, GC, c_int, c_int, c_uint, c_uint) -> c_int;
+type FnXDrawLine =
+    unsafe extern "C" fn(*mut Display, Drawable, GC, c_int, c_int, c_int, c_int) -> c_int;
+type FnXDrawString =
+    unsafe extern "C" fn(*mut Display, Drawable, GC, c_int, c_int, *const c_char, c_int) -> c_int;
+type FnXLoadFont = unsafe extern "C" fn(*mut Display, *const c_char) -> Font;
+type FnXUnloadFont = unsafe extern "C" fn(*mut Display, Font) -> c_int;
+type FnXSetFont = unsafe extern "C" fn(*mut Display, GC, Font) -> c_int;
+type FnXLookupKeysym = unsafe extern "C" fn(*mut XKeyEvent, c_int) -> KeySym;
+
+struct X11Lib {
+    handle: *mut c_void,
+    open_display: FnXOpenDisplay,
+    close_display: FnXCloseDisplay,
+    default_screen: FnXDefaultScreen,
+    root_window: FnXRootWindow,
+    default_depth: FnXDefaultDepth,
+    create_simple_window: FnXCreateSimpleWindow,
+    destroy_window: FnXDestroyWindow,
+    store_name: FnXStoreName,
+    select_input: FnXSelectInput,
+    map_window: FnXMapWindow,
+    flush: FnXFlush,
+    pending: FnXPending,
+    next_event: FnXNextEvent,
+    intern_atom: FnXInternAtom,
+    set_wm_protocols: FnXSetWMProtocols,
+    create_gc: FnXCreateGC,
+    free_gc: FnXFreeGC,
+    create_pixmap: FnXCreatePixmap,
+    free_pixmap: FnXFreePixmap,
+    copy_area: FnXCopyArea,
+    set_foreground: FnXSetForeground,
+    fill_rectangle: FnXFillRectangle,
+    draw_rectangle: FnXDrawRectangle,
+    draw_line: FnXDrawLine,
+    draw_string: FnXDrawString,
+    load_font: FnXLoadFont,
+    unload_font: FnXUnloadFont,
+    set_font: FnXSetFont,
+    lookup_keysym: FnXLookupKeysym,
+}
+
+impl Drop for X11Lib {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = dlclose(self.handle);
+            }
+        }
+    }
+}
+
+unsafe fn sym<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+    let p = dlsym(handle, name.as_ptr() as *const c_char);
+    if p.is_null() {
+        None
+    } else {
+        Some(std::mem::transmute_copy(&p))
+    }
+}
+
+impl X11Lib {
+    fn open() -> Option<Self> {
+        let mut handle = std::ptr::null_mut();
+        for name in [b"libX11.so.6\0".as_slice(), b"libX11.so\0".as_slice()] {
+            handle = unsafe { dlopen(name.as_ptr() as *const c_char, RTLD_LAZY) };
+            if !handle.is_null() {
+                break;
+            }
+        }
+        if handle.is_null() {
+            return None;
+        }
+        unsafe {
+            Some(Self {
+                handle,
+                open_display: sym(handle, b"XOpenDisplay\0")?,
+                close_display: sym(handle, b"XCloseDisplay\0")?,
+                default_screen: sym(handle, b"XDefaultScreen\0")?,
+                root_window: sym(handle, b"XRootWindow\0")?,
+                default_depth: sym(handle, b"XDefaultDepth\0")?,
+                create_simple_window: sym(handle, b"XCreateSimpleWindow\0")?,
+                destroy_window: sym(handle, b"XDestroyWindow\0")?,
+                store_name: sym(handle, b"XStoreName\0")?,
+                select_input: sym(handle, b"XSelectInput\0")?,
+                map_window: sym(handle, b"XMapWindow\0")?,
+                flush: sym(handle, b"XFlush\0")?,
+                pending: sym(handle, b"XPending\0")?,
+                next_event: sym(handle, b"XNextEvent\0")?,
+                intern_atom: sym(handle, b"XInternAtom\0")?,
+                set_wm_protocols: sym(handle, b"XSetWMProtocols\0")?,
+                create_gc: sym(handle, b"XCreateGC\0")?,
+                free_gc: sym(handle, b"XFreeGC\0")?,
+                create_pixmap: sym(handle, b"XCreatePixmap\0")?,
+                free_pixmap: sym(handle, b"XFreePixmap\0")?,
+                copy_area: sym(handle, b"XCopyArea\0")?,
+                set_foreground: sym(handle, b"XSetForeground\0")?,
+                fill_rectangle: sym(handle, b"XFillRectangle\0")?,
+                draw_rectangle: sym(handle, b"XDrawRectangle\0")?,
+                draw_line: sym(handle, b"XDrawLine\0")?,
+                draw_string: sym(handle, b"XDrawString\0")?,
+                load_font: sym(handle, b"XLoadFont\0")?,
+                unload_font: sym(handle, b"XUnloadFont\0")?,
+                set_font: sym(handle, b"XSetFont\0")?,
+                lookup_keysym: sym(handle, b"XLookupKeysym\0")?,
+            })
+        }
+    }
+}
+
+// Theme palette (24-bit TrueColor 0xRRGGBB)
+const BG: c_ulong = 0x0b0f14;
+const PANEL: c_ulong = 0x121821;
+const PANEL2: c_ulong = 0x171f2b;
+const BORDER: c_ulong = 0x253244;
+const TEXT: c_ulong = 0xe6edf5;
+const MUTED: c_ulong = 0x8b9bb0;
+const ACCENT: c_ulong = 0x38bdf8;
+const ACCENT_BG: c_ulong = 0x10293d;
+const OK: c_ulong = 0x22c55e;
+const OK_BG: c_ulong = 0x0f291c;
+const WARN: c_ulong = 0xf59e0b;
+const HOT: c_ulong = 0xef4444;
+const GPU: c_ulong = 0xa855f7;
+const GPU_TEXT: c_ulong = 0xd8b4fe;
+const CACHED: c_ulong = 0x2563eb;
+const TRACK: c_ulong = 0x1a2330;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewTab {
+    Local,
+    Ssh,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortBy {
+    Mem,
+    Cpu,
+    Gpu,
+    Pid,
+}
+
+#[derive(Clone)]
+enum HitAction {
+    Tab(ViewTab),
+    Sort(SortBy),
+    ProbeAll,
+    ProbeOne(String),
+    TogglePause,
+    OpenWeb,
+    SelectGroup(String),
+    ClearFilter,
+    SelectNode(usize),
+    SelectNodeAndOpen(usize),
+}
+
+struct HitRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    action: HitAction,
+}
+
+struct Canvas<'a> {
+    x11: &'a X11Lib,
+    dpy: *mut Display,
+    buf: Drawable,
+    gc: GC,
+    font_reg: Font,
+    font_bold: Font,
+    font_big: Font,
+    hits: Vec<HitRect>,
+}
+
+impl<'a> Canvas<'a> {
+    fn fill(&self, x: i32, y: i32, w: i32, h: i32, color: c_ulong) {
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        unsafe {
+            (self.x11.set_foreground)(self.dpy, self.gc, color);
+            (self.x11.fill_rectangle)(self.dpy, self.buf, self.gc, x, y, w as c_uint, h as c_uint);
+        }
+    }
+
+    fn stroke(&self, x: i32, y: i32, w: i32, h: i32, color: c_ulong) {
+        if w <= 1 || h <= 1 {
+            return;
+        }
+        unsafe {
+            (self.x11.set_foreground)(self.dpy, self.gc, color);
+            (self.x11.draw_rectangle)(
+                self.dpy,
+                self.buf,
+                self.gc,
+                x,
+                y,
+                (w - 1) as c_uint,
+                (h - 1) as c_uint,
+            );
+        }
+    }
+
+    fn hline(&self, x1: i32, x2: i32, y: i32, color: c_ulong) {
+        unsafe {
+            (self.x11.set_foreground)(self.dpy, self.gc, color);
+            (self.x11.draw_line)(self.dpy, self.buf, self.gc, x1, y, x2, y);
+        }
+    }
+
+    fn text(&self, x: i32, y: i32, s: &str, color: c_ulong, font: Font) {
+        if s.is_empty() {
+            return;
+        }
+        // XDrawString renders single-byte ASCII/Latin-1 cleanly; replace non-ASCII safely
+        let ascii: Vec<u8> = s
+            .bytes()
+            .map(|b| if (0x20..0x7f).contains(&b) { b } else { b'?' })
+            .collect();
+        unsafe {
+            (self.x11.set_font)(self.dpy, self.gc, font);
+            (self.x11.set_foreground)(self.dpy, self.gc, color);
+            (self.x11.draw_string)(
+                self.dpy,
+                self.buf,
+                self.gc,
+                x,
+                y,
+                ascii.as_ptr() as *const c_char,
+                ascii.len() as c_int,
+            );
+        }
+    }
+
+    fn text_trunc(&self, x: i32, y: i32, s: &str, max_px: i32, char_w: i32, color: c_ulong, font: Font) {
+        if max_px <= char_w {
+            return;
+        }
+        let max_chars = (max_px / char_w) as usize;
+        let clean: String = s
+            .chars()
+            .map(|c| if c.is_ascii() && !c.is_control() { c } else { '?' })
+            .collect();
+        if clean.len() <= max_chars {
+            self.text(x, y, &clean, color, font);
+        } else if max_chars > 2 {
+            let cut = format!("{}..", &clean[..max_chars - 2]);
+            self.text(x, y, &cut, color, font);
+        } else {
+            self.text(x, y, &clean[..max_chars], color, font);
+        }
+    }
+
+    fn button(&mut self, x: i32, y: i32, w: i32, h: i32, label: &str, active: bool, action: HitAction) {
+        let bg = if active { ACCENT } else { PANEL2 };
+        let fg = if active { 0x04131c } else { TEXT };
+        let brd = if active { ACCENT } else { BORDER };
+        self.fill(x, y, w, h, bg);
+        self.stroke(x, y, w, h, brd);
+        let tw = (label.len() as i32) * 8;
+        let tx = x + ((w - tw) / 2).max(4);
+        self.text(tx, y + h - 7, label, fg, self.font_bold);
+        self.hits.push(HitRect { x, y, w, h, action });
+    }
+
+    fn bar(&self, x: i32, y: i32, w: i32, h: i32, pct: f64, fill_color: c_ulong) {
+        self.fill(x, y, w, h, TRACK);
+        let fw = ((pct.clamp(0.0, 100.0) / 100.0) * w as f64).round() as i32;
+        if fw > 0 {
+            self.fill(x, y, fw.min(w), h, fill_color);
+        }
+    }
+
+    fn panel(&self, x: i32, y: i32, w: i32, h: i32, title: &str, right_label: &str) {
+        self.fill(x, y, w, h, PANEL);
+        self.stroke(x, y, w, h, BORDER);
+        self.text(x + 12, y + 20, title, MUTED, self.font_bold);
+        if !right_label.is_empty() {
+            let rw = (right_label.len() as i32) * 8;
+            self.text(x + w - rw - 12, y + 20, right_label, MUTED, self.font_reg);
+        }
+    }
+}
+
+struct UiState {
+    tab: ViewTab,
+    sort: SortBy,
+    paused: bool,
+    group_filter: Option<String>,
+    proc_scroll: usize,
+    node_selected: usize,
+    node_scroll: usize,
+}
+
+pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<(), String> {
+    if !has_display() {
+        return Err("no X11 DISPLAY available".to_string());
+    }
+    let x11 = X11Lib::open().ok_or("failed to load libX11.so.6")?;
+    let dpy = unsafe { (x11.open_display)(std::ptr::null()) };
+    if dpy.is_null() {
+        return Err("XOpenDisplay failed".to_string());
+    }
+
+    let screen = unsafe { (x11.default_screen)(dpy) };
+    let root = unsafe { (x11.root_window)(dpy, screen) };
+    let depth = unsafe { (x11.default_depth)(dpy, screen) };
+
+    let mut win_w: i32 = 1320;
+    let mut win_h: i32 = 820;
+
+    let win = unsafe {
+        (x11.create_simple_window)(
+            dpy,
+            root,
+            60,
+            40,
+            win_w as c_uint,
+            win_h as c_uint,
+            0,
+            BG,
+            BG,
+        )
+    };
+    let title = CString::new("ncue — Node + CUE").unwrap();
+    unsafe {
+        (x11.store_name)(dpy, win, title.as_ptr());
+        (x11.select_input)(
+            dpy,
+            win,
+            EXPOSURE_MASK | KEY_PRESS_MASK | BUTTON_PRESS_MASK | STRUCTURE_NOTIFY_MASK,
+        );
+    }
+
+    let wm_delete_name = CString::new("WM_DELETE_WINDOW").unwrap();
+    let mut wm_delete = unsafe { (x11.intern_atom)(dpy, wm_delete_name.as_ptr(), 0) };
+    unsafe {
+        (x11.set_wm_protocols)(dpy, win, &mut wm_delete, 1);
+        (x11.map_window)(dpy, win);
+        (x11.flush)(dpy);
+    }
+
+    let gc = unsafe { (x11.create_gc)(dpy, win, 0, std::ptr::null_mut()) };
+    let font_reg = load_first_font(&x11, dpy, &["8x13", "7x14", "fixed"]);
+    let font_bold = load_first_font(&x11, dpy, &["8x13bold", "7x14bold", "8x13", "fixed"]);
+    let font_big = load_first_font(&x11, dpy, &["10x20", "9x15bold", "8x13bold", "fixed"]);
+
+    let mut backbuf = unsafe {
+        (x11.create_pixmap)(dpy, win, win_w as c_uint, win_h as c_uint, depth as c_uint)
+    };
+
+    // Prime collectors & immediately start background SSH node probing
+    let mut proc = ProcCollector::new();
+    let mut gpu = GpuCollector::new();
+    proc.prime();
+    ssh_mgr.probe_all_async();
+    thread::sleep(Duration::from_millis(90));
+    let (init_gpus, init_gpu_pids) = gpu.sample();
+    let init_local = proc.sample(&init_gpu_pids);
+    let init_snap = DashboardSnapshot {
+        timestamp_ms: now_ms(),
+        interval_ms,
+        self_rss_kib: self_rss_kib(),
+        local: init_local,
+        gpus: init_gpus,
+        nodes: ssh_mgr.snapshot_list(),
+    };
+
+    let shared_snap = Arc::new(Mutex::new(init_snap));
+    let dirty = Arc::new(AtomicBool::new(true));
+    let paused_flag = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    // Background telemetry sampler (never blocks X11 UI thread)
+    let sampler_snap = Arc::clone(&shared_snap);
+    let sampler_dirty = Arc::clone(&dirty);
+    let sampler_paused = Arc::clone(&paused_flag);
+    let sampler_stop = Arc::clone(&stop_flag);
+    let sampler_ssh = Arc::clone(&ssh_mgr);
+    let sampler_handle = thread::Builder::new()
+        .name("ncue-gui-poll".into())
+        .stack_size(512 * 1024)
+        .spawn(move || {
+            let mut last_disc = Instant::now();
+            let mut last_active_probe = Instant::now();
+            while !sampler_stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(interval_ms));
+                if sampler_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if sampler_paused.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if last_disc.elapsed() >= Duration::from_secs(5) {
+                    sampler_ssh.refresh_discovery();
+                    last_disc = Instant::now();
+                }
+                if last_active_probe.elapsed() >= Duration::from_secs(12) {
+                    sampler_ssh.probe_active_async();
+                    last_active_probe = Instant::now();
+                }
+                let (gpus, gpu_pids) = gpu.sample();
+                let local = proc.sample(&gpu_pids);
+                let next = DashboardSnapshot {
+                    timestamp_ms: now_ms(),
+                    interval_ms,
+                    self_rss_kib: self_rss_kib(),
+                    local,
+                    gpus,
+                    nodes: sampler_ssh.snapshot_list(),
+                };
+                *sampler_snap.lock().unwrap() = next;
+                sampler_dirty.store(true, Ordering::Release);
+            }
+        })
+        .map_err(|e| format!("failed to spawn sampler: {e}"))?;
+
+    let mut ui = UiState {
+        tab: ViewTab::Local,
+        sort: SortBy::Mem,
+        paused: false,
+        group_filter: None,
+        proc_scroll: 0,
+        node_selected: 0,
+        node_scroll: 0,
+    };
+    let mut hits: Vec<HitRect> = Vec::new();
+    let mut running = true;
+    let mut ev = XEvent { pad: [0; 24] };
+
+    while running {
+        while unsafe { (x11.pending)(dpy) } > 0 {
+            unsafe {
+                (x11.next_event)(dpy, &mut ev);
+            }
+            let ev_type = unsafe { ev.r#type };
+            match ev_type {
+                EXPOSE => {
+                    dirty.store(true, Ordering::Release);
+                }
+                CONFIGURE_NOTIFY => {
+                    let cfg = unsafe { ev.xconfigure };
+                    let nw = cfg.width.max(760);
+                    let nh = cfg.height.max(480);
+                    if nw != win_w || nh != win_h {
+                        win_w = nw;
+                        win_h = nh;
+                        unsafe {
+                            (x11.free_pixmap)(dpy, backbuf);
+                            backbuf = (x11.create_pixmap)(
+                                dpy,
+                                win,
+                                win_w as c_uint,
+                                win_h as c_uint,
+                                depth as c_uint,
+                            );
+                        }
+                        dirty.store(true, Ordering::Release);
+                    }
+                }
+                CLIENT_MESSAGE => {
+                    let cm = unsafe { ev.xclient };
+                    if cm.data[0] as Atom == wm_delete {
+                        running = false;
+                    }
+                }
+                KEY_PRESS => {
+                    let mut ke = unsafe { ev.xkey };
+                    let ks = unsafe { (x11.lookup_keysym)(&mut ke, 0) };
+                    match ks {
+                        0x71 | 0x51 => running = false, // q / Q
+                        0x31 => ui.tab = ViewTab::Local,
+                        0x32 => ui.tab = ViewTab::Ssh,
+                        0x6d | 0x4d => {
+                            ui.sort = SortBy::Mem;
+                            ui.proc_scroll = 0;
+                        }
+                        0x63 | 0x43 => {
+                            ui.sort = SortBy::Cpu;
+                            ui.proc_scroll = 0;
+                        }
+                        0x67 | 0x47 => {
+                            ui.sort = SortBy::Gpu;
+                            ui.proc_scroll = 0;
+                        }
+                        0x70 | 0x50 => {
+                            ui.sort = SortBy::Pid;
+                            ui.proc_scroll = 0;
+                        }
+                        0x73 | 0x53 => {
+                            ssh_mgr.refresh_discovery();
+                            ssh_mgr.probe_all_async();
+                        }
+                        0x20 => {
+                            ui.paused = !ui.paused;
+                            paused_flag.store(ui.paused, Ordering::Relaxed);
+                        }
+                        0x77 | 0x57 => launch_web_companion(),
+                        XK_ESCAPE => {
+                            ui.group_filter = None;
+                            ui.proc_scroll = 0;
+                        }
+                        XK_UP => match ui.tab {
+                            ViewTab::Local => ui.proc_scroll = ui.proc_scroll.saturating_sub(1),
+                            ViewTab::Ssh => ui.node_selected = ui.node_selected.saturating_sub(1),
+                        },
+                        XK_DOWN => match ui.tab {
+                            ViewTab::Local => ui.proc_scroll = ui.proc_scroll.saturating_add(1),
+                            ViewTab::Ssh => ui.node_selected = ui.node_selected.saturating_add(1),
+                        },
+                        XK_PAGE_UP => ui.proc_scroll = ui.proc_scroll.saturating_sub(10),
+                        XK_PAGE_DOWN => ui.proc_scroll = ui.proc_scroll.saturating_add(10),
+                        _ => {}
+                    }
+                    dirty.store(true, Ordering::Release);
+                }
+                BUTTON_PRESS => {
+                    let be = unsafe { ev.xbutton };
+                    match be.button {
+                        1 => {
+                            for h in &hits {
+                                if be.x >= h.x
+                                    && be.x <= h.x + h.w
+                                    && be.y >= h.y
+                                    && be.y <= h.y + h.h
+                                {
+                                    match &h.action {
+                                        HitAction::Tab(t) => ui.tab = *t,
+                                        HitAction::Sort(s) => {
+                                            ui.sort = *s;
+                                            ui.proc_scroll = 0;
+                                        }
+                                        HitAction::ProbeAll => {
+                                            ssh_mgr.refresh_discovery();
+                                            ssh_mgr.probe_all_async();
+                                        }
+                                        HitAction::ProbeOne(alias) => {
+                                            ssh_mgr.probe_one_async(alias);
+                                        }
+                                        HitAction::TogglePause => {
+                                            ui.paused = !ui.paused;
+                                            paused_flag.store(ui.paused, Ordering::Relaxed);
+                                        }
+                                        HitAction::OpenWeb => launch_web_companion(),
+                                        HitAction::SelectGroup(name) => {
+                                            if ui.group_filter.as_deref() == Some(name.as_str()) {
+                                                ui.group_filter = None;
+                                            } else {
+                                                ui.group_filter = Some(name.clone());
+                                            }
+                                            ui.proc_scroll = 0;
+                                        }
+                                        HitAction::ClearFilter => {
+                                            ui.group_filter = None;
+                                            ui.proc_scroll = 0;
+                                        }
+                                        HitAction::SelectNode(idx) => {
+                                            ui.node_selected = *idx;
+                                        }
+                                        HitAction::SelectNodeAndOpen(idx) => {
+                                            ui.node_selected = *idx;
+                                            ui.tab = ViewTab::Ssh;
+                                        }
+                                    }
+                                    dirty.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                        }
+                        4 => {
+                            // Mouse wheel up
+                            if ui.tab == ViewTab::Local {
+                                ui.proc_scroll = ui.proc_scroll.saturating_sub(3);
+                            } else {
+                                ui.node_selected = ui.node_selected.saturating_sub(1);
+                            }
+                            dirty.store(true, Ordering::Release);
+                        }
+                        5 => {
+                            // Mouse wheel down
+                            if ui.tab == ViewTab::Local {
+                                ui.proc_scroll = ui.proc_scroll.saturating_add(3);
+                            } else {
+                                ui.node_selected = ui.node_selected.saturating_add(1);
+                            }
+                            dirty.store(true, Ordering::Release);
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if dirty.swap(false, Ordering::Acquire) {
+            let snap = shared_snap.lock().unwrap();
+            let mut canvas = Canvas {
+                x11: &x11,
+                dpy,
+                buf: backbuf,
+                gc,
+                font_reg,
+                font_bold,
+                font_big,
+                hits: Vec::with_capacity(64),
+            };
+            render_frame(&mut canvas, win_w, win_h, &snap, &mut ui);
+            hits = canvas.hits;
+            drop(snap);
+
+            unsafe {
+                (x11.copy_area)(
+                    dpy,
+                    backbuf,
+                    win,
+                    gc,
+                    0,
+                    0,
+                    win_w as c_uint,
+                    win_h as c_uint,
+                    0,
+                    0,
+                );
+                (x11.flush)(dpy);
+            }
+        }
+
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    stop_flag.store(true, Ordering::Relaxed);
+    unsafe {
+        if font_reg != 0 {
+            let _ = (x11.unload_font)(dpy, font_reg);
+        }
+        if font_bold != 0 && font_bold != font_reg {
+            let _ = (x11.unload_font)(dpy, font_bold);
+        }
+        if font_big != 0 && font_big != font_bold && font_big != font_reg {
+            let _ = (x11.unload_font)(dpy, font_big);
+        }
+        (x11.free_pixmap)(dpy, backbuf);
+        (x11.free_gc)(dpy, gc);
+        (x11.destroy_window)(dpy, win);
+        (x11.close_display)(dpy);
+    }
+    let _ = sampler_handle.join();
+    Ok(())
+}
+
+fn load_first_font(x11: &X11Lib, dpy: *mut Display, names: &[&str]) -> Font {
+    for &n in names {
+        if let Ok(c) = CString::new(n) {
+            let f = unsafe { (x11.load_font)(dpy, c.as_ptr()) };
+            if f != 0 {
+                return f;
+            }
+        }
+    }
+    0
+}
+
+fn launch_web_companion() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe)
+            .arg("--web")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+    }
+}
+
+fn render_frame(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui: &mut UiState) {
+    c.fill(0, 0, w, h, BG);
+
+    // Top Header Bar (44px)
+    c.fill(0, 0, w, 44, PANEL);
+    c.hline(0, w, 44, BORDER);
+
+    // Live dot
+    c.fill(14, 17, 10, 10, if ui.paused { WARN } else { OK });
+    c.text(32, 27, "ncue", TEXT, c.font_bold);
+
+    let l = &snap.local;
+    let host_info = format!(
+        "{}  up {}  load {:.2} {:.2} {:.2}",
+        l.hostname,
+        fmt_uptime(l.uptime_sec),
+        l.load_1,
+        l.load_5,
+        l.load_15
+    );
+    c.text_trunc(76, 27, &host_info, w - 580, 8, MUTED, c.font_reg);
+
+    // Self RSS badge
+    let rss_lbl = format!("ncue {:.2}M", snap.self_rss_kib as f64 / 1024.0);
+    let rss_w = (rss_lbl.len() as i32) * 8 + 14;
+    let mut rx = w - 12;
+
+    // Right-aligned action buttons
+    rx -= 58;
+    c.button(rx, 10, 58, 24, "WEB", false, HitAction::OpenWeb);
+    rx -= 72;
+    c.button(
+        rx,
+        10,
+        66,
+        24,
+        if ui.paused { "RESUME" } else { "PAUSE" },
+        ui.paused,
+        HitAction::TogglePause,
+    );
+    rx -= 90;
+    c.button(rx, 10, 84, 24, "PROBE SSH", false, HitAction::ProbeAll);
+
+    // View Tabs
+    let online_cnt = snap.nodes.iter().filter(|n| n.status == "online").count();
+    let ssh_lbl = format!("SSH {}/{}", online_cnt, snap.nodes.len());
+    let ssh_w = (ssh_lbl.len() as i32) * 8 + 16;
+    rx -= ssh_w + 10;
+    c.button(rx, 10, ssh_w, 24, &ssh_lbl, ui.tab == ViewTab::Ssh, HitAction::Tab(ViewTab::Ssh));
+    rx -= 70;
+    c.button(rx, 10, 64, 24, "LOCAL", ui.tab == ViewTab::Local, HitAction::Tab(ViewTab::Local));
+
+    // Draw self RSS pill to the left of tabs if space allows
+    let pill_x = rx - rss_w - 10;
+    if pill_x > 360 {
+        c.fill(pill_x, 11, rss_w, 22, OK_BG);
+        c.stroke(pill_x, 11, rss_w, 22, 0x1e4d32);
+        c.text(pill_x + 7, 26, &rss_lbl, 0x86efac, c.font_reg);
+    }
+
+    match ui.tab {
+        ViewTab::Local => render_local(c, w, h, snap, ui),
+        ViewTab::Ssh => render_ssh_view(c, w, h, snap, ui),
+    }
+}
+
+fn render_local(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui: &mut UiState) {
+    let pad = 12;
+    let gap = 10;
+    let l = &snap.local;
+
+    // 1) KPI Row (y = 54, height = 136)
+    let kpi_y = 54;
+    let kpi_h = 136;
+    let inner_w = w - pad * 2 - gap * 2;
+    let mem_w = (inner_w * 30) / 100;
+    let cpu_w = (inner_w * 30) / 100;
+    let gpu_w = inner_w - mem_w - cpu_w;
+
+    // -- MEMORY Card --
+    let mx = pad;
+    let mem_pct = if l.mem.total_kib > 0 {
+        (l.mem.used_kib as f64 / l.mem.total_kib as f64) * 100.0
+    } else {
+        0.0
+    };
+    let avail_lbl = format!("avail {}", fmt_kib(l.mem.available_kib));
+    c.panel(mx, kpi_y, mem_w, kpi_h, "MEMORY (RAM / SWAP)", &avail_lbl);
+    c.text(
+        mx + 12,
+        kpi_y + 54,
+        &format!("{mem_pct:4.1}%"),
+        pct_color(mem_pct),
+        c.font_big,
+    );
+    let abs_lbl = format!("{} / {}", fmt_kib(l.mem.used_kib), fmt_kib(l.mem.total_kib));
+    c.text(mx + mem_w - (abs_lbl.len() as i32) * 8 - 12, kpi_y + 52, &abs_lbl, TEXT, c.font_bold);
+
+    // Segmented RAM bar (used + cached)
+    let bar_w = mem_w - 24;
+    c.fill(mx + 12, kpi_y + 66, bar_w, 12, TRACK);
+    let used_px = ((mem_pct.clamp(0.0, 100.0) / 100.0) * bar_w as f64).round() as i32;
+    let cache_pct = if l.mem.total_kib > 0 {
+        ((l.mem.cached_kib + l.mem.buffers_kib) as f64 / l.mem.total_kib as f64) * 100.0
+    } else {
+        0.0
+    };
+    let cache_px = ((cache_pct.clamp(0.0, 100.0) / 100.0) * bar_w as f64)
+        .round()
+        .min((bar_w - used_px).max(0) as f64) as i32;
+    c.fill(mx + 12, kpi_y + 66, used_px, 12, pct_color(mem_pct));
+    if cache_px > 0 {
+        c.fill(mx + 12 + used_px, kpi_y + 66, cache_px, 12, CACHED);
+    }
+
+    let swap_lbl = format!(
+        "Swap: {} / {}",
+        fmt_kib(l.mem.swap_used_kib),
+        fmt_kib(l.mem.swap_total_kib)
+    );
+    c.text(mx + 12, kpi_y + 98, &swap_lbl, MUTED, c.font_reg);
+    if let Some(top) = l.command_groups.first() {
+        let hog = format!("Top cmd: {} ({}, x{})", top.name, fmt_kib(top.rss_kib), top.count);
+        c.text_trunc(mx + 12, kpi_y + 118, &hog, mem_w - 24, 8, ACCENT, c.font_bold);
+    }
+
+    // -- CPU Card --
+    let cx = mx + mem_w + gap;
+    let cores_lbl = format!("{} cores", l.cpu_cores_pct.len());
+    c.panel(cx, kpi_y, cpu_w, kpi_h, "CPU (TOP)", &cores_lbl);
+    c.text(
+        cx + 12,
+        kpi_y + 54,
+        &format!("{:4.1}%", l.cpu_total_pct),
+        pct_color(l.cpu_total_pct),
+        c.font_big,
+    );
+    let task_lbl = format!("{} tasks ({} run)", l.proc_total, l.proc_running);
+    c.text(
+        cx + cpu_w - (task_lbl.len() as i32) * 8 - 12,
+        kpi_y + 52,
+        &task_lbl,
+        MUTED,
+        c.font_reg,
+    );
+
+    // Per-core live vertical bar graph
+    let n_cores = l.cpu_cores_pct.len().max(1);
+    let chart_x = cx + 12;
+    let chart_y = kpi_y + 66;
+    let chart_w = cpu_w - 24;
+    let chart_h = 54;
+    c.fill(chart_x, chart_y, chart_w, chart_h, BG);
+    c.stroke(chart_x, chart_y, chart_w, chart_h, 0x1b2432);
+    let slot = ((chart_w - 4) / n_cores as i32).max(3);
+    let bw = (slot - 2).max(2);
+    for (i, &pct) in l.cpu_cores_pct.iter().enumerate() {
+        let bx = chart_x + 2 + (i as i32) * slot;
+        if bx + bw > chart_x + chart_w - 2 {
+            break;
+        }
+        let bh = (((pct.clamp(0.0, 100.0) / 100.0) * (chart_h - 6) as f64).round() as i32).max(2);
+        c.fill(bx, chart_y + chart_h - 3 - bh, bw, bh, pct_color(pct));
+    }
+
+    // -- GPU Card --
+    let gx = cx + cpu_w + gap;
+    let gpu_hdr = if snap.gpus.is_empty() {
+        "none".to_string()
+    } else {
+        format!("{} GPU", snap.gpus.len())
+    };
+    c.panel(gx, kpi_y, gpu_w, kpi_h, "GPU (GPUSTAT)", &gpu_hdr);
+    if snap.gpus.is_empty() {
+        c.text(gx + 12, kpi_y + 58, "No NVIDIA GPU detected", MUTED, c.font_reg);
+    } else {
+        let mut gy = kpi_y + 38;
+        for g in snap.gpus.iter().take(2) {
+            let vram_pct = if g.mem_total_mib > 0 {
+                (g.mem_used_mib as f64 / g.mem_total_mib as f64) * 100.0
+            } else {
+                0.0
+            };
+            let title = format!("GPU{} {}", g.index, g.name);
+            c.text_trunc(gx + 12, gy, &title, gpu_w - 190, 8, TEXT, c.font_bold);
+            let right = format!("{}%  {}C  {:.0}/{:.0}W", g.util_pct, g.temp_c, g.power_w, g.power_limit_w);
+            c.text(gx + gpu_w - (right.len() as i32) * 8 - 12, gy, &right, GPU_TEXT, c.font_bold);
+
+            c.bar(gx + 12, gy + 8, gpu_w - 24, 10, vram_pct, GPU);
+            let vram_lbl = format!(
+                "VRAM {}/{} MiB ({:.0}%){}",
+                g.mem_used_mib,
+                g.mem_total_mib,
+                vram_pct,
+                g.fan_pct.map(|f| format!("  FAN {f}%")).unwrap_or_default()
+            );
+            c.text(gx + 12, gy + 32, &vram_lbl, MUTED, c.font_reg);
+
+            if !g.processes.is_empty() {
+                let mut plist = String::new();
+                for p in g.processes.iter().take(4) {
+                    if !plist.is_empty() {
+                        plist.push_str("  ");
+                    }
+                    plist.push_str(&format!("{}:{}({}M)", p.pid, p.comm, p.mem_mib));
+                }
+                c.text_trunc(gx + 12, gy + 49, &plist, gpu_w - 24, 8, GPU_TEXT, c.font_reg);
+            }
+            gy += 58;
+        }
+    }
+
+    // 2) Main Split Area (y = 200 .. h - 60)
+    let split_y = kpi_y + kpi_h + gap;
+    let footer_h = 46;
+    let split_h = (h - split_y - footer_h - pad - gap).max(160);
+    let left_w = ((w - pad * 2 - gap) * 35) / 100;
+    let right_w = w - pad * 2 - gap - left_w;
+
+    // -- Left Panel: TOP MEMORY COMMANDS --
+    let lx = pad;
+    let grp_hint = match &ui.group_filter {
+        Some(f) => format!("filter: {f} [Esc]"),
+        None => "click to filter".to_string(),
+    };
+    c.panel(lx, split_y, left_w, split_h, "TOP MEMORY COMMANDS", &grp_hint);
+
+    let max_grp_rss = l.command_groups.first().map(|g| g.rss_kib).unwrap_or(1).max(1);
+    let row_h = 34;
+    let max_grp_rows = ((split_h - 36) / row_h).max(1) as usize;
+    let mut ry = split_y + 30;
+    for g in l.command_groups.iter().take(max_grp_rows) {
+        let is_sel = ui.group_filter.as_deref() == Some(g.name.as_str());
+        c.fill(lx + 8, ry, left_w - 16, row_h - 4, if is_sel { ACCENT_BG } else { BG });
+        c.stroke(lx + 8, ry, left_w - 16, row_h - 4, if is_sel { ACCENT } else { 0x1b2432 });
+
+        let name_lbl = format!("{} (x{})", g.name, g.count);
+        let right_lbl = if g.gpu_mem_mib > 0 {
+            format!("{} {:.1}%  C:{:.0}% G:{}M", fmt_kib(g.rss_kib), g.mem_pct, g.cpu_pct, g.gpu_mem_mib)
+        } else {
+            format!("{} {:.1}%  CPU {:.0}%", fmt_kib(g.rss_kib), g.mem_pct, g.cpu_pct)
+        };
+        let rw = (right_lbl.len() as i32) * 8;
+        c.text_trunc(lx + 14, ry + 15, &name_lbl, left_w - rw - 36, 8, TEXT, c.font_bold);
+        c.text(lx + left_w - rw - 14, ry + 15, &right_lbl, if g.gpu_mem_mib > 0 { GPU_TEXT } else { ACCENT }, c.font_reg);
+
+        let bar_pct = (g.rss_kib as f64 / max_grp_rss as f64) * 100.0;
+        c.bar(lx + 14, ry + 22, left_w - 28, 4, bar_pct, if is_sel { OK } else { ACCENT });
+
+        c.hits.push(HitRect {
+            x: lx + 8,
+            y: ry,
+            w: left_w - 16,
+            h: row_h - 4,
+            action: HitAction::SelectGroup(g.name.clone()),
+        });
+        ry += row_h;
+    }
+
+    // -- Right Panel: PROCESSES --
+    let rx = lx + left_w + gap;
+    c.panel(rx, split_y, right_w, split_h, "PROCESSES (TOP + GPUSTAT)", "");
+
+    // Sort buttons in process panel header
+    let mut bx = rx + right_w - 10;
+    for (s, lbl) in [(SortBy::Pid, "PID"), (SortBy::Gpu, "GPU"), (SortBy::Cpu, "CPU"), (SortBy::Mem, "MEM")] {
+        bx -= 48;
+        c.button(bx, split_y + 5, 44, 20, lbl, ui.sort == s, HitAction::Sort(s));
+    }
+    if ui.group_filter.is_some() {
+        bx -= 66;
+        c.button(bx, split_y + 5, 60, 20, "CLEAR", false, HitAction::ClearFilter);
+    }
+
+    // Filter & sort processes
+    let mut procs: Vec<_> = l
+        .processes
+        .iter()
+        .filter(|p| {
+            ui.group_filter
+                .as_deref()
+                .map(|f| p.comm == f)
+                .unwrap_or(true)
+        })
+        .collect();
+    match ui.sort {
+        SortBy::Mem => procs.sort_by(|a, b| b.rss_kib.cmp(&a.rss_kib)),
+        SortBy::Cpu => procs.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct).then_with(|| b.rss_kib.cmp(&a.rss_kib))),
+        SortBy::Gpu => procs.sort_by(|a, b| b.gpu_mem_mib.cmp(&a.gpu_mem_mib).then_with(|| b.rss_kib.cmp(&a.rss_kib))),
+        SortBy::Pid => procs.sort_by_key(|p| p.pid),
+    }
+
+    let hdr_y = split_y + 44;
+    c.text(rx + 12, hdr_y, "    PID USER       RSS   MEM%  SWAP   CPU%    GPU THR COMMAND", MUTED, c.font_bold);
+    c.hline(rx + 8, rx + right_w - 8, hdr_y + 6, BORDER);
+
+    let p_row_h = 20;
+    let visible_rows = ((split_h - 60) / p_row_h).max(1) as usize;
+    let max_scroll = procs.len().saturating_sub(visible_rows);
+    if ui.proc_scroll > max_scroll {
+        ui.proc_scroll = max_scroll;
+    }
+
+    let mut py = hdr_y + 22;
+    for (idx, p) in procs.iter().skip(ui.proc_scroll).take(visible_rows).enumerate() {
+        if idx % 2 == 1 {
+            c.fill(rx + 8, py - 14, right_w - 16, p_row_h, 0x0f151d);
+        }
+        let gpu_s = if p.gpu_mem_mib > 0 {
+            format!("{:>5}M", p.gpu_mem_mib)
+        } else {
+            "     -".to_string()
+        };
+        let swap_s = if p.swap_kib > 0 {
+            format!("{:>5}", fmt_kib(p.swap_kib))
+        } else {
+            "    -".to_string()
+        };
+        let prefix = format!(
+            "{:>7} {:<8} {:>6} {:>5.1}% {} {:>5.1}% {} {:>3} ",
+            p.pid,
+            trunc_ascii(&p.user, 8),
+            fmt_kib(p.rss_kib),
+            p.mem_pct,
+            swap_s,
+            p.cpu_pct,
+            gpu_s,
+            p.threads.min(999)
+        );
+        let row_clr = if p.gpu_mem_mib > 0 {
+            GPU_TEXT
+        } else if p.mem_pct >= 10.0 || p.cpu_pct >= 80.0 {
+            0xfca5a5
+        } else if p.mem_pct >= 4.0 || p.cpu_pct >= 25.0 {
+            0xfcd34d
+        } else {
+            TEXT
+        };
+        c.text(rx + 12, py, &prefix, row_clr, c.font_reg);
+        let cmd_x = rx + 12 + (prefix.len() as i32) * 8;
+        c.text_trunc(cmd_x, py, &p.cmdline, rx + right_w - cmd_x - 10, 8, MUTED, c.font_reg);
+        py += p_row_h;
+    }
+
+    // 3) Bottom SSH Summary Bar
+    let fy = h - footer_h - pad;
+    c.fill(pad, fy, w - pad * 2, footer_h, PANEL);
+    c.stroke(pad, fy, w - pad * 2, footer_h, BORDER);
+    c.text(pad + 12, fy + 28, "SSH NODES:", MUTED, c.font_bold);
+
+    let mut nx = pad + 104;
+    if snap.nodes.is_empty() {
+        c.text(nx, fy + 28, "none found (~/.ssh/config or active ssh)", MUTED, c.font_reg);
+    } else {
+        for (i, n) in snap.nodes.iter().enumerate() {
+            let dot_clr = status_color(&n.status);
+            let txt = if n.status == "online" {
+                let g = n.gpus.first().map(|g| format!(" G:{}%", g.util_pct)).unwrap_or_default();
+                format!("{} C:{:.0}% M:{}{}", n.alias, n.cpu_pct, fmt_kib(n.mem_used_kib), g)
+            } else if n.active_sessions > 0 {
+                format!("{} [SSHx{}] {}", n.alias, n.active_sessions, n.status)
+            } else {
+                format!("{} ({})", n.alias, n.status)
+            };
+            let pw = (txt.len() as i32) * 8 + 26;
+            if nx + pw > w - pad - 12 {
+                break;
+            }
+            c.fill(nx, fy + 9, pw, 28, PANEL2);
+            c.stroke(nx, fy + 9, pw, 28, if n.active_sessions > 0 { OK } else { BORDER });
+            c.fill(nx + 8, fy + 19, 8, 8, dot_clr);
+            c.text(nx + 20, fy + 27, &txt, TEXT, c.font_reg);
+            c.hits.push(HitRect {
+                x: nx,
+                y: fy + 9,
+                w: pw,
+                h: 28,
+                action: HitAction::SelectNodeAndOpen(i),
+            });
+            nx += pw + 8;
+        }
+    }
+}
+
+fn render_ssh_view(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui: &mut UiState) {
+    let pad = 12;
+    let gap = 10;
+    let y = 54;
+    let vh = (h - y - pad).max(200);
+    let left_w = ((w - pad * 2 - gap) * 46) / 100;
+    let right_w = w - pad * 2 - gap - left_w;
+
+    // Left: All SSH Nodes list
+    let cnt_lbl = format!("{} hosts", snap.nodes.len());
+    c.panel(pad, y, left_w, vh, "DISCOVERED SSH NODES", &cnt_lbl);
+    c.text(pad + 12, y + 42, "ALIAS            ST      RTT   CPU%  MEMORY        GPU", MUTED, c.font_bold);
+    c.hline(pad + 8, pad + left_w - 8, y + 48, BORDER);
+
+    if !snap.nodes.is_empty() && ui.node_selected >= snap.nodes.len() {
+        ui.node_selected = snap.nodes.len() - 1;
+    }
+    let row_h = 26;
+    let visible = ((vh - 60) / row_h).max(1) as usize;
+    if ui.node_selected < ui.node_scroll {
+        ui.node_scroll = ui.node_selected;
+    } else if ui.node_selected >= ui.node_scroll + visible {
+        ui.node_scroll = ui.node_selected + 1 - visible;
+    }
+
+    let mut ny = y + 54;
+    for (idx, n) in snap.nodes.iter().enumerate().skip(ui.node_scroll).take(visible) {
+        let sel = idx == ui.node_selected;
+        c.fill(pad + 8, ny, left_w - 16, row_h - 2, if sel { ACCENT_BG } else if idx % 2 == 1 { 0x0f151d } else { PANEL });
+        if sel {
+            c.stroke(pad + 8, ny, left_w - 16, row_h - 2, ACCENT);
+        }
+        c.fill(pad + 14, ny + 8, 8, 8, status_color(&n.status));
+
+        let rtt = if n.latency_ms > 0 { format!("{:>4}ms", n.latency_ms) } else { "     -".to_string() };
+        let mem = if n.mem_total_kib > 0 {
+            format!("{}/{}", fmt_kib(n.mem_used_kib), fmt_kib(n.mem_total_kib))
+        } else {
+            "-".to_string()
+        };
+        let gpu = n
+            .gpus
+            .first()
+            .map(|g| format!("{}% {}M", g.util_pct, g.mem_used_mib))
+            .unwrap_or_else(|| "-".to_string());
+        let line = format!(
+            "{:<14} {:<7} {} {:>5.1}%  {:<13} {}",
+            trunc_ascii(&n.alias, 14),
+            trunc_ascii(&n.status, 7),
+            rtt,
+            n.cpu_pct,
+            trunc_ascii(&mem, 13),
+            gpu
+        );
+        c.text_trunc(pad + 26, ny + 17, &line, left_w - 38, 8, TEXT, c.font_reg);
+        c.hits.push(HitRect {
+            x: pad + 8,
+            y: ny,
+            w: left_w - 16,
+            h: row_h - 2,
+            action: HitAction::SelectNode(idx),
+        });
+        ny += row_h;
+    }
+
+    // Right: Selected Remote Node Detail
+    let rx = pad + left_w + gap;
+    if let Some(node) = snap.nodes.get(ui.node_selected) {
+        let title = format!("NODE INSPECTOR: {}", node.alias);
+        c.panel(rx, y, right_w, vh, &title, &node.status);
+        c.button(
+            rx + right_w - 98,
+            y + 5,
+            88,
+            22,
+            "RE-PROBE",
+            false,
+            HitAction::ProbeOne(node.alias.clone()),
+        );
+
+        let meta = format!(
+            "target: {}   host: {}   sessions: {}   load: {:.2}   up: {}",
+            node.target,
+            if node.hostname.is_empty() { "-" } else { &node.hostname },
+            node.active_sessions,
+            node.load_1,
+            fmt_uptime(node.uptime_sec)
+        );
+        c.text_trunc(rx + 12, y + 44, &meta, right_w - 24, 8, MUTED, c.font_reg);
+
+        if let Some(ref err) = node.error {
+            c.fill(rx + 12, y + 54, right_w - 24, 28, 0x2c1215);
+            c.stroke(rx + 12, y + 54, right_w - 24, 28, 0x7f1d1d);
+            c.text_trunc(rx + 20, y + 73, &format!("Error: {err}"), right_w - 40, 8, 0xfecaca, c.font_reg);
+        }
+
+        let mem_pct = if node.mem_total_kib > 0 {
+            (node.mem_used_kib as f64 / node.mem_total_kib as f64) * 100.0
+        } else {
+            0.0
+        };
+        let ky = y + 92;
+        c.text(rx + 12, ky, &format!("CPU {:5.1}%", node.cpu_pct), pct_color(node.cpu_pct), c.font_big);
+        c.text(
+            rx + 160,
+            ky,
+            &format!("MEM {:5.1}% ({} / {})", mem_pct, fmt_kib(node.mem_used_kib), fmt_kib(node.mem_total_kib)),
+            pct_color(mem_pct),
+            c.font_bold,
+        );
+        c.bar(rx + 12, ky + 12, right_w - 24, 10, mem_pct, pct_color(mem_pct));
+
+        let mut gy = ky + 42;
+        if !node.gpus.is_empty() {
+            c.text(rx + 12, gy, "REMOTE GPUS", MUTED, c.font_bold);
+            gy += 18;
+            for g in node.gpus.iter().take(4) {
+                let vp = if g.mem_total_mib > 0 {
+                    (g.mem_used_mib as f64 / g.mem_total_mib as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let gl = format!(
+                    "GPU{} {}  {}%  VRAM {}/{}M ({:.0}%)  {}C  {:.0}/{:.0}W",
+                    g.index, g.name, g.util_pct, g.mem_used_mib, g.mem_total_mib, vp, g.temp_c, g.power_w, g.power_limit_w
+                );
+                c.text_trunc(rx + 12, gy, &gl, right_w - 24, 8, GPU_TEXT, c.font_reg);
+                c.bar(rx + 12, gy + 5, right_w - 24, 6, vp, GPU);
+                gy += 26;
+            }
+        }
+
+        gy += 10;
+        c.text(rx + 12, gy, "TOP MEMORY PROCESSES", MUTED, c.font_bold);
+        gy += 18;
+        c.text(rx + 12, gy, "    PID USER       RSS   CPU% COMMAND", MUTED, c.font_bold);
+        c.hline(rx + 8, rx + right_w - 8, gy + 5, BORDER);
+        gy += 20;
+
+        for p in &node.top_procs {
+            if gy > y + vh - 10 {
+                break;
+            }
+            let pl = format!(
+                "{:>7} {:<8} {:>6} {:>5.1}% {}",
+                p.pid,
+                trunc_ascii(&p.user, 8),
+                fmt_kib(p.rss_kib),
+                p.cpu_pct,
+                p.cmdline
+            );
+            c.text_trunc(rx + 12, gy, &pl, right_w - 24, 8, TEXT, c.font_reg);
+            gy += 20;
+        }
+    } else {
+        c.panel(rx, y, right_w, vh, "NODE INSPECTOR", "");
+        c.text(rx + 12, y + 54, "No SSH nodes discovered.", MUTED, c.font_reg);
+    }
+}
+
+fn pct_color(pct: f64) -> c_ulong {
+    if pct >= 85.0 {
+        HOT
+    } else if pct >= 60.0 {
+        WARN
+    } else if pct >= 30.0 {
+        ACCENT
+    } else {
+        OK
+    }
+}
+
+fn status_color(status: &str) -> c_ulong {
+    match status {
+        "online" => OK,
+        "probing" => WARN,
+        "offline" => HOT,
+        _ => MUTED,
+    }
+}
+
+fn trunc_ascii(s: &str, max: usize) -> String {
+    s.chars()
+        .take(max)
+        .map(|c| if c.is_ascii() && !c.is_control() { c } else { '?' })
+        .collect()
+}
+
+fn fmt_kib(kib: u64) -> String {
+    if kib >= 1024 * 1024 {
+        format!("{:.1}G", kib as f64 / (1024.0 * 1024.0))
+    } else if kib >= 1024 {
+        format!("{:.0}M", kib as f64 / 1024.0)
+    } else {
+        format!("{kib}K")
+    }
+}
+
+fn fmt_uptime(sec: u64) -> String {
+    let d = sec / 86400;
+    let h = (sec % 86400) / 3600;
+    let m = (sec % 3600) / 60;
+    if d > 0 {
+        format!("{d}d {h:02}h{m:02}m")
+    } else {
+        format!("{h:02}h{m:02}m")
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}

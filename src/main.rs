@@ -11,6 +11,7 @@ use ncue::procfs::{self_rss_kib, ProcCollector};
 use ncue::server::start_server;
 use ncue::ssh::SshManager;
 use ncue::tui::{self, SortBy};
+use ncue::x11_gui;
 use ncue::DashboardSnapshot;
 
 enum Mode {
@@ -35,22 +36,23 @@ struct Cli {
 fn print_help() {
     println!(
         "\
-ncue {} — Node + CUE (ultra-light top + gpustat + SSH multi-node dashboard)
+ncue {} — Node + CUE (ultra-light native X11 + Web top/gpustat/SSH dashboard)
 
 USAGE:
-  ncue                     Open standalone GUI dashboard window (default)
-  ncue --web [OPTIONS]     Serve web dashboard on HTTP/SSE and open in browser
+  ncue                     Open native X11 GUI dashboard directly (default, no browser)
+  ncue --web [OPTIONS]     Serve TypeScript web dashboard on HTTP/SSE and open in browser
   ncue --tui [OPTIONS]     Live terminal top + gpustat + SSH dashboard
   ncue --once [OPTIONS]    Print one terminal snapshot and exit
   ncue --json [OPTIONS]    Print one JSON snapshot and exit
 
 OPTIONS:
-  --port <N>               HTTP port (default: 0 ephemeral in GUI mode, 8792 in --web mode)
-  --bind <ADDR>            Bind address (default: 127.0.0.1)
+  --port <N>               HTTP port for --web mode (default: 8792)
+  --bind <ADDR>            Bind address for --web mode (default: 127.0.0.1)
   --interval <MS>          Refresh interval in ms (default: 1000, range: 250..10000)
   --nodes <H1,H2,...>      Extra SSH node aliases to monitor
   --ssh-config <PATH>      Custom SSH config path (default: ~/.ssh/config)
-  --probe-ssh              Probe all discovered SSH nodes immediately at startup
+  --no-probe-ssh           Skip automatic startup probing of idle ~/.ssh/config hosts
+  --probe-ssh              Probe all discovered SSH nodes immediately (default in GUI/Web)
   --no-open                Do not auto-open browser in --web mode
   -V, --version            Show version
   -h, --help               Show this help",
@@ -61,10 +63,10 @@ OPTIONS:
 fn parse_cli() -> Result<Cli, String> {
     let mut mode = Mode::Gui;
     let mut bind = "127.0.0.1".to_string();
-    let mut port: Option<u16> = None;
+    let mut port: u16 = 8792;
     let mut interval_ms: u64 = 1000;
     let mut no_open = false;
-    let mut probe_ssh = false;
+    let mut probe_ssh: Option<bool> = None;
     let mut ssh_config: Option<PathBuf> = None;
     let mut nodes: Vec<String> = Vec::new();
 
@@ -84,10 +86,11 @@ fn parse_cli() -> Result<Cli, String> {
             "--once" => mode = Mode::Once,
             "--json" => mode = Mode::Json,
             "--no-open" => no_open = true,
-            "--probe-ssh" => probe_ssh = true,
+            "--probe-ssh" => probe_ssh = Some(true),
+            "--no-probe-ssh" => probe_ssh = Some(false),
             "--port" => {
                 let v = args.next().ok_or("--port requires a value")?;
-                port = Some(v.parse().map_err(|_| format!("invalid --port: {v}"))?);
+                port = v.parse().map_err(|_| format!("invalid --port: {v}"))?;
             }
             "--bind" => {
                 bind = args.next().ok_or("--bind requires a value")?;
@@ -113,22 +116,16 @@ fn parse_cli() -> Result<Cli, String> {
         }
     }
 
-    let resolved_port = match port {
-        Some(p) => p,
-        None => match mode {
-            Mode::Gui => 0,
-            Mode::Web => 8792,
-            _ => 0,
-        },
-    };
+    // GUI/Web auto-probe all SSH nodes in background; one-shot CLI defaults to active SSH only
+    let resolved_probe = probe_ssh.unwrap_or(matches!(mode, Mode::Gui | Mode::Web));
 
     Ok(Cli {
         mode,
         bind,
-        port: resolved_port,
+        port,
         interval_ms: interval_ms.clamp(250, 10_000),
         no_open,
-        probe_ssh,
+        probe_ssh: resolved_probe,
         ssh_config,
         nodes,
     })
@@ -138,11 +135,7 @@ fn collect_once(interval_ms: u64, ssh_mgr: &SshManager, probe_ssh: bool) -> Dash
     let mut proc = ProcCollector::new();
     let mut gpu = GpuCollector::new();
     proc.prime();
-    if probe_ssh {
-        ssh_mgr.probe_blocking_targets(true);
-    } else {
-        ssh_mgr.probe_blocking_targets(false);
-    }
+    ssh_mgr.probe_blocking_targets(probe_ssh);
     thread::sleep(Duration::from_millis(120));
     let (gpus, gpu_pid_mem) = gpu.sample();
     let local = proc.sample(&gpu_pid_mem);
@@ -211,41 +204,11 @@ fn main() {
             }
         }
         Mode::Gui => {
-            if !gui::has_display() {
+            if let Err(e) = x11_gui::run_native_x11_gui(cli.interval_ms, Arc::clone(&ssh_mgr)) {
                 eprintln!(
-                    "ncue: no DISPLAY found; falling back to --tui (use --web --no-open for headless web mode)"
+                    "ncue: native X11 GUI unavailable ({e}); falling back to --tui (or use --web)"
                 );
                 tui::run_tui(cli.interval_ms, ssh_mgr, cli.probe_ssh);
-                return;
-            }
-            let srv = match start_server(
-                &cli.bind,
-                cli.port,
-                cli.interval_ms,
-                ssh_mgr,
-                cli.probe_ssh,
-                true,
-            ) {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!("ncue: {e}");
-                    std::process::exit(1);
-                }
-            };
-            match gui::open_gui_window(&srv.addr) {
-                Ok(launcher) => {
-                    println!(
-                        "ncue GUI opened via {launcher} -> {} (self RSS {:.2} MiB)",
-                        srv.addr,
-                        self_rss_kib() as f64 / 1024.0
-                    );
-                }
-                Err(e) => {
-                    eprintln!("ncue: could not launch GUI window ({e}); open {} manually", srv.addr);
-                }
-            }
-            while !srv.state.shutdown.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(250));
             }
         }
     }
