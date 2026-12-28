@@ -1,0 +1,194 @@
+import { renderClusterView, renderLocalDashboard, renderNodeStrip, renderRemoteNode, type UiState } from "./render.ts";
+import type { DashboardSnapshot, SortKey } from "./types.ts";
+
+const state: UiState = {
+  activeTab: "local",
+  sortBy: "mem",
+  query: "",
+  groupFilter: null,
+  paused: false,
+};
+
+let latest: DashboardSnapshot | null = null;
+let es: EventSource | null = null;
+
+function redraw(): void {
+  if (!latest) return;
+  const strip = document.getElementById("nodeStrip");
+  if (strip) renderNodeStrip(strip, latest, state.activeTab);
+
+  const localEl = document.getElementById("localView")!;
+  const remoteEl = document.getElementById("remoteView")!;
+  const clusterEl = document.getElementById("clusterView")!;
+
+  if (state.activeTab === "local") {
+    localEl.hidden = false;
+    remoteEl.hidden = true;
+    clusterEl.hidden = true;
+    renderLocalDashboard(latest, state);
+  } else if (state.activeTab === "cluster") {
+    localEl.hidden = true;
+    remoteEl.hidden = true;
+    clusterEl.hidden = false;
+    renderClusterView(clusterEl, latest);
+  } else {
+    const node = latest.nodes.find((n) => n.alias === state.activeTab);
+    if (!node) {
+      state.activeTab = "local";
+      redraw();
+      return;
+    }
+    localEl.hidden = true;
+    clusterEl.hidden = true;
+    remoteEl.hidden = false;
+    renderRemoteNode(remoteEl, node);
+  }
+}
+
+async function probeNode(alias: string): Promise<void> {
+  await fetch(`/api/probe?host=${encodeURIComponent(alias)}`, { method: "POST" });
+}
+
+async function probeAll(): Promise<void> {
+  await fetch("/api/probe-all", { method: "POST" });
+}
+
+function connectSse(): void {
+  const dot = document.getElementById("liveDot");
+  if (es) es.close();
+  es = new EventSource("/events");
+  es.onopen = () => {
+    if (dot && !state.paused) dot.className = "dot";
+  };
+  es.onmessage = (ev) => {
+    if (state.paused) return;
+    try {
+      latest = JSON.parse(ev.data) as DashboardSnapshot;
+      redraw();
+    } catch {
+      // ignore malformed frame
+    }
+  };
+  es.onerror = () => {
+    if (dot) dot.className = "dot err";
+  };
+}
+
+function wireEvents(): void {
+  // Node strip clicks
+  document.addEventListener("click", (e) => {
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+
+    const probeBtn = target.closest<HTMLElement>("[data-probe]");
+    if (probeBtn?.dataset.probe) {
+      void probeNode(probeBtn.dataset.probe);
+      return;
+    }
+
+    if (target.id === "clusterProbeAll") {
+      void probeAll();
+      return;
+    }
+
+    const tabBtn = target.closest<HTMLElement>("[data-tab]");
+    if (tabBtn?.dataset.tab) {
+      const next = tabBtn.dataset.tab;
+      state.activeTab = next;
+      // Auto-probe idle SSH node when user clicks into it
+      if (next !== "local" && next !== "cluster" && latest) {
+        const node = latest.nodes.find((n) => n.alias === next);
+        if (node && node.status === "idle") {
+          void probeNode(next);
+        }
+      }
+      redraw();
+      return;
+    }
+
+    const groupRow = target.closest<HTMLElement>("[data-group]");
+    if (groupRow?.dataset.group) {
+      const name = groupRow.dataset.group;
+      state.groupFilter = state.groupFilter === name ? null : name;
+      redraw();
+      return;
+    }
+
+    const gpuChip = target.closest<HTMLElement>("[data-pid]");
+    if (gpuChip?.dataset.pid) {
+      const input = document.getElementById("searchInput") as HTMLInputElement | null;
+      state.query = gpuChip.dataset.pid;
+      state.groupFilter = null;
+      if (input) input.value = state.query;
+      redraw();
+    }
+  });
+
+  // Sort buttons
+  const sortSeg = document.getElementById("sortSeg");
+  sortSeg?.addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-sort]");
+    if (!btn?.dataset.sort) return;
+    state.sortBy = btn.dataset.sort as SortKey;
+    for (const b of sortSeg.querySelectorAll("button")) {
+      b.classList.toggle("active", b === btn);
+    }
+    redraw();
+  });
+
+  // Interval buttons
+  const intervalSeg = document.getElementById("intervalSeg");
+  intervalSeg?.addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-ms]");
+    if (!btn?.dataset.ms) return;
+    for (const b of intervalSeg.querySelectorAll("button")) {
+      b.classList.toggle("active", b === btn);
+    }
+    void fetch(`/api/config?interval=${encodeURIComponent(btn.dataset.ms)}`, { method: "POST" });
+  });
+
+  // Search box
+  const searchInput = document.getElementById("searchInput") as HTMLInputElement | null;
+  searchInput?.addEventListener("input", () => {
+    state.query = searchInput.value;
+    redraw();
+  });
+
+  // Clear filter
+  document.getElementById("clearFilterBtn")?.addEventListener("click", () => {
+    state.query = "";
+    state.groupFilter = null;
+    if (searchInput) searchInput.value = "";
+    redraw();
+  });
+
+  // Probe all SSH
+  document.getElementById("probeAllBtn")?.addEventListener("click", () => {
+    void probeAll();
+    if (latest && latest.nodes.length > 0 && state.activeTab === "local") {
+      state.activeTab = "cluster";
+      redraw();
+    }
+  });
+
+  // Pause / Resume
+  const pauseBtn = document.getElementById("pauseBtn");
+  const dot = document.getElementById("liveDot");
+  pauseBtn?.addEventListener("click", () => {
+    state.paused = !state.paused;
+    pauseBtn.textContent = state.paused ? "Resume" : "Pause";
+    pauseBtn.classList.toggle("active", state.paused);
+    if (dot) dot.className = state.paused ? "dot paused" : "dot";
+  });
+}
+
+wireEvents();
+// Initial immediate fetch while SSE connects
+void fetch("/api/snapshot")
+  .then((r) => r.json())
+  .then((data: DashboardSnapshot) => {
+    latest = data;
+    redraw();
+  })
+  .catch(() => {});
+connectSse();

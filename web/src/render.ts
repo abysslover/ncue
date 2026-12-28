@@ -1,0 +1,311 @@
+import { escHtml, filterAndSortProcs, fmtKib, fmtMib, fmtUptime, heatColor, pctLevel } from "./format.ts";
+import type { DashboardSnapshot, RemoteNodeSnapshot, SortKey } from "./types.ts";
+
+export interface UiState {
+  activeTab: "local" | "cluster" | string;
+  sortBy: SortKey;
+  query: string;
+  groupFilter: string | null;
+  paused: boolean;
+}
+
+export function renderNodeStrip(
+  container: HTMLElement,
+  snap: DashboardSnapshot,
+  activeTab: string,
+): void {
+  const localMemPct = snap.local.mem.total_kib > 0
+    ? ((snap.local.mem.used_kib / snap.local.mem.total_kib) * 100).toFixed(0)
+    : "0";
+  const parts: string[] = [];
+
+  parts.push(
+    `<button class="node-pill ${activeTab === "local" ? "active" : ""}" data-tab="local">` +
+      `<span class="st online"></span>` +
+      `<strong>${escHtml(snap.local.hostname)}</strong>` +
+      `<span class="mono muted">CPU ${snap.local.cpu_total_pct.toFixed(0)}% · MEM ${localMemPct}%</span>` +
+      `</button>`,
+  );
+
+  if (snap.nodes.length > 0) {
+    const onlineCnt = snap.nodes.filter((n) => n.status === "online").length;
+    parts.push(
+      `<button class="node-pill ${activeTab === "cluster" ? "active" : ""}" data-tab="cluster">` +
+        `<strong>Cluster</strong>` +
+        `<span class="mono muted">${onlineCnt}/${snap.nodes.length}</span>` +
+        `</button>`,
+    );
+  }
+
+  for (const n of snap.nodes) {
+    const activeTag = n.active_sessions > 0
+      ? `<span class="tag">SSH×${n.active_sessions}</span>`
+      : "";
+    const meta = n.status === "online"
+      ? `CPU ${n.cpu_pct.toFixed(0)}% · ${fmtKib(n.mem_used_kib)}`
+      : n.status;
+    parts.push(
+      `<button class="node-pill ${activeTab === n.alias ? "active" : ""}" data-tab="${escHtml(n.alias)}">` +
+        `<span class="st ${escHtml(n.status)}"></span>` +
+        `<span>${escHtml(n.alias)}</span>` +
+        activeTag +
+        `<span class="mono muted">${escHtml(meta)}</span>` +
+        `</button>`,
+    );
+  }
+
+  container.innerHTML = parts.join("");
+}
+
+export function renderLocalDashboard(snap: DashboardSnapshot, state: UiState): void {
+  const l = snap.local;
+
+  // Header badges
+  setText("hostBadge", `${l.hostname} · ${l.kernel}`);
+  setText("uptimeBadge", `up ${fmtUptime(l.uptime_sec)}`);
+  setText("selfRssBadge", `ncue ${(snap.self_rss_kib / 1024).toFixed(2)} MiB`);
+
+  // Memory KPI
+  const memPct = l.mem.total_kib > 0 ? (l.mem.used_kib / l.mem.total_kib) * 100 : 0;
+  const cachePct = l.mem.total_kib > 0
+    ? Math.min(100 - memPct, ((l.mem.cached_kib + l.mem.buffers_kib) / l.mem.total_kib) * 100)
+    : 0;
+  setText("memPct", `${memPct.toFixed(1)}%`);
+  setText("memAbs", `${fmtKib(l.mem.used_kib)} / ${fmtKib(l.mem.total_kib)}`);
+  setText("memMeta", `avail ${fmtKib(l.mem.available_kib)}`);
+  setText("memSwap", `Swap ${fmtKib(l.mem.swap_used_kib)} / ${fmtKib(l.mem.swap_total_kib)}`);
+  const topGroup = l.command_groups[0];
+  setText("memTopHog", topGroup ? `Top: ${topGroup.name} (${fmtKib(topGroup.rss_kib)})` : "Top: --");
+
+  const usedBar = document.getElementById("memUsedBar");
+  if (usedBar) {
+    usedBar.style.width = `${Math.min(100, memPct).toFixed(1)}%`;
+    const lvl = pctLevel(memPct);
+    usedBar.className = `bar-fill used ${lvl === "ok" ? "" : lvl}`;
+  }
+  const cachedBar = document.getElementById("memCachedBar");
+  if (cachedBar) cachedBar.style.width = `${Math.max(0, cachePct).toFixed(1)}%`;
+
+  // CPU KPI
+  setText("cpuPct", `${l.cpu_total_pct.toFixed(1)}%`);
+  setText("cpuLoad", `load ${l.load_1.toFixed(2)} ${l.load_5.toFixed(2)} ${l.load_15.toFixed(2)}`);
+  setText("cpuTasks", `${l.proc_total} tasks (${l.proc_running} run)`);
+  const coreGrid = document.getElementById("coreGrid");
+  if (coreGrid) {
+    coreGrid.innerHTML = l.cpu_cores_pct
+      .map((pct, i) => {
+        const h = Math.max(4, Math.min(100, pct));
+        return `<div class="core-cell mono" title="CPU ${i}: ${pct.toFixed(1)}%">` +
+          `<div class="core-fill" style="height:${h}%;background:${heatColor(pct)}"></div>` +
+          `<span>${Math.round(pct)}</span></div>`;
+      })
+      .join("");
+  }
+
+  // GPU KPI
+  const gpuList = document.getElementById("gpuList");
+  if (snap.gpus.length === 0) {
+    setText("gpuSummary", "no NVIDIA GPU");
+    if (gpuList) gpuList.innerHTML = `<div class="muted mono">No NVIDIA GPU detected</div>`;
+  } else {
+    const totalUsed = snap.gpus.reduce((s, g) => s + g.mem_used_mib, 0);
+    const totalCap = snap.gpus.reduce((s, g) => s + g.mem_total_mib, 0);
+    setText("gpuSummary", `${snap.gpus.length} GPU · ${fmtMib(totalUsed)} / ${fmtMib(totalCap)}`);
+    if (gpuList) {
+      gpuList.innerHTML = snap.gpus
+        .map((g) => {
+          const vramPct = g.mem_total_mib > 0 ? (g.mem_used_mib / g.mem_total_mib) * 100 : 0;
+          const chips = g.processes
+            .slice(0, 6)
+            .map(
+              (p) =>
+                `<span class="gpu-chip mono" data-pid="${p.pid}" title="${escHtml(p.user)}">${p.pid}:${escHtml(p.comm)} (${fmtMib(p.mem_mib)})</span>`,
+            )
+            .join("");
+          const fan = g.fan_pct !== null ? `<span>FAN ${g.fan_pct}%</span>` : "";
+          return `<div class="gpu-item">` +
+            `<div class="gpu-top">` +
+            `<span class="gpu-name">GPU${g.index} ${escHtml(g.name)}</span>` +
+            `<span class="mono"><strong>${g.util_pct}%</strong> · ${g.mem_used_mib}/${g.mem_total_mib} MiB</span>` +
+            `</div>` +
+            `<div class="bar-track"><div class="bar-fill gpu" style="width:${Math.min(100, vramPct).toFixed(1)}%"></div></div>` +
+            `<div class="gpu-stats mono">` +
+            `<span>${g.temp_c}°C</span>` +
+            `<span>${g.power_w.toFixed(0)}/${g.power_limit_w.toFixed(0)}W</span>` +
+            `${fan}` +
+            `</div>` +
+            (chips ? `<div class="gpu-procs">${chips}</div>` : "") +
+            `</div>`;
+        })
+        .join("");
+    }
+  }
+
+  // Command Memory Groups
+  const groupList = document.getElementById("groupList");
+  const maxGroupRss = l.command_groups[0]?.rss_kib || 1;
+  setText("groupHint", state.groupFilter ? `Filtered: ${state.groupFilter}` : "Click row to filter");
+  if (groupList) {
+    groupList.innerHTML = l.command_groups
+      .map((g) => {
+        const w = Math.max(2, (g.rss_kib / maxGroupRss) * 100);
+        const sel = state.groupFilter === g.name ? "selected" : "";
+        const gpuTag = g.gpu_mem_mib > 0 ? `<span class="gpu-val">GPU ${fmtMib(g.gpu_mem_mib)}</span>` : "";
+        return `<div class="group-row ${sel}" data-group="${escHtml(g.name)}">` +
+          `<div class="group-top">` +
+          `<span class="group-name mono">${escHtml(g.name)} <span class="muted">×${g.count}</span></span>` +
+          `<span class="group-meta mono"><strong>${fmtKib(g.rss_kib)}</strong> (${g.mem_pct.toFixed(1)}%) · CPU ${g.cpu_pct.toFixed(1)}% ${gpuTag}</span>` +
+          `</div>` +
+          `<div class="group-bar"><div style="width:${w.toFixed(1)}%"></div></div>` +
+          `<div class="group-sample mono" title="${escHtml(g.sample_cmd)}">${escHtml(g.sample_cmd)}</div>` +
+          `</div>`;
+      })
+      .join("");
+  }
+
+  // Process Table
+  const procs = filterAndSortProcs(l.processes, state.query, state.groupFilter, state.sortBy);
+  const clearBtn = document.getElementById("clearFilterBtn");
+  if (clearBtn) clearBtn.hidden = !state.groupFilter && !state.query;
+
+  const tbody = document.getElementById("procBody");
+  if (tbody) {
+    const maxRss = l.processes[0]?.rss_kib || 1;
+    tbody.innerHTML = procs
+      .map((p) => {
+        const rssClass = p.mem_pct >= 15 ? "hot-val" : p.mem_pct >= 5 ? "warn-val" : "";
+        const cpuClass = p.cpu_pct >= 80 ? "hot-val" : p.cpu_pct >= 25 ? "warn-val" : "";
+        const barW = Math.min(100, (p.rss_kib / maxRss) * 100);
+        const args = p.cmdline !== p.comm ? `<div class="cmd-args mono" title="${escHtml(p.cmdline)}">${escHtml(p.cmdline)}</div>` : "";
+        return `<tr>` +
+          `<td class="num mono muted">${p.pid}</td>` +
+          `<td class="mono muted">${escHtml(p.user)}</td>` +
+          `<td class="cmd-cell"><div class="cmd-main mono">${escHtml(p.comm)}</div>${args}</td>` +
+          `<td class="num mono ${rssClass}"><div class="rss-wrap"><span>${fmtKib(p.rss_kib)} <small class="muted">${p.mem_pct.toFixed(1)}%</small></span><div class="mini-bar"><div style="width:${barW.toFixed(1)}%"></div></div></div></td>` +
+          `<td class="num mono muted">${p.swap_kib > 0 ? fmtKib(p.swap_kib) : "-"}</td>` +
+          `<td class="num mono ${cpuClass}">${p.cpu_pct.toFixed(1)}</td>` +
+          `<td class="num mono ${p.gpu_mem_mib > 0 ? "gpu-val" : "muted"}">${fmtMib(p.gpu_mem_mib)}</td>` +
+          `<td class="num mono muted">${p.threads}</td>` +
+          `</tr>`;
+      })
+      .join("");
+  }
+}
+
+export function renderRemoteNode(container: HTMLElement, node: RemoteNodeSnapshot): void {
+  const memPct = node.mem_total_kib > 0 ? (node.mem_used_kib / node.mem_total_kib) * 100 : 0;
+  const errHtml = node.error ? `<div class="err-box mono">Probe error: ${escHtml(node.error)}</div>` : "";
+
+  const gpuHtml = node.gpus.length === 0
+    ? `<div class="muted mono">No GPU reported</div>`
+    : node.gpus
+      .map((g) => {
+        const vp = g.mem_total_mib > 0 ? (g.mem_used_mib / g.mem_total_mib) * 100 : 0;
+        return `<div class="gpu-item">` +
+          `<div class="gpu-top"><span class="gpu-name">GPU${g.index} ${escHtml(g.name)}</span>` +
+          `<span class="mono"><strong>${g.util_pct}%</strong> · ${g.mem_used_mib}/${g.mem_total_mib} MiB</span></div>` +
+          `<div class="bar-track"><div class="bar-fill gpu" style="width:${vp.toFixed(1)}%"></div></div>` +
+          `<div class="gpu-stats mono"><span>${g.temp_c}°C</span><span>${g.power_w.toFixed(0)}/${g.power_limit_w.toFixed(0)}W</span></div>` +
+          `</div>`;
+      })
+      .join("");
+
+  const procRows = node.top_procs.length === 0
+    ? `<tr><td colspan="5" class="muted mono">No process telemetry yet — click Probe Node.</td></tr>`
+    : node.top_procs
+      .map(
+        (p) =>
+          `<tr>` +
+          `<td class="num mono muted">${p.pid}</td>` +
+          `<td class="mono muted">${escHtml(p.user)}</td>` +
+          `<td class="num mono">${fmtKib(p.rss_kib)}</td>` +
+          `<td class="num mono">${p.cpu_pct.toFixed(1)}%</td>` +
+          `<td class="cmd-cell"><div class="cmd-main mono">${escHtml(p.comm)}</div><div class="cmd-args mono">${escHtml(p.cmdline)}</div></td>` +
+          `</tr>`,
+      )
+      .join("");
+
+  container.innerHTML =
+    `<section class="card remote-head">` +
+    `<div><strong style="font-size:16px">${escHtml(node.alias)}</strong> ` +
+    `<span class="badge mono">${escHtml(node.target)}</span> ` +
+    `<span class="badge mono">${escHtml(node.status)}${node.latency_ms ? ` · ${node.latency_ms}ms` : ""}</span>` +
+    (node.active_sessions > 0 ? ` <span class="badge ok">SSH×${node.active_sessions} active</span>` : "") +
+    `</div>` +
+    `<div style="display:flex;gap:8px">` +
+    `<button class="btn" data-probe="${escHtml(node.alias)}">Probe Node</button>` +
+    `<button class="btn" data-tab="local">Back to Local</button>` +
+    `</div>` +
+    `</section>` +
+    errHtml +
+    `<section class="kpi-grid">` +
+    `<article class="card"><div class="card-head"><span>REMOTE MEMORY</span><span class="mono muted">${escHtml(node.hostname || node.alias)}</span></div>` +
+    `<div class="kpi-main"><strong class="mono big">${memPct.toFixed(1)}%</strong><span class="mono sub">${fmtKib(node.mem_used_kib)} / ${fmtKib(node.mem_total_kib)}</span></div>` +
+    `<div class="bar-track"><div class="bar-fill used" style="width:${memPct.toFixed(1)}%"></div></div></article>` +
+    `<article class="card"><div class="card-head"><span>REMOTE CPU</span><span class="mono muted">load ${node.load_1.toFixed(2)}</span></div>` +
+    `<div class="kpi-main"><strong class="mono big">${node.cpu_pct.toFixed(1)}%</strong><span class="mono sub">up ${fmtUptime(node.uptime_sec)}</span></div></article>` +
+    `<article class="card"><div class="card-head"><span>REMOTE GPU</span><span class="mono muted">${node.gpus.length} GPU</span></div><div class="gpu-list">${gpuHtml}</div></article>` +
+    `</section>` +
+    `<section class="panel"><div class="panel-head"><span>TOP MEMORY PROCESSES ON ${escHtml(node.alias.toUpperCase())}</span></div>` +
+    `<div class="table-wrap"><table><thead><tr><th class="num">PID</th><th>USER</th><th class="num">RSS</th><th class="num">CPU%</th><th>COMMAND</th></tr></thead>` +
+    `<tbody>${procRows}</tbody></table></div></section>`;
+}
+
+export function renderClusterView(container: HTMLElement, snap: DashboardSnapshot): void {
+  const localGpu = snap.gpus[0]
+    ? `${snap.gpus[0].util_pct}% · ${snap.gpus[0].mem_used_mib}/${snap.gpus[0].mem_total_mib}M`
+    : "-";
+  const localTop = snap.local.command_groups[0]
+    ? `${snap.local.command_groups[0].name} (${fmtKib(snap.local.command_groups[0].rss_kib)})`
+    : "-";
+
+  const rows: string[] = [];
+  rows.push(
+    `<tr data-tab="local" style="cursor:pointer">` +
+      `<td><strong>${escHtml(snap.local.hostname)}</strong> <span class="badge ok">LOCAL</span></td>` +
+      `<td class="mono">online</td>` +
+      `<td class="num mono">0ms</td>` +
+      `<td class="num mono">${snap.local.cpu_total_pct.toFixed(1)}%</td>` +
+      `<td class="num mono">${fmtKib(snap.local.mem.used_kib)} / ${fmtKib(snap.local.mem.total_kib)}</td>` +
+      `<td class="mono">${escHtml(localGpu)}</td>` +
+      `<td class="mono">${escHtml(localTop)}</td>` +
+      `<td></td>` +
+      `</tr>`,
+  );
+
+  for (const n of snap.nodes) {
+    const gpuStr = n.gpus[0]
+      ? `${n.gpus[0].util_pct}% · ${n.gpus[0].mem_used_mib}/${n.gpus[0].mem_total_mib}M`
+      : "-";
+    const topStr = n.top_procs[0]
+      ? `${n.top_procs[0].comm} (${fmtKib(n.top_procs[0].rss_kib)})`
+      : n.error || "-";
+    const memStr = n.mem_total_kib > 0 ? `${fmtKib(n.mem_used_kib)} / ${fmtKib(n.mem_total_kib)}` : "-";
+    rows.push(
+      `<tr>` +
+        `<td style="cursor:pointer" data-tab="${escHtml(n.alias)}"><strong>${escHtml(n.alias)}</strong>` +
+        (n.active_sessions > 0 ? ` <span class="badge ok">SSH×${n.active_sessions}</span>` : "") +
+        `</td>` +
+        `<td class="mono">${escHtml(n.status)}</td>` +
+        `<td class="num mono muted">${n.latency_ms ? `${n.latency_ms}ms` : "-"}</td>` +
+        `<td class="num mono">${n.status === "online" ? `${n.cpu_pct.toFixed(1)}%` : "-"}</td>` +
+        `<td class="num mono">${memStr}</td>` +
+        `<td class="mono">${escHtml(gpuStr)}</td>` +
+        `<td class="mono muted">${escHtml(topStr)}</td>` +
+        `<td class="num"><button class="btn small" data-probe="${escHtml(n.alias)}">Probe</button></td>` +
+        `</tr>`,
+    );
+  }
+
+  container.innerHTML =
+    `<section class="panel"><div class="panel-head"><span>ALL NODES (LOCAL + SSH)</span>` +
+    `<button class="btn small" id="clusterProbeAll">Probe All SSH Nodes</button></div>` +
+    `<div class="table-wrap"><table><thead><tr>` +
+    `<th>NODE</th><th>STATUS</th><th class="num">RTT</th><th class="num">CPU%</th><th class="num">MEMORY</th><th>GPU</th><th>TOP MEMORY CMD</th><th></th>` +
+    `</tr></thead><tbody>${rows.join("")}</tbody></table></div></section>`;
+}
+
+function setText(id: string, value: string): void {
+  const el = document.getElementById(id);
+  if (el && el.textContent !== value) el.textContent = value;
+}

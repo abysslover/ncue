@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ncue — Node + CUE</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="dot" id="liveDot"></span>
+      <h1>ncue</h1>
+      <span class="badge" id="hostBadge">--</span>
+      <span class="badge muted" id="uptimeBadge">up --</span>
+      <span class="badge ok" id="selfRssBadge" title="Live RSS of the ncue Rust process">ncue --</span>
+    </div>
+    <div class="top-actions">
+      <div class="seg" id="intervalSeg" title="Refresh interval">
+        <button data-ms="500">0.5s</button>
+        <button data-ms="1000" class="active">1s</button>
+        <button data-ms="2000">2s</button>
+        <button data-ms="5000">5s</button>
+      </div>
+      <button id="probeAllBtn" class="btn">Probe SSH</button>
+      <button id="pauseBtn" class="btn">Pause</button>
+    </div>
+  </header>
+
+  <nav class="node-strip" id="nodeStrip" aria-label="Nodes"></nav>
+
+  <main id="localView" class="layout">
+    <section class="kpi-grid">
+      <article class="card">
+        <div class="card-head">
+          <span>MEMORY (RAM / SWAP)</span>
+          <span class="mono muted" id="memMeta">--</span>
+        </div>
+        <div class="kpi-main">
+          <strong class="mono big" id="memPct">--%</strong>
+          <span class="mono sub" id="memAbs">-- / --</span>
+        </div>
+        <div class="bar-track multi">
+          <div class="bar-fill used" id="memUsedBar"></div>
+          <div class="bar-fill cached" id="memCachedBar"></div>
+        </div>
+        <div class="kpi-foot mono">
+          <span id="memSwap">Swap --</span>
+          <span id="memTopHog">Top: --</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <div class="card-head">
+          <span>CPU (TOP)</span>
+          <span class="mono muted" id="cpuLoad">load --</span>
+        </div>
+        <div class="kpi-main">
+          <strong class="mono big" id="cpuPct">--%</strong>
+          <span class="mono sub" id="cpuTasks">-- tasks</span>
+        </div>
+        <div class="core-grid" id="coreGrid"></div>
+      </article>
+
+      <article class="card gpu-card">
+        <div class="card-head">
+          <span>GPU (GPUSTAT)</span>
+          <span class="mono muted" id="gpuSummary">--</span>
+        </div>
+        <div id="gpuList" class="gpu-list"></div>
+      </article>
+    </section>
+
+    <section class="split">
+      <article class="panel groups-panel">
+        <div class="panel-head">
+          <span>TOP MEMORY COMMANDS</span>
+          <span class="mono muted" id="groupHint">Click row to filter</span>
+        </div>
+        <div id="groupList" class="group-list"></div>
+      </article>
+
+      <article class="panel procs-panel">
+        <div class="panel-head">
+          <span>PROCESSES</span>
+          <div class="proc-controls">
+            <input id="searchInput" type="search" placeholder="Filter cmd / user / pid..." autocomplete="off">
+            <div class="seg" id="sortSeg">
+              <button data-sort="mem" class="active">MEM</button>
+              <button data-sort="cpu">CPU</button>
+              <button data-sort="gpu">GPU</button>
+              <button data-sort="pid">PID</button>
+            </div>
+            <button id="clearFilterBtn" class="btn small" hidden>Clear</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th class="num">PID</th>
+                <th>USER</th>
+                <th>COMMAND</th>
+                <th class="num">RSS</th>
+                <th class="num">SWAP</th>
+                <th class="num">CPU%</th>
+                <th class="num">GPU</th>
+                <th class="num">THR</th>
+              </tr>
+            </thead>
+            <tbody id="procBody"></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <main id="remoteView" class="layout" hidden></main>
+  <main id="clusterView" class="layout" hidden></main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

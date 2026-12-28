@@ -1,0 +1,905 @@
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use crate::json::Json;
+
+extern "C" {
+    fn sysconf(name: i32) -> i64;
+    fn getuid() -> u32;
+}
+
+const SC_CLK_TCK: i32 = 2;
+const SC_PAGESIZE: i32 = 30;
+
+#[derive(Clone, Copy, Default)]
+struct CpuTimes {
+    active: u64,
+    total: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct MemInfo {
+    pub total_kib: u64,
+    pub used_kib: u64,
+    pub available_kib: u64,
+    pub cached_kib: u64,
+    pub buffers_kib: u64,
+    pub swap_total_kib: u64,
+    pub swap_used_kib: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProcessInfo {
+    pub pid: u32,
+    pub user: String,
+    pub comm: String,
+    pub cmdline: String,
+    pub state: char,
+    pub threads: u32,
+    pub rss_kib: u64,
+    pub swap_kib: u64,
+    pub mem_pct: f64,
+    pub cpu_pct: f64,
+    pub gpu_mem_mib: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct CommandGroup {
+    pub name: String,
+    pub count: u32,
+    pub rss_kib: u64,
+    pub swap_kib: u64,
+    pub mem_pct: f64,
+    pub cpu_pct: f64,
+    pub gpu_mem_mib: u64,
+    pub top_pid: u32,
+    pub sample_cmd: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct LocalSnapshot {
+    pub hostname: String,
+    pub kernel: String,
+    pub uptime_sec: u64,
+    pub load_1: f64,
+    pub load_5: f64,
+    pub load_15: f64,
+    pub cpu_total_pct: f64,
+    pub cpu_cores_pct: Vec<f64>,
+    pub mem: MemInfo,
+    pub proc_total: u32,
+    pub proc_running: u32,
+    pub command_groups: Vec<CommandGroup>,
+    pub processes: Vec<ProcessInfo>,
+}
+
+impl LocalSnapshot {
+    pub fn write_json(&self, j: &mut Json) {
+        j.obj_begin();
+        j.field_str("hostname", &self.hostname);
+        j.field_str("kernel", &self.kernel);
+        j.field_u64("uptime_sec", self.uptime_sec);
+        j.field_f64_2("load_1", self.load_1);
+        j.field_f64_2("load_5", self.load_5);
+        j.field_f64_2("load_15", self.load_15);
+        j.field_f64("cpu_total_pct", self.cpu_total_pct);
+
+        j.field_arr_begin("cpu_cores_pct");
+        for &c in &self.cpu_cores_pct {
+            j.f64_val(c);
+        }
+        j.arr_end();
+
+        j.field_obj_begin("mem");
+        j.field_u64("total_kib", self.mem.total_kib);
+        j.field_u64("used_kib", self.mem.used_kib);
+        j.field_u64("available_kib", self.mem.available_kib);
+        j.field_u64("cached_kib", self.mem.cached_kib);
+        j.field_u64("buffers_kib", self.mem.buffers_kib);
+        j.field_u64("swap_total_kib", self.mem.swap_total_kib);
+        j.field_u64("swap_used_kib", self.mem.swap_used_kib);
+        j.obj_end();
+
+        j.field_u64("proc_total", self.proc_total as u64);
+        j.field_u64("proc_running", self.proc_running as u64);
+
+        j.field_arr_begin("command_groups");
+        for g in &self.command_groups {
+            j.obj_begin();
+            j.field_str("name", &g.name);
+            j.field_u64("count", g.count as u64);
+            j.field_u64("rss_kib", g.rss_kib);
+            j.field_u64("swap_kib", g.swap_kib);
+            j.field_f64("mem_pct", g.mem_pct);
+            j.field_f64("cpu_pct", g.cpu_pct);
+            j.field_u64("gpu_mem_mib", g.gpu_mem_mib);
+            j.field_u64("top_pid", g.top_pid as u64);
+            j.field_str("sample_cmd", &g.sample_cmd);
+            j.obj_end();
+        }
+        j.arr_end();
+
+        j.field_arr_begin("processes");
+        for p in &self.processes {
+            j.obj_begin();
+            j.field_u64("pid", p.pid as u64);
+            j.field_str("user", &p.user);
+            j.field_str("comm", &p.comm);
+            j.field_str("cmdline", &p.cmdline);
+            let mut st = [0u8; 4];
+            j.field_str("state", p.state.encode_utf8(&mut st));
+            j.field_u64("threads", p.threads as u64);
+            j.field_u64("rss_kib", p.rss_kib);
+            j.field_u64("swap_kib", p.swap_kib);
+            j.field_f64("mem_pct", p.mem_pct);
+            j.field_f64("cpu_pct", p.cpu_pct);
+            j.field_u64("gpu_mem_mib", p.gpu_mem_mib);
+            j.obj_end();
+        }
+        j.arr_end();
+
+        j.obj_end();
+    }
+}
+
+pub struct ProcCollector {
+    hostname: String,
+    kernel: String,
+    clk_tck: f64,
+    page_kib: u64,
+    uid_map: HashMap<u32, String>,
+    prev_total_cpu: Option<CpuTimes>,
+    prev_core_cpu: Vec<CpuTimes>,
+    prev_proc_ticks: HashMap<u32, u64>,
+    prev_instant: Option<Instant>,
+}
+
+impl ProcCollector {
+    pub fn new() -> Self {
+        let clk_tck = unsafe { sysconf(SC_CLK_TCK) };
+        let clk_tck = if clk_tck > 0 { clk_tck as f64 } else { 100.0 };
+        let page_bytes = unsafe { sysconf(SC_PAGESIZE) };
+        let page_kib = if page_bytes >= 1024 {
+            (page_bytes as u64) / 1024
+        } else {
+            4
+        };
+
+        let hostname = fs::read_to_string("/proc/sys/kernel/hostname")
+            .or_else(|_| fs::read_to_string("/etc/hostname"))
+            .unwrap_or_else(|_| "localhost".to_string())
+            .trim()
+            .to_string();
+        let kernel = fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        Self {
+            hostname,
+            kernel,
+            clk_tck,
+            page_kib,
+            uid_map: load_uid_map(),
+            prev_total_cpu: None,
+            prev_core_cpu: Vec::new(),
+            prev_proc_ticks: HashMap::with_capacity(512),
+            prev_instant: None,
+        }
+    }
+
+    pub fn prime(&mut self) {
+        let (tot, cores) = read_proc_stat();
+        self.prev_total_cpu = Some(tot);
+        self.prev_core_cpu = cores;
+        self.prev_proc_ticks = read_all_proc_ticks();
+        self.prev_instant = Some(Instant::now());
+    }
+
+    pub fn sample(&mut self, gpu_pid_mem: &HashMap<u32, u64>) -> LocalSnapshot {
+        let now = Instant::now();
+        let elapsed_sec = self
+            .prev_instant
+            .map(|prev| now.duration_since(prev).as_secs_f64().max(0.05))
+            .unwrap_or(1.0);
+
+        let (curr_total, curr_cores) = read_proc_stat();
+        let cpu_total_pct = self
+            .prev_total_cpu
+            .map(|prev| cpu_delta_pct(prev, curr_total))
+            .unwrap_or(0.0);
+
+        let mut cpu_cores_pct = Vec::with_capacity(curr_cores.len());
+        for (idx, &cur) in curr_cores.iter().enumerate() {
+            let pct = self
+                .prev_core_cpu
+                .get(idx)
+                .map(|&prev| cpu_delta_pct(prev, cur))
+                .unwrap_or(0.0);
+            cpu_cores_pct.push(pct);
+        }
+
+        self.prev_total_cpu = Some(curr_total);
+        self.prev_core_cpu = curr_cores;
+
+        let mem = read_meminfo();
+        let uptime_sec = read_uptime();
+        let (load_1, load_5, load_15) = read_loadavg();
+
+        let (mut all_procs, new_ticks, proc_total, proc_running) =
+            self.scan_processes(elapsed_sec, mem.total_kib, gpu_pid_mem);
+        self.prev_proc_ticks = new_ticks;
+        self.prev_instant = Some(now);
+
+        let command_groups = build_command_groups(&all_procs, mem.total_kib, 20);
+        let processes = select_top_processes(&mut all_procs, 80);
+
+        LocalSnapshot {
+            hostname: self.hostname.clone(),
+            kernel: self.kernel.clone(),
+            uptime_sec,
+            load_1,
+            load_5,
+            load_15,
+            cpu_total_pct,
+            cpu_cores_pct,
+            mem,
+            proc_total,
+            proc_running,
+            command_groups,
+            processes,
+        }
+    }
+
+    fn scan_processes(
+        &self,
+        elapsed_sec: f64,
+        mem_total_kib: u64,
+        gpu_pid_mem: &HashMap<u32, u64>,
+    ) -> (Vec<ProcessInfo>, HashMap<u32, u64>, u32, u32) {
+        let mut procs = Vec::with_capacity(384);
+        let mut new_ticks = HashMap::with_capacity(512);
+        let mut proc_total: u32 = 0;
+        let mut proc_running: u32 = 0;
+
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return (procs, new_ticks, 0, 0);
+        };
+
+        let denom_ticks = elapsed_sec * self.clk_tck;
+        let max_cpu = (self.prev_core_cpu.len().max(1) as f64) * 100.0;
+
+        for entry in entries.flatten() {
+            let fname = entry.file_name();
+            let Some(s) = fname.to_str() else { continue };
+            let Ok(pid) = s.parse::<u32>() else { continue };
+
+            let stat_path = format!("/proc/{pid}/stat");
+            let Ok(stat_raw) = fs::read_to_string(&stat_path) else {
+                continue;
+            };
+            let Some(parsed) = parse_proc_stat(&stat_raw) else {
+                continue;
+            };
+
+            proc_total += 1;
+            if parsed.state == 'R' {
+                proc_running += 1;
+            }
+
+            let total_ticks = parsed.utime.saturating_add(parsed.stime);
+            new_ticks.insert(pid, total_ticks);
+
+            let cpu_pct = match self.prev_proc_ticks.get(&pid) {
+                Some(&prev) if total_ticks >= prev && denom_ticks > 0.0 => {
+                    let raw = ((total_ticks - prev) as f64 / denom_ticks) * 100.0;
+                    raw.min(max_cpu)
+                }
+                _ => 0.0,
+            };
+
+            let rss_kib = parsed.rss_pages.saturating_mul(self.page_kib);
+            let gpu_mem_mib = gpu_pid_mem.get(&pid).copied().unwrap_or(0);
+
+            // Skip completely idle kernel threads (0 RSS, 0 CPU, 0 GPU) to keep memory and payload tiny
+            if rss_kib == 0 && cpu_pct < 0.05 && gpu_mem_mib == 0 {
+                continue;
+            }
+
+            let (uid, swap_kib) = read_status_uid_swap(pid);
+            let user = self
+                .uid_map
+                .get(&uid)
+                .cloned()
+                .unwrap_or_else(|| uid.to_string());
+
+            let cmdline = read_cmdline(pid, &parsed.comm);
+            let mem_pct = if mem_total_kib > 0 {
+                (rss_kib as f64 / mem_total_kib as f64) * 100.0
+            } else {
+                0.0
+            };
+
+            procs.push(ProcessInfo {
+                pid,
+                user,
+                comm: parsed.comm,
+                cmdline,
+                state: parsed.state,
+                threads: parsed.threads,
+                rss_kib,
+                swap_kib,
+                mem_pct,
+                cpu_pct,
+                gpu_mem_mib,
+            });
+        }
+
+        (procs, new_ticks, proc_total, proc_running)
+    }
+}
+
+impl Default for ProcCollector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Reads current process's own VmRSS in KiB from `/proc/self/status`.
+pub fn self_rss_kib() -> u64 {
+    let Ok(raw) = fs::read_to_string("/proc/self/status") else {
+        return 0;
+    };
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+        }
+    }
+    0
+}
+
+/// Resolves the OS user's real home directory from `/etc/passwd` (fallback to `$HOME`).
+pub fn resolve_real_home() -> Option<PathBuf> {
+    let uid = unsafe { getuid() };
+    if let Ok(raw) = fs::read_to_string("/etc/passwd") {
+        for line in raw.lines() {
+            let mut parts = line.split(':');
+            let _name = parts.next();
+            let _pw = parts.next();
+            let Some(u) = parts.next().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            if u == uid {
+                let _gid = parts.next();
+                let _gecos = parts.next();
+                if let Some(dir) = parts.next() {
+                    if !dir.is_empty() {
+                        return Some(PathBuf::from(dir));
+                    }
+                }
+            }
+        }
+    }
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+pub fn lookup_pid_meta(pid: u32, uid_map: &HashMap<u32, String>) -> (String, String) {
+    let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| format!("pid-{pid}"));
+    let (uid, _) = read_status_uid_swap(pid);
+    let user = uid_map
+        .get(&uid)
+        .cloned()
+        .unwrap_or_else(|| uid.to_string());
+    (comm, user)
+}
+
+pub fn load_uid_map() -> HashMap<u32, String> {
+    let mut map = HashMap::with_capacity(64);
+    let Ok(raw) = fs::read_to_string("/etc/passwd") else {
+        return map;
+    };
+    for line in raw.lines() {
+        let mut parts = line.split(':');
+        let Some(name) = parts.next() else { continue };
+        let _pw = parts.next();
+        let Some(uid) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+            continue;
+        };
+        map.insert(uid, name.to_string());
+    }
+    map
+}
+
+fn read_all_proc_ticks() -> HashMap<u32, u64> {
+    let mut map = HashMap::with_capacity(512);
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let fname = entry.file_name();
+        let Some(s) = fname.to_str() else { continue };
+        let Ok(pid) = s.parse::<u32>() else { continue };
+        if let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(p) = parse_proc_stat(&raw) {
+                map.insert(pid, p.utime.saturating_add(p.stime));
+            }
+        }
+    }
+    map
+}
+
+pub(crate) struct ParsedStat {
+    comm: String,
+    state: char,
+    utime: u64,
+    stime: u64,
+    threads: u32,
+    rss_pages: u64,
+}
+
+pub(crate) fn parse_proc_stat(raw: &str) -> Option<ParsedStat> {
+    let open = raw.find('(')?;
+    let close = raw.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = raw[open + 1..close].to_string();
+    let rest = raw.get(close + 2..)?;
+    let mut fields = rest.split_whitespace();
+    // field 3 (index 0 after ") "): state
+    let state = fields.next()?.chars().next().unwrap_or('?');
+    // skip fields 4..13 (10 fields: ppid..cmajflt)
+    for _ in 0..10 {
+        fields.next()?;
+    }
+    // field 14: utime, field 15: stime
+    let utime = fields.next()?.parse::<u64>().ok()?;
+    let stime = fields.next()?.parse::<u64>().ok()?;
+    // skip fields 16..19 (4 fields: cutime, cstime, priority, nice)
+    for _ in 0..4 {
+        fields.next()?;
+    }
+    // field 20: num_threads
+    let threads = fields.next()?.parse::<u32>().ok().unwrap_or(1);
+    // skip fields 21..23 (3 fields: itrealvalue, starttime, vsize)
+    for _ in 0..3 {
+        fields.next()?;
+    }
+    // field 24: rss (in pages)
+    let rss_pages = fields.next()?.parse::<i64>().ok().unwrap_or(0).max(0) as u64;
+
+    Some(ParsedStat {
+        comm,
+        state,
+        utime,
+        stime,
+        threads,
+        rss_pages,
+    })
+}
+
+fn read_status_uid_swap(pid: u32) -> (u32, u64) {
+    let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return (0, 0);
+    };
+    let mut uid = 0u32;
+    let mut swap_kib = 0u64;
+    let mut got_uid = false;
+    let mut got_swap = false;
+    for line in raw.lines() {
+        if !got_uid {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                uid = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u32>().ok())
+                    .unwrap_or(0);
+                got_uid = true;
+                continue;
+            }
+        }
+        if !got_swap {
+            if let Some(rest) = line.strip_prefix("VmSwap:") {
+                swap_kib = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(0);
+                got_swap = true;
+            }
+        }
+        if got_uid && got_swap {
+            break;
+        }
+    }
+    (uid, swap_kib)
+}
+
+fn read_cmdline(pid: u32, fallback_comm: &str) -> String {
+    let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
+        return fallback_comm.to_string();
+    };
+    if bytes.is_empty() {
+        return fallback_comm.to_string();
+    }
+    let mut out = String::with_capacity(bytes.len().min(240));
+    for &b in bytes.iter().take(480) {
+        if out.len() >= 220 {
+            out.push_str("...");
+            break;
+        }
+        if b == 0 {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+        } else if b >= 0x20 && b < 0x7f {
+            out.push(b as char);
+        } else if b >= 0x80 {
+            // Preserve valid UTF-8 lazily via fallback below
+            let s = String::from_utf8_lossy(&bytes);
+            let cleaned: String = s
+                .replace('\0', " ")
+                .trim()
+                .chars()
+                .take(220)
+                .collect();
+            return if cleaned.is_empty() {
+                fallback_comm.to_string()
+            } else {
+                cleaned
+            };
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        fallback_comm.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn read_proc_stat() -> (CpuTimes, Vec<CpuTimes>) {
+    let Ok(raw) = fs::read_to_string("/proc/stat") else {
+        return (CpuTimes::default(), Vec::new());
+    };
+    let mut total = CpuTimes::default();
+    let mut cores = Vec::with_capacity(32);
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("cpu ") {
+            total = parse_cpu_line(rest);
+        } else if line.starts_with("cpu") {
+            let mut parts = line.split_whitespace();
+            let Some(label) = parts.next() else { continue };
+            if label.len() > 3 && label[3..].bytes().all(|b| b.is_ascii_digit()) {
+                let rest = &line[label.len()..];
+                cores.push(parse_cpu_line(rest));
+            }
+        } else {
+            break;
+        }
+    }
+    (total, cores)
+}
+
+fn parse_cpu_line(rest: &str) -> CpuTimes {
+    let mut nums = rest
+        .split_whitespace()
+        .map(|s| s.parse::<u64>().unwrap_or(0));
+    let user = nums.next().unwrap_or(0);
+    let nice = nums.next().unwrap_or(0);
+    let system = nums.next().unwrap_or(0);
+    let idle = nums.next().unwrap_or(0);
+    let iowait = nums.next().unwrap_or(0);
+    let irq = nums.next().unwrap_or(0);
+    let softirq = nums.next().unwrap_or(0);
+    let steal = nums.next().unwrap_or(0);
+    let active = user + nice + system + irq + softirq + steal;
+    let total = active + idle + iowait;
+    CpuTimes { active, total }
+}
+
+fn cpu_delta_pct(prev: CpuTimes, cur: CpuTimes) -> f64 {
+    let dt = cur.total.saturating_sub(prev.total);
+    if dt == 0 {
+        return 0.0;
+    }
+    let da = cur.active.saturating_sub(prev.active);
+    ((da as f64 / dt as f64) * 100.0).clamp(0.0, 100.0)
+}
+
+pub(crate) fn parse_meminfo(raw: &str) -> MemInfo {
+    let mut total = 0u64;
+    let mut free = 0u64;
+    let mut available = 0u64;
+    let mut buffers = 0u64;
+    let mut cached = 0u64;
+    let mut sreclaimable = 0u64;
+    let mut swap_total = 0u64;
+    let mut swap_free = 0u64;
+
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let val = v
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        match k {
+            "MemTotal" => total = val,
+            "MemFree" => free = val,
+            "MemAvailable" => available = val,
+            "Buffers" => buffers = val,
+            "Cached" => cached = val,
+            "SReclaimable" => sreclaimable = val,
+            "SwapTotal" => swap_total = val,
+            "SwapFree" => swap_free = val,
+            _ => {}
+        }
+    }
+    let avail = if available > 0 {
+        available
+    } else {
+        free.saturating_add(buffers).saturating_add(cached)
+    };
+    let used = total.saturating_sub(avail);
+    let swap_used = swap_total.saturating_sub(swap_free);
+    MemInfo {
+        total_kib: total,
+        used_kib: used,
+        available_kib: avail,
+        cached_kib: cached.saturating_add(sreclaimable),
+        buffers_kib: buffers,
+        swap_total_kib: swap_total,
+        swap_used_kib: swap_used,
+    }
+}
+
+fn read_meminfo() -> MemInfo {
+    fs::read_to_string("/proc/meminfo")
+        .map(|s| parse_meminfo(&s))
+        .unwrap_or(MemInfo {
+            total_kib: 0,
+            used_kib: 0,
+            available_kib: 0,
+            cached_kib: 0,
+            buffers_kib: 0,
+            swap_total_kib: 0,
+            swap_used_kib: 0,
+        })
+}
+
+fn read_uptime() -> u64 {
+    fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .map(|v| v.max(0.0) as u64)
+        .unwrap_or(0)
+}
+
+fn read_loadavg() -> (f64, f64, f64) {
+    let Ok(raw) = fs::read_to_string("/proc/loadavg") else {
+        return (0.0, 0.0, 0.0);
+    };
+    let mut parts = raw.split_whitespace();
+    let l1 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let l5 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    let l15 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    (l1, l5, l15)
+}
+
+pub fn build_command_groups(
+    procs: &[ProcessInfo],
+    mem_total_kib: u64,
+    limit: usize,
+) -> Vec<CommandGroup> {
+    let mut by_name: HashMap<&str, (u32, u64, u64, f64, u64, u32, u64, &str)> =
+        HashMap::with_capacity(128);
+
+    for p in procs {
+        let entry = by_name.entry(p.comm.as_str()).or_insert((
+            0,
+            0,
+            0,
+            0.0,
+            0,
+            p.pid,
+            0,
+            p.cmdline.as_str(),
+        ));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(p.rss_kib);
+        entry.2 = entry.2.saturating_add(p.swap_kib);
+        entry.3 += p.cpu_pct;
+        entry.4 = entry.4.saturating_add(p.gpu_mem_mib);
+        if p.rss_kib >= entry.6 {
+            entry.5 = p.pid;
+            entry.6 = p.rss_kib;
+            entry.7 = p.cmdline.as_str();
+        }
+    }
+
+    let mut groups: Vec<CommandGroup> = by_name
+        .into_iter()
+        .map(
+            |(name, (count, rss_kib, swap_kib, cpu_pct, gpu_mem_mib, top_pid, _, sample))| {
+                let mem_pct = if mem_total_kib > 0 {
+                    (rss_kib as f64 / mem_total_kib as f64) * 100.0
+                } else {
+                    0.0
+                };
+                CommandGroup {
+                    name: name.to_string(),
+                    count,
+                    rss_kib,
+                    swap_kib,
+                    mem_pct,
+                    cpu_pct,
+                    gpu_mem_mib,
+                    top_pid,
+                    sample_cmd: sample.to_string(),
+                }
+            },
+        )
+        .collect();
+
+    groups.sort_by(|a, b| {
+        b.rss_kib
+            .cmp(&a.rss_kib)
+            .then_with(|| b.gpu_mem_mib.cmp(&a.gpu_mem_mib))
+            .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+    });
+    groups.truncate(limit);
+    groups
+}
+
+fn select_top_processes(procs: &mut Vec<ProcessInfo>, limit: usize) -> Vec<ProcessInfo> {
+    if procs.len() <= limit {
+        procs.sort_by(|a, b| {
+            b.rss_kib
+                .cmp(&a.rss_kib)
+                .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+        });
+        return std::mem::take(procs);
+    }
+
+    let mut keep_pids: HashSet<u32> = HashSet::with_capacity(limit + 16);
+
+    // Always include every GPU process
+    for p in procs.iter() {
+        if p.gpu_mem_mib > 0 {
+            keep_pids.insert(p.pid);
+        }
+    }
+
+    // Top CPU processes (up to 15)
+    let mut by_cpu: Vec<usize> = (0..procs.len()).collect();
+    by_cpu.sort_by(|&a, &b| procs[b].cpu_pct.total_cmp(&procs[a].cpu_pct));
+    for &idx in by_cpu.iter().take(15) {
+        if procs[idx].cpu_pct >= 0.5 {
+            keep_pids.insert(procs[idx].pid);
+        }
+    }
+
+    // Fill remainder with top RSS processes
+    procs.sort_by(|a, b| {
+        b.rss_kib
+            .cmp(&a.rss_kib)
+            .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+    });
+    for p in procs.iter() {
+        if keep_pids.len() >= limit {
+            break;
+        }
+        keep_pids.insert(p.pid);
+    }
+
+    let mut out: Vec<ProcessInfo> = procs
+        .drain(..)
+        .filter(|p| keep_pids.contains(&p.pid))
+        .collect();
+    out.sort_by(|a, b| {
+        b.rss_kib
+            .cmp(&a.rss_kib)
+            .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+    });
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_stat_with_spaces_and_parens() {
+        let line = "1234 (Web Content (1)) R 1 1234 1234 0 -1 4194304 10 0 0 0 250 75 0 0 20 0 12 0 100 500000 10240 18446744073709551615";
+        let p = parse_proc_stat(line).expect("parsed");
+        assert_eq!(p.comm, "Web Content (1)");
+        assert_eq!(p.state, 'R');
+        assert_eq!(p.utime, 250);
+        assert_eq!(p.stime, 75);
+        assert_eq!(p.threads, 12);
+        assert_eq!(p.rss_pages, 10240);
+    }
+
+    #[test]
+    fn parses_meminfo_correctly() {
+        let sample = "\
+MemTotal:       16000000 kB
+MemFree:         2000000 kB
+MemAvailable:    6000000 kB
+Buffers:          500000 kB
+Cached:          3000000 kB
+SReclaimable:     500000 kB
+SwapTotal:       4000000 kB
+SwapFree:        3500000 kB
+";
+        let m = parse_meminfo(sample);
+        assert_eq!(m.total_kib, 16_000_000);
+        assert_eq!(m.used_kib, 10_000_000);
+        assert_eq!(m.cached_kib, 3_500_000);
+        assert_eq!(m.swap_used_kib, 500_000);
+    }
+
+    #[test]
+    fn aggregates_command_groups_by_rss() {
+        let procs = vec![
+            ProcessInfo {
+                pid: 10,
+                user: "u".into(),
+                comm: "chrome".into(),
+                cmdline: "chrome --type=renderer".into(),
+                state: 'S',
+                threads: 4,
+                rss_kib: 500_000,
+                swap_kib: 0,
+                mem_pct: 5.0,
+                cpu_pct: 12.0,
+                gpu_mem_mib: 100,
+            },
+            ProcessInfo {
+                pid: 11,
+                user: "u".into(),
+                comm: "chrome".into(),
+                cmdline: "chrome --type=gpu".into(),
+                state: 'S',
+                threads: 2,
+                rss_kib: 300_000,
+                swap_kib: 10,
+                mem_pct: 3.0,
+                cpu_pct: 8.0,
+                gpu_mem_mib: 250,
+            },
+            ProcessInfo {
+                pid: 20,
+                user: "u".into(),
+                comm: "python3".into(),
+                cmdline: "python3 train.py".into(),
+                state: 'R',
+                threads: 8,
+                rss_kib: 1_200_000,
+                swap_kib: 0,
+                mem_pct: 12.0,
+                cpu_pct: 95.0,
+                gpu_mem_mib: 8192,
+            },
+        ];
+        let groups = build_command_groups(&procs, 10_000_000, 10);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].name, "python3");
+        assert_eq!(groups[0].rss_kib, 1_200_000);
+        assert_eq!(groups[1].name, "chrome");
+        assert_eq!(groups[1].count, 2);
+        assert_eq!(groups[1].rss_kib, 800_000);
+        assert_eq!(groups[1].gpu_mem_mib, 350);
+    }
+}

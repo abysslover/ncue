@@ -1,0 +1,123 @@
+export interface MemInfo {
+  total_kib: number;
+  used_kib: number;
+  available_kib: number;
+  cached_kib: number;
+  buffers_kib: number;
+  swap_total_kib: number;
+  swap_used_kib: number;
+}
+
+export interface CommandGroup {
+  name: string;
+  count: number;
+  rss_kib: number;
+  swap_kib: number;
+  mem_pct: number;
+  cpu_pct: number;
+  gpu_mem_mib: number;
+  top_pid: number;
+  sample_cmd: string;
+}
+
+export interface ProcessInfo {
+  pid: number;
+  user: string;
+  comm: string;
+  cmdline: string;
+  state: string;
+  threads: number;
+  rss_kib: number;
+  swap_kib: number;
+  mem_pct: number;
+  cpu_pct: number;
+  gpu_mem_mib: number;
+}
+
+export interface LocalSnapshot {
+  hostname: string;
+  kernel: string;
+  uptime_sec: number;
+  load_1: number;
+  load_5: number;
+  load_15: number;
+  cpu_total_pct: number;
+  cpu_cores_pct: number[];
+  mem: MemInfo;
+  proc_total: number;
+  proc_running: number;
+  command_groups: CommandGroup[];
+  processes: ProcessInfo[];
+}
+
+export interface GpuProcess {
+  pid: number;
+  user: string;
+  comm: string;
+  mem_mib: number;
+}
+
+export interface GpuInfo {
+  index: number;
+  name: string;
+  util_pct: number;
+  mem_util_pct: number;
+  mem_used_mib: number;
+  mem_total_mib: number;
+  temp_c: number;
+  power_w: number;
+  power_limit_w: number;
+  fan_pct: number | null;
+  processes: GpuProcess[];
+}
+
+export interface RemoteGpuInfo {
+  index: number;
+  name: string;
+  util_pct: number;
+  mem_used_mib: number;
+  mem_total_mib: number;
+  temp_c: number;
+  power_w: number;
+  power_limit_w: number;
+}
+
+export interface RemoteProcInfo {
+  pid: number;
+  user: string;
+  cpu_pct: number;
+  rss_kib: number;
+  comm: string;
+  cmdline: string;
+}
+
+export interface RemoteNodeSnapshot {
+  alias: string;
+  target: string;
+  user: string | null;
+  source: string;
+  active_sessions: number;
+  status: "idle" | "probing" | "online" | "offline" | string;
+  latency_ms: number;
+  hostname: string;
+  uptime_sec: number;
+  load_1: number;
+  cpu_pct: number;
+  mem_used_kib: number;
+  mem_total_kib: number;
+  gpus: RemoteGpuInfo[];
+  top_procs: RemoteProcInfo[];
+  error: string | null;
+  updated_ms: number;
+}
+
+export interface DashboardSnapshot {
+  ts: number;
+  interval_ms: number;
+  self_rss_kib: number;
+  local: LocalSnapshot;
+  gpus: GpuInfo[];
+  nodes: RemoteNodeSnapshot[];
+}
+
+export type SortKey = "mem" | "cpu" | "gpu" | "pid";

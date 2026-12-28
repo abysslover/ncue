@@ -1,0 +1,25 @@
+[package]
+name = "ncue"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Node + CUE: ultra-lightweight Rust + TypeScript real-time top + gpustat + SSH multi-node dashboard"
+repository = "https://github.com/abysslover/ncue"
+
+[lib]
+name = "ncue"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ncue"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+debug = false
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
