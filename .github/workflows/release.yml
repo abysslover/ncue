@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: ncue-linux-x86_64
+            bin: target/release/ncue
+          - os: windows-latest
+            artifact: ncue-windows-x86_64.exe
+            bin: target/release/ncue.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build embedded TypeScript web UI
+        run: |
+          bun run build
+          bun run test
+      - name: Test & build Rust release
+        run: |
+          cargo test
+          cargo build --release
+      - name: Verify <= 1 MiB binary budget
+        shell: bash
+        run: |
+          SIZE=$(wc -c < "${{ matrix.bin }}")
+          echo "${{ matrix.artifact }} size: ${SIZE} bytes"
+          test "$SIZE" -le 1048576
+          cp "${{ matrix.bin }}" "${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum ncue-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/ncue-linux-x86_64
+            dist/ncue-windows-x86_64.exe
+            dist/SHA256SUMS.txt

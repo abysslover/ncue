@@ -1,19 +1,32 @@
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::fs;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::Instant;
 
+#[cfg(unix)]
 use crate::gpu::GpuPidUsage;
 use crate::json::Json;
 
+#[cfg(windows)]
+pub use crate::win_proc::{
+    load_uid_map, lookup_pid_meta, resolve_real_home, self_rss_kib, ProcCollector,
+};
+
+#[cfg(unix)]
 extern "C" {
     fn sysconf(name: i32) -> i64;
     fn getuid() -> u32;
 }
 
+#[cfg(unix)]
 const SC_CLK_TCK: i32 = 2;
+#[cfg(unix)]
 const SC_PAGESIZE: i32 = 30;
 
+#[cfg(unix)]
 #[derive(Clone, Copy, Default)]
 struct CpuTimes {
     active: u64,
@@ -159,6 +172,7 @@ impl LocalSnapshot {
     }
 }
 
+#[cfg(unix)]
 pub struct ProcCollector {
     hostname: String,
     kernel: String,
@@ -171,6 +185,7 @@ pub struct ProcCollector {
     prev_instant: Option<Instant>,
 }
 
+#[cfg(unix)]
 impl ProcCollector {
     pub fn new() -> Self {
         let clk_tck = unsafe { sysconf(SC_CLK_TCK) };
@@ -364,6 +379,7 @@ impl ProcCollector {
     }
 }
 
+#[cfg(unix)]
 impl Default for ProcCollector {
     fn default() -> Self {
         Self::new()
@@ -371,6 +387,7 @@ impl Default for ProcCollector {
 }
 
 /// Reads current process's own VmRSS in KiB from `/proc/self/status`.
+#[cfg(unix)]
 pub fn self_rss_kib() -> u64 {
     let Ok(raw) = fs::read_to_string("/proc/self/status") else {
         return 0;
@@ -388,6 +405,7 @@ pub fn self_rss_kib() -> u64 {
 }
 
 /// Resolves the OS user's real home directory from `/etc/passwd` (fallback to `$HOME`).
+#[cfg(unix)]
 pub fn resolve_real_home() -> Option<PathBuf> {
     let uid = unsafe { getuid() };
     if let Ok(raw) = fs::read_to_string("/etc/passwd") {
@@ -412,6 +430,7 @@ pub fn resolve_real_home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
 }
 
+#[cfg(unix)]
 pub fn lookup_pid_meta(pid: u32, uid_map: &HashMap<u32, String>) -> (String, String) {
     let comm = fs::read_to_string(format!("/proc/{pid}/comm"))
         .map(|s| s.trim().to_string())
@@ -424,6 +443,7 @@ pub fn lookup_pid_meta(pid: u32, uid_map: &HashMap<u32, String>) -> (String, Str
     (comm, user)
 }
 
+#[cfg(unix)]
 pub fn load_uid_map() -> HashMap<u32, String> {
     let mut map = HashMap::with_capacity(64);
     let Ok(raw) = fs::read_to_string("/etc/passwd") else {
@@ -441,6 +461,7 @@ pub fn load_uid_map() -> HashMap<u32, String> {
     map
 }
 
+#[cfg(unix)]
 fn read_all_proc_ticks() -> HashMap<u32, u64> {
     let mut map = HashMap::with_capacity(512);
     let Ok(entries) = fs::read_dir("/proc") else {
@@ -459,6 +480,7 @@ fn read_all_proc_ticks() -> HashMap<u32, u64> {
     map
 }
 
+#[cfg(any(unix, test))]
 pub(crate) struct ParsedStat {
     comm: String,
     state: char,
@@ -469,6 +491,7 @@ pub(crate) struct ParsedStat {
     rss_pages: u64,
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn parse_proc_stat(raw: &str) -> Option<ParsedStat> {
     let open = raw.find('(')?;
     let close = raw.rfind(')')?;
@@ -513,6 +536,7 @@ pub(crate) fn parse_proc_stat(raw: &str) -> Option<ParsedStat> {
     })
 }
 
+#[cfg(unix)]
 fn read_cwd(pid: u32) -> String {
     match fs::read_link(format!("/proc/{pid}/cwd")) {
         Ok(p) => {
@@ -528,6 +552,7 @@ fn read_cwd(pid: u32) -> String {
     }
 }
 
+#[cfg(unix)]
 fn read_status_uid_swap(pid: u32) -> (u32, u64) {
     let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/status")) else {
         return (0, 0);
@@ -565,6 +590,7 @@ fn read_status_uid_swap(pid: u32) -> (u32, u64) {
     (uid, swap_kib)
 }
 
+#[cfg(unix)]
 fn read_cmdline(pid: u32, fallback_comm: &str) -> String {
     let Ok(bytes) = fs::read(format!("/proc/{pid}/cmdline")) else {
         return fallback_comm.to_string();
@@ -608,6 +634,7 @@ fn read_cmdline(pid: u32, fallback_comm: &str) -> String {
     }
 }
 
+#[cfg(unix)]
 fn read_proc_stat() -> (CpuTimes, Vec<CpuTimes>) {
     let Ok(raw) = fs::read_to_string("/proc/stat") else {
         return (CpuTimes::default(), Vec::new());
@@ -631,6 +658,7 @@ fn read_proc_stat() -> (CpuTimes, Vec<CpuTimes>) {
     (total, cores)
 }
 
+#[cfg(unix)]
 fn parse_cpu_line(rest: &str) -> CpuTimes {
     let mut nums = rest
         .split_whitespace()
@@ -648,6 +676,7 @@ fn parse_cpu_line(rest: &str) -> CpuTimes {
     CpuTimes { active, total }
 }
 
+#[cfg(unix)]
 fn cpu_delta_pct(prev: CpuTimes, cur: CpuTimes) -> f64 {
     let dt = cur.total.saturating_sub(prev.total);
     if dt == 0 {
@@ -657,6 +686,7 @@ fn cpu_delta_pct(prev: CpuTimes, cur: CpuTimes) -> f64 {
     ((da as f64 / dt as f64) * 100.0).clamp(0.0, 100.0)
 }
 
+#[cfg(any(unix, test))]
 pub(crate) fn parse_meminfo(raw: &str) -> MemInfo {
     let mut total = 0u64;
     let mut free = 0u64;
@@ -706,6 +736,7 @@ pub(crate) fn parse_meminfo(raw: &str) -> MemInfo {
     }
 }
 
+#[cfg(unix)]
 fn read_meminfo() -> MemInfo {
     fs::read_to_string("/proc/meminfo")
         .map(|s| parse_meminfo(&s))
@@ -720,6 +751,7 @@ fn read_meminfo() -> MemInfo {
         })
 }
 
+#[cfg(unix)]
 fn read_uptime() -> u64 {
     fs::read_to_string("/proc/uptime")
         .ok()
@@ -728,6 +760,7 @@ fn read_uptime() -> u64 {
         .unwrap_or(0)
 }
 
+#[cfg(unix)]
 fn read_loadavg() -> (f64, f64, f64) {
     let Ok(raw) = fs::read_to_string("/proc/loadavg") else {
         return (0.0, 0.0, 0.0);
@@ -852,7 +885,7 @@ pub fn build_command_groups(
     groups
 }
 
-fn select_top_processes(procs: &mut Vec<ProcessInfo>, limit: usize) -> Vec<ProcessInfo> {
+pub fn select_top_processes(procs: &mut Vec<ProcessInfo>, limit: usize) -> Vec<ProcessInfo> {
     if procs.len() <= limit {
         procs.sort_by(|a, b| {
             let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));

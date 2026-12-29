@@ -1,5 +1,5 @@
 import { buildProcessTree, escHtml, filterAndSortProcs, fmtKib, fmtMib, fmtUptime, heatColor, pctLevel } from "./format.ts";
-import type { DashboardSnapshot, RemoteNodeSnapshot, SortKey } from "./types.ts";
+import type { DashboardSnapshot, GpuInfo, LocalSnapshot, RemoteNodeSnapshot, SortKey } from "./types.ts";
 
 export interface UiState {
   activeTab: "local" | "cluster" | string;
@@ -60,8 +60,40 @@ export function renderNodeStrip(
   container.innerHTML = parts.join("");
 }
 
-export function renderLocalDashboard(snap: DashboardSnapshot, state: UiState): void {
-  const l = snap.local;
+export function remoteAsLocal(node: RemoteNodeSnapshot): LocalSnapshot {
+  const cores = Math.max(1, Math.min(64, node.cpu_count || 1));
+  return {
+    hostname: node.hostname ? `${node.alias} (${node.hostname})` : node.alias,
+    kernel: node.kernel || `SSH · ${node.status}${node.latency_ms ? ` · ${node.latency_ms}ms` : ""}`,
+    uptime_sec: node.uptime_sec,
+    load_1: node.load_1,
+    load_5: node.load_5 ?? node.load_1,
+    load_15: node.load_15 ?? node.load_1,
+    cpu_total_pct: node.cpu_pct,
+    cpu_cores_pct: Array.from({ length: cores }, () => node.cpu_pct),
+    mem: {
+      total_kib: node.mem_total_kib,
+      used_kib: node.mem_used_kib,
+      available_kib: node.mem_available_kib || Math.max(0, node.mem_total_kib - node.mem_used_kib),
+      cached_kib: node.mem_cached_kib || 0,
+      buffers_kib: 0,
+      swap_total_kib: node.swap_total_kib || 0,
+      swap_used_kib: node.swap_used_kib || 0,
+    },
+    proc_total: node.proc_total || node.processes.length,
+    proc_running: node.proc_running || 0,
+    command_groups: node.command_groups || [],
+    processes: node.processes || [],
+  };
+}
+
+export function renderLocalDashboard(
+  snap: DashboardSnapshot,
+  state: UiState,
+  overrideHost?: { local: LocalSnapshot; gpus: GpuInfo[]; remote?: RemoteNodeSnapshot },
+): void {
+  const l = overrideHost ? overrideHost.local : snap.local;
+  const gpus = overrideHost ? overrideHost.gpus : snap.gpus;
 
   // Header badges
   setText("hostBadge", `${l.hostname} · ${l.kernel}`);
@@ -107,15 +139,15 @@ export function renderLocalDashboard(snap: DashboardSnapshot, state: UiState): v
 
   // GPU KPI
   const gpuList = document.getElementById("gpuList");
-  if (snap.gpus.length === 0) {
-    setText("gpuSummary", "no NVIDIA GPU");
-    if (gpuList) gpuList.innerHTML = `<div class="muted mono">No NVIDIA GPU detected</div>`;
+  if (gpus.length === 0) {
+    setText("gpuSummary", "no GPU");
+    if (gpuList) gpuList.innerHTML = `<div class="muted mono">No GPU detected</div>`;
   } else {
-    const totalUsed = snap.gpus.reduce((s, g) => s + g.mem_used_mib, 0);
-    const totalCap = snap.gpus.reduce((s, g) => s + g.mem_total_mib, 0);
-    setText("gpuSummary", `${snap.gpus.length} GPU · ${fmtMib(totalUsed)} / ${fmtMib(totalCap)}`);
+    const totalUsed = gpus.reduce((s, g) => s + g.mem_used_mib, 0);
+    const totalCap = gpus.reduce((s, g) => s + g.mem_total_mib, 0);
+    setText("gpuSummary", `${gpus.length} GPU · ${fmtMib(totalUsed)} / ${fmtMib(totalCap)}`);
     if (gpuList) {
-      gpuList.innerHTML = snap.gpus
+      gpuList.innerHTML = gpus
         .map((g) => {
           const vramPct = g.mem_total_mib > 0 ? (g.mem_used_mib / g.mem_total_mib) * 100 : 0;
           const chips = g.processes
@@ -247,63 +279,20 @@ export function renderLocalDashboard(snap: DashboardSnapshot, state: UiState): v
   }
 }
 
-export function renderRemoteNode(container: HTMLElement, node: RemoteNodeSnapshot): void {
-  const memPct = node.mem_total_kib > 0 ? (node.mem_used_kib / node.mem_total_kib) * 100 : 0;
+export function renderRemoteBanner(container: HTMLElement, node: RemoteNodeSnapshot): void {
   const errHtml = node.error ? `<div class="err-box mono">Probe error: ${escHtml(node.error)}</div>` : "";
-
-  const gpuHtml = node.gpus.length === 0
-    ? `<div class="muted mono">No GPU reported</div>`
-    : node.gpus
-      .map((g) => {
-        const vp = g.mem_total_mib > 0 ? (g.mem_used_mib / g.mem_total_mib) * 100 : 0;
-        return `<div class="gpu-item">` +
-          `<div class="gpu-top"><span class="gpu-name">GPU${g.index} ${escHtml(g.name)}</span>` +
-          `<span class="mono"><strong>${g.util_pct}%</strong> · ${g.mem_used_mib}/${g.mem_total_mib} MiB</span></div>` +
-          `<div class="bar-track"><div class="bar-fill gpu" style="width:${vp.toFixed(1)}%"></div></div>` +
-          `<div class="gpu-stats mono"><span>${g.temp_c}°C</span><span>${g.power_w.toFixed(0)}/${g.power_limit_w.toFixed(0)}W</span></div>` +
-          `</div>`;
-      })
-      .join("");
-
-  const procRows = node.top_procs.length === 0
-    ? `<tr><td colspan="5" class="muted mono">No process telemetry yet — click Probe Node.</td></tr>`
-    : node.top_procs
-      .map(
-        (p) =>
-          `<tr>` +
-          `<td class="num mono muted">${p.pid}</td>` +
-          `<td class="mono muted">${escHtml(p.user)}</td>` +
-          `<td class="num mono">${fmtKib(p.rss_kib)}</td>` +
-          `<td class="num mono">${p.cpu_pct.toFixed(1)}%</td>` +
-          `<td class="cmd-cell"><div class="cmd-main mono">${escHtml(p.comm)}</div><div class="cmd-args mono">${escHtml(p.cmdline)}</div></td>` +
-          `</tr>`,
-      )
-      .join("");
-
   container.innerHTML =
     `<section class="card remote-head">` +
-    `<div><strong style="font-size:16px">${escHtml(node.alias)}</strong> ` +
-    `<span class="badge mono">${escHtml(node.target)}</span> ` +
+    `<div><strong style="font-size:15px">SSH: ${escHtml(node.alias)}</strong> ` +
+    `<span class="badge mono">${escHtml(node.hostname || node.target)}</span> ` +
     `<span class="badge mono">${escHtml(node.status)}${node.latency_ms ? ` · ${node.latency_ms}ms` : ""}</span>` +
     (node.active_sessions > 0 ? ` <span class="badge ok">SSH×${node.active_sessions} active</span>` : "") +
     `</div>` +
     `<div style="display:flex;gap:8px">` +
-    `<button class="btn" data-probe="${escHtml(node.alias)}">Probe Node</button>` +
-    `<button class="btn" data-tab="local">Back to Local</button>` +
+    `<button class="btn small" data-probe="${escHtml(node.alias)}">Re-Probe</button>` +
+    `<button class="btn small" data-tab="local">Back to Local</button>` +
     `</div>` +
-    `</section>` +
-    errHtml +
-    `<section class="kpi-grid">` +
-    `<article class="card"><div class="card-head"><span>REMOTE MEMORY</span><span class="mono muted">${escHtml(node.hostname || node.alias)}</span></div>` +
-    `<div class="kpi-main"><strong class="mono big">${memPct.toFixed(1)}%</strong><span class="mono sub">${fmtKib(node.mem_used_kib)} / ${fmtKib(node.mem_total_kib)}</span></div>` +
-    `<div class="bar-track"><div class="bar-fill used" style="width:${memPct.toFixed(1)}%"></div></div></article>` +
-    `<article class="card"><div class="card-head"><span>REMOTE CPU</span><span class="mono muted">load ${node.load_1.toFixed(2)}</span></div>` +
-    `<div class="kpi-main"><strong class="mono big">${node.cpu_pct.toFixed(1)}%</strong><span class="mono sub">up ${fmtUptime(node.uptime_sec)}</span></div></article>` +
-    `<article class="card"><div class="card-head"><span>REMOTE GPU</span><span class="mono muted">${node.gpus.length} GPU</span></div><div class="gpu-list">${gpuHtml}</div></article>` +
-    `</section>` +
-    `<section class="panel"><div class="panel-head"><span>TOP MEMORY PROCESSES ON ${escHtml(node.alias.toUpperCase())}</span></div>` +
-    `<div class="table-wrap"><table><thead><tr><th class="num">PID</th><th>USER</th><th class="num">RSS</th><th class="num">CPU%</th><th>COMMAND</th></tr></thead>` +
-    `<tbody>${procRows}</tbody></table></div></section>`;
+    `</section>${errHtml}`;
 }
 
 export function renderClusterView(container: HTMLElement, snap: DashboardSnapshot): void {

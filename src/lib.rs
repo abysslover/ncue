@@ -6,6 +6,11 @@ pub mod server;
 pub mod ssh;
 pub mod tree;
 pub mod tui;
+#[cfg(windows)]
+pub mod win_gui;
+#[cfg(windows)]
+pub mod win_proc;
+#[cfg(unix)]
 pub mod x11_gui;
 
 use crate::gpu::GpuInfo;

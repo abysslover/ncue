@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Read;
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,6 +11,7 @@ use crate::procfs::{self_rss_kib, ProcCollector};
 use crate::ssh::SshManager;
 use crate::DashboardSnapshot;
 
+#[cfg(unix)]
 extern "C" {
     fn isatty(fd: i32) -> i32;
     fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
@@ -16,15 +19,24 @@ extern "C" {
     fn ioctl(fd: i32, request: u64, ...) -> i32;
 }
 
+#[cfg(unix)]
 const STDIN_FD: i32 = 0;
+#[cfg(unix)]
 const STDOUT_FD: i32 = 1;
+#[cfg(unix)]
 const TCSANOW: i32 = 0;
+#[cfg(unix)]
 const ICANON: u32 = 0x0002;
+#[cfg(unix)]
 const ECHO: u32 = 0x0008;
+#[cfg(unix)]
 const VMIN: usize = 6;
+#[cfg(unix)]
 const VTIME: usize = 5;
+#[cfg(unix)]
 const TIOCGWINSZ: u64 = 0x5413;
 
+#[cfg(unix)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Termios {
@@ -38,6 +50,7 @@ struct Termios {
     c_ospeed: u32,
 }
 
+#[cfg(unix)]
 #[repr(C)]
 #[derive(Default)]
 struct WinSize {
@@ -47,11 +60,13 @@ struct WinSize {
     ws_ypixel: u16,
 }
 
+#[cfg(unix)]
 struct RawTermGuard {
     orig: Termios,
     active: bool,
 }
 
+#[cfg(unix)]
 impl RawTermGuard {
     fn enter() -> Self {
         let mut orig = Termios {
@@ -88,6 +103,7 @@ impl RawTermGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawTermGuard {
     fn drop(&mut self) {
         if self.active {
@@ -98,6 +114,170 @@ impl Drop for RawTermGuard {
     }
 }
 
+#[cfg(windows)]
+mod win_term {
+    use std::ffi::c_void;
+    use std::io::{self, Write};
+
+    type Handle = *mut c_void;
+    type Dword = u32;
+    type Bool = i32;
+
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: Dword = 0x0004;
+    const KEY_EVENT: u16 = 0x0001;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SmallRect {
+        left: i16,
+        top: i16,
+        right: i16,
+        bottom: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ConsoleScreenBufferInfo {
+        dw_size: Coord,
+        dw_cursor_position: Coord,
+        w_attributes: u16,
+        sr_window: SmallRect,
+        dw_maximum_window_size: Coord,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct KeyEventRecord {
+        b_key_down: Bool,
+        w_repeat_count: u16,
+        w_virtual_key_code: u16,
+        w_virtual_scan_code: u16,
+        u_char: u16,
+        dw_control_key_state: Dword,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct InputRecord {
+        event_type: u16,
+        _pad: u16,
+        key: KeyEventRecord,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n_std_handle: Dword) -> Handle;
+        fn GetConsoleMode(h_console_handle: Handle, lp_mode: *mut Dword) -> Bool;
+        fn SetConsoleMode(h_console_handle: Handle, dw_mode: Dword) -> Bool;
+        fn GetConsoleScreenBufferInfo(
+            h_console_output: Handle,
+            lp_info: *mut ConsoleScreenBufferInfo,
+        ) -> Bool;
+        fn PeekConsoleInputW(
+            h_console_input: Handle,
+            lp_buffer: *mut InputRecord,
+            n_length: Dword,
+            lp_number_of_events_read: *mut Dword,
+        ) -> Bool;
+        fn ReadConsoleInputW(
+            h_console_input: Handle,
+            lp_buffer: *mut InputRecord,
+            n_length: Dword,
+            lp_number_of_events_read: *mut Dword,
+        ) -> Bool;
+    }
+
+    pub struct RawTermGuard {
+        h_out: Handle,
+        orig_out: Dword,
+        active: bool,
+    }
+
+    impl RawTermGuard {
+        pub fn enter() -> Self {
+            let h_out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+            let mut orig_out = 0u32;
+            let active = if !h_out.is_null() && unsafe { GetConsoleMode(h_out, &mut orig_out) } != 0
+            {
+                let _ = unsafe {
+                    SetConsoleMode(h_out, orig_out | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
+                };
+                let _ = io::stdout().write_all(b"\x1b[?1049h\x1b[?25l");
+                let _ = io::stdout().flush();
+                true
+            } else {
+                false
+            };
+            Self {
+                h_out,
+                orig_out,
+                active,
+            }
+        }
+    }
+
+    impl Drop for RawTermGuard {
+        fn drop(&mut self) {
+            if self.active {
+                let _ = io::stdout().write_all(b"\x1b[?25h\x1b[?1049l");
+                let _ = io::stdout().flush();
+                let _ = unsafe { SetConsoleMode(self.h_out, self.orig_out) };
+            }
+        }
+    }
+
+    pub fn term_size() -> (usize, usize) {
+        let h_out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let mut info = ConsoleScreenBufferInfo::default();
+        if !h_out.is_null() && unsafe { GetConsoleScreenBufferInfo(h_out, &mut info) } != 0 {
+            let cols = (info.sr_window.right - info.sr_window.left + 1).max(40) as usize;
+            let rows = (info.sr_window.bottom - info.sr_window.top + 1).max(16) as usize;
+            (cols, rows)
+        } else {
+            (110, 36)
+        }
+    }
+
+    pub fn poll_key() -> Option<u8> {
+        let h_in = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if h_in.is_null() {
+            return None;
+        }
+        let mut rec = InputRecord {
+            event_type: 0,
+            _pad: 0,
+            key: KeyEventRecord {
+                b_key_down: 0,
+                w_repeat_count: 0,
+                w_virtual_key_code: 0,
+                w_virtual_scan_code: 0,
+                u_char: 0,
+                dw_control_key_state: 0,
+            },
+        };
+        let mut read = 0u32;
+        if unsafe { PeekConsoleInputW(h_in, &mut rec, 1, &mut read) } != 0 && read > 0 {
+            let _ = unsafe { ReadConsoleInputW(h_in, &mut rec, 1, &mut read) };
+            if rec.event_type == KEY_EVENT && rec.key.b_key_down != 0 && rec.key.u_char > 0 {
+                return Some((rec.key.u_char & 0xff) as u8);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+use win_term::RawTermGuard;
+
 #[derive(Clone, Copy)]
 pub enum SortBy {
     Mem,
@@ -105,6 +285,7 @@ pub enum SortBy {
     Gpu,
 }
 
+#[cfg(unix)]
 fn term_size() -> (usize, usize) {
     let mut ws = WinSize::default();
     if unsafe { ioctl(STDOUT_FD, TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 20 && ws.ws_row > 10 {
@@ -112,6 +293,11 @@ fn term_size() -> (usize, usize) {
     } else {
         (110, 36)
     }
+}
+
+#[cfg(windows)]
+fn term_size() -> (usize, usize) {
+    win_term::term_size()
 }
 
 fn fmt_mib(mib: u64) -> String {
@@ -573,9 +759,11 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
 
     let _guard = RawTermGuard::enter();
     let mut sort = SortBy::Mem;
+    #[cfg(unix)]
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut last_draw = Instant::now() - Duration::from_secs(10);
+    #[cfg(unix)]
     let mut key_buf = [0u8; 4];
 
     loop {
@@ -597,31 +785,47 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
             last_draw = Instant::now();
         }
 
-        if let Ok(n) = stdin.read(&mut key_buf) {
-            if n > 0 {
-                match key_buf[0] {
-                    b'q' | b'Q' | 3 => break,
-                    b'm' | b'M' => {
-                        sort = SortBy::Mem;
-                        last_draw = Instant::now() - Duration::from_secs(10);
-                    }
-                    b'c' | b'C' => {
-                        sort = SortBy::Cpu;
-                        last_draw = Instant::now() - Duration::from_secs(10);
-                    }
-                    b'g' | b'G' => {
-                        sort = SortBy::Gpu;
-                        last_draw = Instant::now() - Duration::from_secs(10);
-                    }
-                    b'p' | b'P' => {
-                        ssh_mgr.probe_all_async();
-                        last_draw = Instant::now() - Duration::from_secs(10);
-                    }
-                    b'r' | b'R' => {
-                        last_draw = Instant::now() - Duration::from_secs(10);
-                    }
-                    _ => {}
+        let key_opt: Option<u8> = {
+            #[cfg(unix)]
+            {
+                match stdin.read(&mut key_buf) {
+                    Ok(n) if n > 0 => Some(key_buf[0]),
+                    _ => None,
                 }
+            }
+            #[cfg(windows)]
+            {
+                let k = win_term::poll_key();
+                if k.is_none() {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                k
+            }
+        };
+
+        if let Some(k) = key_opt {
+            match k {
+                b'q' | b'Q' | 3 => break,
+                b'm' | b'M' => {
+                    sort = SortBy::Mem;
+                    last_draw = Instant::now() - Duration::from_secs(10);
+                }
+                b'c' | b'C' => {
+                    sort = SortBy::Cpu;
+                    last_draw = Instant::now() - Duration::from_secs(10);
+                }
+                b'g' | b'G' => {
+                    sort = SortBy::Gpu;
+                    last_draw = Instant::now() - Duration::from_secs(10);
+                }
+                b'p' | b'P' => {
+                    ssh_mgr.probe_all_async();
+                    last_draw = Instant::now() - Duration::from_secs(10);
+                }
+                b'r' | b'R' => {
+                    last_draw = Instant::now() - Duration::from_secs(10);
+                }
+                _ => {}
             }
         }
     }

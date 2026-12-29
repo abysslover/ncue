@@ -1,5 +1,8 @@
 use std::env;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
@@ -13,9 +16,13 @@ use ncue::procfs::{self_rss_kib, ProcCollector};
 use ncue::server::start_server;
 use ncue::ssh::SshManager;
 use ncue::tui::{self, SortBy};
+#[cfg(windows)]
+use ncue::win_gui;
+#[cfg(unix)]
 use ncue::x11_gui;
 use ncue::DashboardSnapshot;
 
+#[cfg(unix)]
 extern "C" {
     fn setsid() -> i32;
 }
@@ -201,11 +208,18 @@ fn spawn_detached(extra_args: &[&str], passthrough: &[String]) -> Result<u32, St
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
             let _ = setsid();
             Ok(())
         });
+    }
+    #[cfg(windows)]
+    {
+        // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+        const DETACHED_FLAGS: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
+        cmd.creation_flags(DETACHED_FLAGS);
     }
     let child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
     Ok(child.id())
@@ -272,6 +286,9 @@ fn main() {
         }
         match spawn_detached(&["--fg"], &cli.raw_args) {
             Ok(pid) => {
+                #[cfg(windows)]
+                println!("\n-> Native Windows GUI opened in background (pid {pid})");
+                #[cfg(unix)]
                 println!("\n-> Native X11 GUI opened in background (pid {pid})");
             }
             Err(e) => {
@@ -364,9 +381,17 @@ fn main() {
             }
         }
         Mode::Gui => {
+            #[cfg(unix)]
             if let Err(e) = x11_gui::run_native_x11_gui(cli.interval_ms, Arc::clone(&ssh_mgr)) {
                 eprintln!(
                     "ncue: native X11 GUI unavailable ({e}); run `ncue tui`, `ncue top`, or `ncue web`"
+                );
+                std::process::exit(1);
+            }
+            #[cfg(windows)]
+            if let Err(e) = win_gui::run_native_win_gui(cli.interval_ms, Arc::clone(&ssh_mgr)) {
+                eprintln!(
+                    "ncue: native Windows GUI unavailable ({e}); run `ncue tui`, `ncue top`, or `ncue web`"
                 );
                 std::process::exit(1);
             }

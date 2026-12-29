@@ -1,5 +1,5 @@
 import { escHtml } from "./format.ts";
-import { renderClusterView, renderLocalDashboard, renderNodeStrip, renderRemoteNode, type UiState } from "./render.ts";
+import { remoteAsLocal, renderClusterView, renderLocalDashboard, renderNodeStrip, renderRemoteBanner, type UiState } from "./render.ts";
 import type { DashboardSnapshot, SortKey } from "./types.ts";
 
 const state: UiState = {
@@ -42,10 +42,16 @@ function redraw(): void {
       redraw();
       return;
     }
-    localEl.hidden = true;
-    clusterEl.hidden = true;
+    // Render the selected SSH node using the exact same unified dashboard layout as local
     remoteEl.hidden = false;
-    renderRemoteNode(remoteEl, node);
+    localEl.hidden = false;
+    clusterEl.hidden = true;
+    renderRemoteBanner(remoteEl, node);
+    renderLocalDashboard(latest, state, {
+      local: remoteAsLocal(node),
+      gpus: node.gpus,
+      remote: node,
+    });
   }
 }
 
@@ -98,13 +104,14 @@ function wireEvents(): void {
     const tabBtn = target.closest<HTMLElement>("[data-tab]");
     if (tabBtn?.dataset.tab) {
       const next = tabBtn.dataset.tab;
-      state.activeTab = next;
-      // Auto-probe idle SSH node when user clicks into it
-      if (next !== "local" && next !== "cluster" && latest) {
-        const node = latest.nodes.find((n) => n.alias === next);
-        if (node && node.status === "idle") {
-          void probeNode(next);
-        }
+      if (state.activeTab !== next) {
+        state.activeTab = next;
+        state.groupFilter = null;
+        state.expandedPids.clear();
+      }
+      // Probe selected SSH node immediately so unified view has fresh telemetry
+      if (next !== "local" && next !== "cluster") {
+        void probeNode(next);
       }
       redraw();
       return;
@@ -256,3 +263,9 @@ void fetch("/api/snapshot")
   })
   .catch(() => {});
 connectSse();
+// Keep actively viewed SSH node fresh every 3s
+setInterval(() => {
+  if (!state.paused && state.activeTab !== "local" && state.activeTab !== "cluster") {
+    void probeNode(state.activeTab);
+  }
+}, 3000);

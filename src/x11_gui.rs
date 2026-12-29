@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::gpu::GpuCollector;
+use crate::gpu::{GpuCollector, GpuInfo};
 use crate::gui::has_display;
-use crate::procfs::{self_rss_kib, ProcCollector};
-use crate::ssh::SshManager;
+use crate::procfs::{self_rss_kib, LocalSnapshot, ProcCollector};
+use crate::ssh::{RemoteNodeSnapshot, SshManager};
 use crate::tree::{build_process_tree, TreeSort};
 use crate::DashboardSnapshot;
 
@@ -370,8 +370,8 @@ enum HitAction {
     ToggleTreeNode(u32),
     ToggleTreeMode,
     ToggleExpandAll,
-    SelectNode(usize),
-    SelectNodeAndOpen(usize),
+    FocusLocal,
+    FocusRemote(String),
 }
 
 struct HitRect {
@@ -519,6 +519,7 @@ impl<'a> Canvas<'a> {
 
 struct UiState {
     tab: ViewTab,
+    active_remote: Option<String>,
     sort: SortBy,
     paused: bool,
     group_filter: Option<String>,
@@ -526,7 +527,6 @@ struct UiState {
     expand_all: bool,
     expanded_pids: HashSet<u32>,
     proc_scroll: usize,
-    node_selected: usize,
     node_scroll: usize,
     mouse_x: i32,
     mouse_y: i32,
@@ -650,6 +650,7 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
     let dirty = Arc::new(AtomicBool::new(true));
     let paused_flag = Arc::new(AtomicBool::new(false));
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let focused_remote: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
 
     // Background telemetry sampler (never blocks X11 UI thread)
     let sampler_snap = Arc::clone(&shared_snap);
@@ -657,12 +658,14 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
     let sampler_paused = Arc::clone(&paused_flag);
     let sampler_stop = Arc::clone(&stop_flag);
     let sampler_ssh = Arc::clone(&ssh_mgr);
+    let sampler_remote = Arc::clone(&focused_remote);
     let sampler_handle = thread::Builder::new()
         .name("ncue-gui-poll".into())
         .stack_size(512 * 1024)
         .spawn(move || {
             let mut last_disc = Instant::now();
             let mut last_active_probe = Instant::now();
+            let mut last_focused_probe = Instant::now() - Duration::from_secs(10);
             while !sampler_stop.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(interval_ms));
                 if sampler_stop.load(Ordering::Relaxed) {
@@ -678,6 +681,12 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
                 if last_active_probe.elapsed() >= Duration::from_secs(12) {
                     sampler_ssh.probe_active_async();
                     last_active_probe = Instant::now();
+                }
+                if last_focused_probe.elapsed() >= Duration::from_secs(3) {
+                    if let Some(ref alias) = *sampler_remote.lock().unwrap() {
+                        sampler_ssh.probe_one_async(alias);
+                    }
+                    last_focused_probe = Instant::now();
                 }
                 let (gpus, gpu_pids) = gpu.sample();
                 let local = proc.sample(&gpu_pids);
@@ -697,6 +706,7 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
 
     let mut ui = UiState {
         tab: ViewTab::Local,
+        active_remote: None,
         sort: SortBy::Mem,
         paused: false,
         group_filter: None,
@@ -704,7 +714,6 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
         expand_all: false,
         expanded_pids: HashSet::new(),
         proc_scroll: 0,
-        node_selected: 0,
         node_scroll: 0,
         mouse_x: -1,
         mouse_y: -1,
@@ -777,7 +786,14 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
                     let ks = unsafe { (x11.lookup_keysym)(&mut ke, 0) };
                     match ks {
                         0x71 | 0x51 => running = false, // q / Q
-                        0x31 => ui.tab = ViewTab::Local,
+                        0x31 => {
+                            ui.tab = ViewTab::Local;
+                            ui.active_remote = None;
+                            ui.group_filter = None;
+                            ui.expanded_pids.clear();
+                            ui.proc_scroll = 0;
+                            *focused_remote.lock().unwrap() = None;
+                        }
                         0x32 => ui.tab = ViewTab::Ssh,
                         0x6d | 0x4d => {
                             ui.sort = SortBy::Mem;
@@ -821,11 +837,11 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
                         }
                         XK_UP => match ui.tab {
                             ViewTab::Local => ui.proc_scroll = ui.proc_scroll.saturating_sub(1),
-                            ViewTab::Ssh => ui.node_selected = ui.node_selected.saturating_sub(1),
+                            ViewTab::Ssh => ui.node_scroll = ui.node_scroll.saturating_sub(1),
                         },
                         XK_DOWN => match ui.tab {
                             ViewTab::Local => ui.proc_scroll = ui.proc_scroll.saturating_add(1),
-                            ViewTab::Ssh => ui.node_selected = ui.node_selected.saturating_add(1),
+                            ViewTab::Ssh => ui.node_scroll = ui.node_scroll.saturating_add(1),
                         },
                         XK_PAGE_UP => ui.proc_scroll = ui.proc_scroll.saturating_sub(10),
                         XK_PAGE_DOWN => ui.proc_scroll = ui.proc_scroll.saturating_add(10),
@@ -845,6 +861,26 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
                                 {
                                     match &h.action {
                                         HitAction::Tab(t) => ui.tab = *t,
+                                        HitAction::FocusLocal => {
+                                            ui.tab = ViewTab::Local;
+                                            ui.active_remote = None;
+                                            ui.group_filter = None;
+                                            ui.expanded_pids.clear();
+                                            ui.proc_scroll = 0;
+                                            *focused_remote.lock().unwrap() = None;
+                                        }
+                                        HitAction::FocusRemote(alias) => {
+                                            ui.tab = ViewTab::Local;
+                                            let changed = ui.active_remote.as_deref() != Some(alias.as_str());
+                                            ui.active_remote = Some(alias.clone());
+                                            if changed {
+                                                ui.group_filter = None;
+                                                ui.expanded_pids.clear();
+                                                ui.proc_scroll = 0;
+                                            }
+                                            *focused_remote.lock().unwrap() = Some(alias.clone());
+                                            ssh_mgr.probe_one_async(alias);
+                                        }
                                         HitAction::Sort(s) => {
                                             ui.sort = *s;
                                             ui.proc_scroll = 0;
@@ -892,13 +928,6 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
                                             }
                                             ui.proc_scroll = 0;
                                         }
-                                        HitAction::SelectNode(idx) => {
-                                            ui.node_selected = *idx;
-                                        }
-                                        HitAction::SelectNodeAndOpen(idx) => {
-                                            ui.node_selected = *idx;
-                                            ui.tab = ViewTab::Ssh;
-                                        }
                                     }
                                     dirty.store(true, Ordering::Release);
                                     break;
@@ -910,7 +939,7 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
                             if ui.tab == ViewTab::Local {
                                 ui.proc_scroll = ui.proc_scroll.saturating_sub(3);
                             } else {
-                                ui.node_selected = ui.node_selected.saturating_sub(1);
+                                ui.node_scroll = ui.node_scroll.saturating_sub(2);
                             }
                             dirty.store(true, Ordering::Release);
                         }
@@ -919,7 +948,7 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
                             if ui.tab == ViewTab::Local {
                                 ui.proc_scroll = ui.proc_scroll.saturating_add(3);
                             } else {
-                                ui.node_selected = ui.node_selected.saturating_add(1);
+                                ui.node_scroll = ui.node_scroll.saturating_add(2);
                             }
                             dirty.store(true, Ordering::Release);
                         }
@@ -1027,16 +1056,43 @@ fn render_frame(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
     c.fill(14, 17, 10, 10, if ui.paused { WARN } else { OK });
     c.text(32, 27, "ncue", TEXT, c.font_bold);
 
-    let l = &snap.local;
-    let host_info = format!(
-        "{}  up {}  load {:.2} {:.2} {:.2}",
-        l.hostname,
-        fmt_uptime(l.uptime_sec),
-        l.load_1,
-        l.load_5,
-        l.load_15
+    let active_remote_node: Option<&RemoteNodeSnapshot> = ui
+        .active_remote
+        .as_deref()
+        .and_then(|alias| snap.nodes.iter().find(|n| n.alias == alias));
+
+    let host_info = if let Some(rn) = active_remote_node {
+        format!(
+            "[SSH: {}] {}  {}  rtt {}ms  up {}  load {:.2} {:.2} {:.2}",
+            rn.alias,
+            if rn.hostname.is_empty() { &rn.target } else { &rn.hostname },
+            rn.status,
+            rn.latency_ms,
+            fmt_uptime(rn.uptime_sec),
+            rn.load_1,
+            rn.load_5,
+            rn.load_15
+        )
+    } else {
+        let l = &snap.local;
+        format!(
+            "{}  up {}  load {:.2} {:.2} {:.2}",
+            l.hostname,
+            fmt_uptime(l.uptime_sec),
+            l.load_1,
+            l.load_5,
+            l.load_15
+        )
+    };
+    c.text_trunc(
+        76,
+        27,
+        &host_info,
+        w - 600,
+        8,
+        if active_remote_node.is_some() { ACCENT } else { MUTED },
+        if active_remote_node.is_some() { c.font_bold } else { c.font_reg },
     );
-    c.text_trunc(76, 27, &host_info, w - 580, 8, MUTED, c.font_reg);
 
     // Self RSS badge
     let rss_lbl = format!("ncue {:.2}M", snap.self_rss_kib as f64 / 1024.0);
@@ -1057,7 +1113,11 @@ fn render_frame(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
         HitAction::TogglePause,
     );
     rx -= 90;
-    c.button(rx, 10, 84, 24, "PROBE SSH", false, HitAction::ProbeAll);
+    if let Some(rn) = active_remote_node {
+        c.button(rx, 10, 84, 24, "RE-PROBE", false, HitAction::ProbeOne(rn.alias.clone()));
+    } else {
+        c.button(rx, 10, 84, 24, "PROBE SSH", false, HitAction::ProbeAll);
+    }
 
     // View Tabs
     let online_cnt = snap.nodes.iter().filter(|n| n.status == "online").count();
@@ -1066,26 +1126,49 @@ fn render_frame(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
     rx -= ssh_w + 10;
     c.button(rx, 10, ssh_w, 24, &ssh_lbl, ui.tab == ViewTab::Ssh, HitAction::Tab(ViewTab::Ssh));
     rx -= 70;
-    c.button(rx, 10, 64, 24, "LOCAL", ui.tab == ViewTab::Local, HitAction::Tab(ViewTab::Local));
+    c.button(
+        rx,
+        10,
+        64,
+        24,
+        "LOCAL",
+        ui.tab == ViewTab::Local && active_remote_node.is_none(),
+        HitAction::FocusLocal,
+    );
 
     // Draw self RSS pill to the left of tabs if space allows
     let pill_x = rx - rss_w - 10;
-    if pill_x > 360 {
+    if pill_x > 380 {
         c.fill(pill_x, 11, rss_w, 22, OK_BG);
         c.stroke(pill_x, 11, rss_w, 22, 0x1e4d32);
         c.text(pill_x + 7, 26, &rss_lbl, 0x86efac, c.font_reg);
     }
 
     match ui.tab {
-        ViewTab::Local => render_local(c, w, h, snap, ui),
+        ViewTab::Local => {
+            if let Some(rn) = active_remote_node {
+                let view = rn.as_local_view();
+                render_host_dashboard(c, w, h, &view, &rn.gpus, &snap.nodes, Some(rn), ui);
+            } else {
+                render_host_dashboard(c, w, h, &snap.local, &snap.gpus, &snap.nodes, None, ui);
+            }
+        }
         ViewTab::Ssh => render_ssh_view(c, w, h, snap, ui),
     }
 }
 
-fn render_local(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui: &mut UiState) {
+fn render_host_dashboard(
+    c: &mut Canvas<'_>,
+    w: i32,
+    h: i32,
+    l: &LocalSnapshot,
+    gpus: &[GpuInfo],
+    nodes: &[RemoteNodeSnapshot],
+    remote_meta: Option<&RemoteNodeSnapshot>,
+    ui: &mut UiState,
+) {
     let pad = 12;
     let gap = 10;
-    let l = &snap.local;
 
     // 1) KPI Row (y = 54, height = 136)
     let kpi_y = 54;
@@ -1181,19 +1264,29 @@ fn render_local(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
         c.fill(bx, chart_y + chart_h - 3 - bh, bw, bh, pct_color(pct));
     }
 
-    // -- GPU Card --
+    // -- GPU Card (supports 1-2 GPUs detailed or 3-8 GPUs compact 2-col grid) --
     let gx = cx + cpu_w + gap;
-    let gpu_hdr = if snap.gpus.is_empty() {
+    let gpu_hdr = if gpus.is_empty() {
         "none".to_string()
     } else {
-        format!("{} GPU", snap.gpus.len())
+        let used: u64 = gpus.iter().map(|g| g.mem_used_mib).sum();
+        let tot: u64 = gpus.iter().map(|g| g.mem_total_mib).sum();
+        format!("{} GPU | {}/{}", gpus.len(), fmt_mib(used), fmt_mib(tot))
     };
     c.panel(gx, kpi_y, gpu_w, kpi_h, "GPU (GPUSTAT)", &gpu_hdr);
-    if snap.gpus.is_empty() {
-        c.text(gx + 12, kpi_y + 58, "No NVIDIA GPU detected", MUTED, c.font_reg);
-    } else {
+    if gpus.is_empty() {
+        if let Some(rn) = remote_meta {
+            if let Some(ref err) = rn.error {
+                c.text_trunc(gx + 12, kpi_y + 58, &format!("SSH err: {err}"), gpu_w - 24, 8, 0xfca5a5, c.font_reg);
+            } else {
+                c.text(gx + 12, kpi_y + 58, "No GPU reported on remote host", MUTED, c.font_reg);
+            }
+        } else {
+            c.text(gx + 12, kpi_y + 58, "No GPU detected", MUTED, c.font_reg);
+        }
+    } else if gpus.len() <= 2 {
         let mut gy = kpi_y + 38;
-        for g in snap.gpus.iter().take(2) {
+        for g in gpus {
             let vram_pct = if g.mem_total_mib > 0 {
                 (g.mem_used_mib as f64 / g.mem_total_mib as f64) * 100.0
             } else {
@@ -1225,6 +1318,32 @@ fn render_local(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
                 c.text_trunc(gx + 12, gy + 49, &plist, gpu_w - 24, 8, GPU_TEXT, c.font_reg);
             }
             gy += 58;
+        }
+    } else {
+        // Compact 2-column grid for multi-GPU servers (e.g. 8x RTX 3090 on ahn-elim)
+        let cols = 2;
+        let cell_w = (gpu_w - 30) / cols;
+        let cell_h = 24;
+        for (i, g) in gpus.iter().take(8).enumerate() {
+            let col = (i as i32) % cols;
+            let row = (i as i32) / cols;
+            let cx0 = gx + 10 + col * (cell_w + 8);
+            let cy0 = kpi_y + 30 + row * (cell_h + 2);
+            let vp = if g.mem_total_mib > 0 {
+                (g.mem_used_mib as f64 / g.mem_total_mib as f64) * 100.0
+            } else {
+                0.0
+            };
+            let lbl = format!(
+                "G{} {:>2}% {}/{} {}C",
+                g.index,
+                g.util_pct,
+                fmt_mib(g.mem_used_mib),
+                fmt_mib(g.mem_total_mib),
+                g.temp_c
+            );
+            c.text_trunc(cx0, cy0 + 11, &lbl, cell_w, 8, if vp >= 50.0 { GPU_TEXT } else { TEXT }, c.font_reg);
+            c.bar(cx0, cy0 + 15, cell_w, 5, vp, if vp >= 85.0 { HOT } else { GPU });
         }
     }
 
@@ -1631,21 +1750,41 @@ fn render_local(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
         }
     }
 
-    // 3) Bottom SSH Summary Bar
+    // 3) Bottom Node Switcher Bar (LOCAL + SSH NODES)
     let fy = h - footer_h - pad;
     c.fill(pad, fy, w - pad * 2, footer_h, PANEL);
     c.stroke(pad, fy, w - pad * 2, footer_h, BORDER);
-    c.text(pad + 12, fy + 28, "SSH NODES:", MUTED, c.font_bold);
+    c.text(pad + 12, fy + 28, "NODES:", MUTED, c.font_bold);
 
-    let mut nx = pad + 104;
-    if snap.nodes.is_empty() {
-        c.text(nx, fy + 28, "none found (~/.ssh/config or active ssh)", MUTED, c.font_reg);
+    let mut nx = pad + 72;
+    let is_local_active = ui.active_remote.is_none();
+    let local_pill_w = 68;
+    c.fill(nx, fy + 9, local_pill_w, 28, if is_local_active { ACCENT_BG } else { PANEL2 });
+    c.stroke(nx, fy + 9, local_pill_w, 28, if is_local_active { ACCENT } else { BORDER });
+    c.fill(nx + 8, fy + 19, 8, 8, OK);
+    c.text(nx + 20, fy + 27, "LOCAL", TEXT, c.font_bold);
+    c.hits.push(HitRect {
+        x: nx,
+        y: fy + 9,
+        w: local_pill_w,
+        h: 28,
+        action: HitAction::FocusLocal,
+    });
+    nx += local_pill_w + 8;
+
+    if nodes.is_empty() {
+        c.text(nx, fy + 28, "no SSH hosts (~/.ssh/config or active ssh)", MUTED, c.font_reg);
     } else {
-        for (i, n) in snap.nodes.iter().enumerate() {
+        for n in nodes {
             let dot_clr = status_color(&n.status);
+            let is_sel = ui.active_remote.as_deref() == Some(n.alias.as_str());
             let txt = if n.status == "online" {
-                let g = n.gpus.first().map(|g| format!(" G:{}%", g.util_pct)).unwrap_or_default();
-                format!("{} C:{:.0}% M:{}{}", n.alias, n.cpu_pct, fmt_kib(n.mem_used_kib), g)
+                let g = n.gpus.iter().map(|g| g.mem_used_mib).sum::<u64>();
+                if g > 0 {
+                    format!("{} C:{:.0}% G:{}", n.alias, n.cpu_pct, fmt_mib(g))
+                } else {
+                    format!("{} C:{:.0}% M:{}", n.alias, n.cpu_pct, fmt_kib(n.mem_used_kib))
+                }
             } else if n.active_sessions > 0 {
                 format!("{} [SSHx{}] {}", n.alias, n.active_sessions, n.status)
             } else {
@@ -1655,16 +1794,28 @@ fn render_local(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
             if nx + pw > w - pad - 12 {
                 break;
             }
-            c.fill(nx, fy + 9, pw, 28, PANEL2);
-            c.stroke(nx, fy + 9, pw, 28, if n.active_sessions > 0 { OK } else { BORDER });
+            c.fill(nx, fy + 9, pw, 28, if is_sel { ACCENT_BG } else { PANEL2 });
+            c.stroke(
+                nx,
+                fy + 9,
+                pw,
+                28,
+                if is_sel {
+                    ACCENT
+                } else if n.active_sessions > 0 {
+                    OK
+                } else {
+                    BORDER
+                },
+            );
             c.fill(nx + 8, fy + 19, 8, 8, dot_clr);
-            c.text(nx + 20, fy + 27, &txt, TEXT, c.font_reg);
+            c.text(nx + 20, fy + 27, &txt, TEXT, if is_sel { c.font_bold } else { c.font_reg });
             c.hits.push(HitRect {
                 x: nx,
                 y: fy + 9,
                 w: pw,
                 h: 28,
-                action: HitAction::SelectNodeAndOpen(i),
+                action: HitAction::FocusRemote(n.alias.clone()),
             });
             nx += pw + 8;
         }
@@ -1673,161 +1824,166 @@ fn render_local(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
 
 fn render_ssh_view(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui: &mut UiState) {
     let pad = 12;
-    let gap = 10;
     let y = 54;
     let vh = (h - y - pad).max(200);
-    let left_w = ((w - pad * 2 - gap) * 46) / 100;
-    let right_w = w - pad * 2 - gap - left_w;
+    let vw = w - pad * 2;
 
-    // Left: All SSH Nodes list
-    let cnt_lbl = format!("{} hosts", snap.nodes.len());
-    c.panel(pad, y, left_w, vh, "DISCOVERED SSH NODES", &cnt_lbl);
-    c.text(pad + 12, y + 42, "ALIAS            ST      RTT   CPU%  MEMORY        GPU", MUTED, c.font_bold);
-    c.hline(pad + 8, pad + left_w - 8, y + 48, BORDER);
+    let cnt_lbl = format!("{} hosts | click any node to open full dashboard view", snap.nodes.len());
+    c.panel(pad, y, vw, vh, "ALL NODES (LOCAL + SSH) - CLICK TO INSPECT AS FULL DASHBOARD", &cnt_lbl);
+    c.text(
+        pad + 12,
+        y + 42,
+        "NODE              STATUS    RTT    CPU%   HOST MEM          GPU SUMMARY             TOP MEMORY COMMAND",
+        MUTED,
+        c.font_bold,
+    );
+    c.hline(pad + 8, pad + vw - 8, y + 48, BORDER);
 
-    if !snap.nodes.is_empty() && ui.node_selected >= snap.nodes.len() {
-        ui.node_selected = snap.nodes.len() - 1;
-    }
-    let row_h = 26;
-    let visible = ((vh - 60) / row_h).max(1) as usize;
-    if ui.node_selected < ui.node_scroll {
-        ui.node_scroll = ui.node_selected;
-    } else if ui.node_selected >= ui.node_scroll + visible {
-        ui.node_scroll = ui.node_selected + 1 - visible;
+    let row_h = 28;
+    let visible = ((vh - 64) / row_h).max(1) as usize;
+    let total_rows = 1 + snap.nodes.len();
+    let max_scroll = total_rows.saturating_sub(visible);
+    if ui.node_scroll > max_scroll {
+        ui.node_scroll = max_scroll;
     }
 
     let mut ny = y + 54;
-    for (idx, n) in snap.nodes.iter().enumerate().skip(ui.node_scroll).take(visible) {
-        let sel = idx == ui.node_selected;
-        c.fill(pad + 8, ny, left_w - 16, row_h - 2, if sel { ACCENT_BG } else if idx % 2 == 1 { 0x0f151d } else { PANEL });
-        if sel {
-            c.stroke(pad + 8, ny, left_w - 16, row_h - 2, ACCENT);
-        }
-        c.fill(pad + 14, ny + 8, 8, 8, status_color(&n.status));
+    // Row 0: Local host
+    if ui.node_scroll == 0 {
+        let is_sel = ui.active_remote.is_none();
+        c.fill(pad + 8, ny, vw - 16, row_h - 2, if is_sel { ACCENT_BG } else { PANEL2 });
+        c.stroke(pad + 8, ny, vw - 16, row_h - 2, if is_sel { ACCENT } else { BORDER });
+        c.fill(pad + 14, ny + 9, 8, 8, OK);
+        let gpu_sum = if snap.gpus.is_empty() {
+            "-".to_string()
+        } else {
+            let u: u64 = snap.gpus.iter().map(|g| g.mem_used_mib).sum();
+            let t: u64 = snap.gpus.iter().map(|g| g.mem_total_mib).sum();
+            format!("{}x {}/{}", snap.gpus.len(), fmt_mib(u), fmt_mib(t))
+        };
+        let top_cmd = snap
+            .local
+            .command_groups
+            .first()
+            .map(|g| format!("{} H:{} G:{}", g.name, fmt_kib(g.rss_kib), if g.gpu_mem_mib > 0 { fmt_mib(g.gpu_mem_mib) } else { "-".into() }))
+            .unwrap_or_else(|| "-".into());
+        let mem = format!("{}/{}", fmt_kib(snap.local.mem.used_kib), fmt_kib(snap.local.mem.total_kib));
+        let line = format!(
+            "{:<16} {:<8} {:>5}  {:>5.1}%  {:<16}  {:<22}  {}",
+            trunc_ascii(&format!("{} [LOCAL]", snap.local.hostname), 16),
+            "online",
+            "0ms",
+            snap.local.cpu_total_pct,
+            trunc_ascii(&mem, 16),
+            trunc_ascii(&gpu_sum, 22),
+            top_cmd
+        );
+        c.text_trunc(pad + 28, ny + 18, &line, vw - 44, 8, TEXT, c.font_bold);
+        c.hits.push(HitRect {
+            x: pad + 8,
+            y: ny,
+            w: vw - 16,
+            h: row_h - 2,
+            action: HitAction::FocusLocal,
+        });
+        ny += row_h;
+    }
 
-        let rtt = if n.latency_ms > 0 { format!("{:>4}ms", n.latency_ms) } else { "     -".to_string() };
+    let skip_nodes = ui.node_scroll.saturating_sub(1);
+    let take_nodes = if ui.node_scroll == 0 {
+        visible.saturating_sub(1)
+    } else {
+        visible
+    };
+
+    for (idx, n) in snap.nodes.iter().skip(skip_nodes).take(take_nodes).enumerate() {
+        let is_sel = ui.active_remote.as_deref() == Some(n.alias.as_str());
+        c.fill(
+            pad + 8,
+            ny,
+            vw - 16,
+            row_h - 2,
+            if is_sel {
+                ACCENT_BG
+            } else if idx % 2 == 1 {
+                0x0f151d
+            } else {
+                PANEL
+            },
+        );
+        if is_sel {
+            c.stroke(pad + 8, ny, vw - 16, row_h - 2, ACCENT);
+        }
+        c.fill(pad + 14, ny + 9, 8, 8, status_color(&n.status));
+
+        let rtt = if n.latency_ms > 0 { format!("{}ms", n.latency_ms) } else { "-".to_string() };
         let mem = if n.mem_total_kib > 0 {
             format!("{}/{}", fmt_kib(n.mem_used_kib), fmt_kib(n.mem_total_kib))
         } else {
             "-".to_string()
         };
-        let gpu = n
-            .gpus
+        let gpu_sum = if n.gpus.is_empty() {
+            "-".to_string()
+        } else {
+            let u: u64 = n.gpus.iter().map(|g| g.mem_used_mib).sum();
+            let t: u64 = n.gpus.iter().map(|g| g.mem_total_mib).sum();
+            format!("{}x {}/{}", n.gpus.len(), fmt_mib(u), fmt_mib(t))
+        };
+        let top_cmd = n
+            .command_groups
             .first()
-            .map(|g| format!("{}% {}M", g.util_pct, g.mem_used_mib))
-            .unwrap_or_else(|| "-".to_string());
+            .map(|g| {
+                format!(
+                    "{} (x{}) H:{} | G:{}",
+                    g.name,
+                    g.count,
+                    fmt_kib(g.rss_kib),
+                    if g.gpu_mem_mib > 0 {
+                        format!("{} {}", fmt_mib(g.gpu_mem_mib), g.gpu_kind)
+                    } else {
+                        "-".into()
+                    }
+                )
+            })
+            .or_else(|| n.error.clone())
+            .unwrap_or_else(|| "-".into());
+
+        let alias_lbl = if n.active_sessions > 0 {
+            format!("{} [x{}]", n.alias, n.active_sessions)
+        } else {
+            n.alias.clone()
+        };
         let line = format!(
-            "{:<14} {:<7} {} {:>5.1}%  {:<13} {}",
-            trunc_ascii(&n.alias, 14),
-            trunc_ascii(&n.status, 7),
+            "{:<16} {:<8} {:>5}  {:>5.1}%  {:<16}  {:<22}  {}",
+            trunc_ascii(&alias_lbl, 16),
+            trunc_ascii(&n.status, 8),
             rtt,
             n.cpu_pct,
-            trunc_ascii(&mem, 13),
-            gpu
+            trunc_ascii(&mem, 16),
+            trunc_ascii(&gpu_sum, 22),
+            top_cmd
         );
-        c.text_trunc(pad + 26, ny + 17, &line, left_w - 38, 8, TEXT, c.font_reg);
+        c.text_trunc(pad + 28, ny + 18, &line, vw - 130, 8, TEXT, c.font_reg);
+
+        // Quick probe button on right edge
+        c.button(
+            pad + vw - 92,
+            ny + 3,
+            76,
+            20,
+            "RE-PROBE",
+            false,
+            HitAction::ProbeOne(n.alias.clone()),
+        );
+
         c.hits.push(HitRect {
             x: pad + 8,
             y: ny,
-            w: left_w - 16,
+            w: vw - 108,
             h: row_h - 2,
-            action: HitAction::SelectNode(idx),
+            action: HitAction::FocusRemote(n.alias.clone()),
         });
         ny += row_h;
-    }
-
-    // Right: Selected Remote Node Detail
-    let rx = pad + left_w + gap;
-    if let Some(node) = snap.nodes.get(ui.node_selected) {
-        let title = format!("NODE INSPECTOR: {}", node.alias);
-        c.panel(rx, y, right_w, vh, &title, &node.status);
-        c.button(
-            rx + right_w - 98,
-            y + 5,
-            88,
-            22,
-            "RE-PROBE",
-            false,
-            HitAction::ProbeOne(node.alias.clone()),
-        );
-
-        let meta = format!(
-            "target: {}   host: {}   sessions: {}   load: {:.2}   up: {}",
-            node.target,
-            if node.hostname.is_empty() { "-" } else { &node.hostname },
-            node.active_sessions,
-            node.load_1,
-            fmt_uptime(node.uptime_sec)
-        );
-        c.text_trunc(rx + 12, y + 44, &meta, right_w - 24, 8, MUTED, c.font_reg);
-
-        if let Some(ref err) = node.error {
-            c.fill(rx + 12, y + 54, right_w - 24, 28, 0x2c1215);
-            c.stroke(rx + 12, y + 54, right_w - 24, 28, 0x7f1d1d);
-            c.text_trunc(rx + 20, y + 73, &format!("Error: {err}"), right_w - 40, 8, 0xfecaca, c.font_reg);
-        }
-
-        let mem_pct = if node.mem_total_kib > 0 {
-            (node.mem_used_kib as f64 / node.mem_total_kib as f64) * 100.0
-        } else {
-            0.0
-        };
-        let ky = y + 92;
-        c.text(rx + 12, ky, &format!("CPU {:5.1}%", node.cpu_pct), pct_color(node.cpu_pct), c.font_big);
-        c.text(
-            rx + 160,
-            ky,
-            &format!("MEM {:5.1}% ({} / {})", mem_pct, fmt_kib(node.mem_used_kib), fmt_kib(node.mem_total_kib)),
-            pct_color(mem_pct),
-            c.font_bold,
-        );
-        c.bar(rx + 12, ky + 12, right_w - 24, 10, mem_pct, pct_color(mem_pct));
-
-        let mut gy = ky + 42;
-        if !node.gpus.is_empty() {
-            c.text(rx + 12, gy, "REMOTE GPUS", MUTED, c.font_bold);
-            gy += 18;
-            for g in node.gpus.iter().take(4) {
-                let vp = if g.mem_total_mib > 0 {
-                    (g.mem_used_mib as f64 / g.mem_total_mib as f64) * 100.0
-                } else {
-                    0.0
-                };
-                let gl = format!(
-                    "GPU{} {}  {}%  VRAM {}/{}M ({:.0}%)  {}C  {:.0}/{:.0}W",
-                    g.index, g.name, g.util_pct, g.mem_used_mib, g.mem_total_mib, vp, g.temp_c, g.power_w, g.power_limit_w
-                );
-                c.text_trunc(rx + 12, gy, &gl, right_w - 24, 8, GPU_TEXT, c.font_reg);
-                c.bar(rx + 12, gy + 5, right_w - 24, 6, vp, GPU);
-                gy += 26;
-            }
-        }
-
-        gy += 10;
-        c.text(rx + 12, gy, "TOP MEMORY PROCESSES", MUTED, c.font_bold);
-        gy += 18;
-        c.text(rx + 12, gy, "    PID USER       RSS   CPU% COMMAND", MUTED, c.font_bold);
-        c.hline(rx + 8, rx + right_w - 8, gy + 5, BORDER);
-        gy += 20;
-
-        for p in &node.top_procs {
-            if gy > y + vh - 10 {
-                break;
-            }
-            let pl = format!(
-                "{:>7} {:<8} {:>6} {:>5.1}% {}",
-                p.pid,
-                trunc_ascii(&p.user, 8),
-                fmt_kib(p.rss_kib),
-                p.cpu_pct,
-                p.cmdline
-            );
-            c.text_trunc(rx + 12, gy, &pl, right_w - 24, 8, TEXT, c.font_reg);
-            gy += 20;
-        }
-    } else {
-        c.panel(rx, y, right_w, vh, "NODE INSPECTOR", "");
-        c.text(rx + 12, y + 54, "No SSH nodes discovered.", MUTED, c.font_reg);
     }
 }
 

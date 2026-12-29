@@ -1,4 +1,5 @@
 /target/
+/dist/
 /private/
 /node_modules/
 /start_agent.sh

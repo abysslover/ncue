@@ -1,54 +1,51 @@
 # ncue (`Node + CUE`)
 
-Ultra-lightweight **Rust + TypeScript** real-time `top` + `gpustat` + **SSH multi-node** resource dashboard.
+Ultra-lightweight **Rust + TypeScript** real-time `top` + `gpustat` + **SSH multi-node** resource dashboard for **Linux** and **Windows**.
 
-Run `ncue` directly to open the **native X11 GUI window** (zero Chrome / zero WebView), or `ncue --web` for the embedded TypeScript web dashboard.
+Run `ncue` directly to open the **native GUI window** (pure X11 on Linux, pure Win32 GDI on Windows — zero Chrome / zero WebView), or `ncue web` for the embedded TypeScript web dashboard.
 
 Designed around strict resource budgets:
-- **Zero external Rust crates** (`std` only; pure `libX11.so.6` server-side double-buffered native GUI + out-of-process `nvidia-smi` GPU queries)
-- **Single release binary ≤ 1 MiB** (with embedded gzipped TypeScript web dashboard)
-- **Runtime memory ≤ 5 MiB RSS** (both native X11 GUI and `--web` modes)
+- **Zero external Rust crates** (`std` + OS FFI only: `libX11.so.6` on Linux, Win32 `user32`/`gdi32`/`psapi`/`ntdll`/`dxgi` on Windows)
+- **Single release binary ≤ 1 MiB** (both `ncue-linux-x86_64` and `ncue-windows-x86_64.exe`, with embedded gzipped TypeScript web UI)
+- **Runtime memory ≤ 5 MiB RSS**
 
 ## Features
 
-- **Native X11 GUI by default (`ncue`)**:
-  - Opens directly as an independent dark-themed desktop window with zero browser/WebView overhead.
-  - Interactive mouse + keyboard controls: click command groups to filter processes, switch `LOCAL` / `SSH` tabs, sort by `MEM` / `CPU` / `GPU` / `PID`, scroll with wheel/arrows, press `W` or click `WEB` to open the browser dashboard.
-- **Memory-first command breakdown (`TOP MEMORY COMMANDS`)**: Aggregates `/proc` processes by command so you immediately see which commands consume the most RAM, Swap, CPU, and GPU VRAM.
-- **`top` + `gpustat` combined live view**:
-  - Total & per-core live CPU bar chart/heatmap, load average, RAM/Cached/Swap bars.
-  - NVIDIA GPU utilization, VRAM used/total, temperature, power draw/limit, fan speed, and per-PID GPU VRAM (Compute + Graphics via `nvidia-smi pmon`).
-- **Automatic SSH multi-node inspection**:
-  - Automatically discovers **active SSH sessions** from `/proc` plus configured hosts in `~/.ssh/config` (and optional `--nodes host1,host2`).
-  - Automatically probes SSH nodes in the background at startup via non-interactive SSH (`BatchMode=yes`, read-only POSIX shell one-liner — no remote agent required) for CPU, RAM, top memory commands, and NVIDIA GPUs.
-- **Multiple modes from one tiny binary**:
-  - `ncue` — Native X11 GUI dashboard (default).
-  - `ncue --web [--port 8792] [--no-open]` — Embedded TypeScript HTTP/SSE web dashboard.
-  - `ncue --tui` — Interactive terminal `top` + `gpustat` + SSH view.
-  - `ncue --once` / `ncue --json` — One-shot terminal summary or JSON snapshot.
+- **Native Desktop GUI by default (`ncue`, non-blocking)**:
+  - Prints a quick CLI summary, spawns the native GUI detached in the background, and returns immediately to your shell.
+  - **Linux**: double-buffered `libX11.so.6` window. **Windows**: double-buffered ClearType Win32 GDI window (`Consolas`).
+- **HOST | GPU split `TOP MEMORY COMMANDS`**:
+  - Groups processes by command and ranks by combined Host RAM + GPU VRAM with Cyan (`HOST`) | Purple (`GPU`) split bars and GPU usage mode badges (`C` Compute, `G` Graphics, `C+G` Both).
+- **Collapsed-by-default Process Tree + Hover Tooltips**:
+  - Right panel shows a collapsible `[+]`/`[-]` process tree with subtree Host/GPU/CPU rollups, `TREE`/`FLAT` toggle, and `+ALL`/`-ALL`.
+  - Hovering any command group or process row displays a floating tooltip with `PID/PPID`, `HOST | GPU`, `cwd:` working directory, and full `cmd:` command line.
+- **Unified SSH Multi-Node Perspective**:
+  - Automatically discovers active `ssh` / `ssh.exe` sessions and `~/.ssh/config` hosts (zero hardcoded hosts).
+  - Selecting any SSH node (e.g. from the bottom node bar or `SSH` overview tab) renders **the exact same full dashboard perspective** for that remote node — including multi-GPU grids (up to 8 GPUs), remote `nvidia-smi pmon` `C`/`G` VRAM per process, `TOP MEMORY (HOST | GPU)` split bars, collapsed remote `PROCESS TREE`, and `cwd`/`cmd` hover tooltips, with live 3s auto-refresh.
+- **Windows GPU & Process Telemetry**:
+  - Queries NVIDIA GPUs via `nvidia-smi` (with `CREATE_NO_WINDOW`) and automatically falls back to **DXGI** (`dxgi.dll`) for Intel/AMD integrated/discrete GPUs.
+  - Reads Windows per-process WorkingSet, CPU %, threads, username, full command line, and working directory (`cwd`) via Win32/PEB APIs.
 
 ## Quick Start
 
 ```sh
-ncue                  # Print quick CLI summary, open native X11 GUI detached & return immediately
-ncue top              # HOST | GPU split top memory commands (with C / G / C+G GPU type)
+ncue                  # Quick CLI summary + detached native GUI (Linux X11 / Windows Win32)
+ncue top              # HOST | GPU split top memory commands (C / G / C+G)
 ncue gpu              # gpustat-style GPU + Compute/Graphics process breakdown
-ncue ssh [HOST]       # Discover & inspect SSH nodes (or a specific host)
-ncue web [--port N]   # Start TypeScript web dashboard (:8792, detached by default; --fg for foreground)
-ncue tui              # Live interactive terminal dashboard
+ncue ssh [HOST]       # Discover & inspect SSH nodes (or one specific host)
+ncue web [--port N]   # Start embedded TypeScript web dashboard (:8792, detached)
+ncue tui              # Live interactive terminal dashboard (Linux & Windows VT100)
 ncue once | json      # One-shot full terminal or JSON snapshot
-ncue help             # Full CLI help
+ncue help             # Full CLI options
 ```
 
-## Build, Install & Verify
+## Build, Cross-Release & Verify
 
 ```sh
-bun run build
-bun run test
-cargo test
-cargo build --release
-DISPLAY=:1 bun run scripts/budget.ts
-install -m 755 target/release/ncue ~/bin/ncue
+bun run build          # Bundle & gzip TypeScript web dashboard
+bun run test           # TypeScript unit tests
+cargo test             # Rust unit & integration tests
+bun run release        # Build Linux + Windows x86_64 releases & verify <= 1 MiB budget
 ```
 
 ## License
