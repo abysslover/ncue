@@ -42,9 +42,119 @@ pub struct RemoteProcInfo {
 }
 
 #[derive(Clone, Debug)]
+pub struct SlurmNodeInfo {
+    pub name: String,
+    pub partitions: String,
+    pub state: String,
+    pub cpu_alloc: u32,
+    pub cpu_total: u32,
+    pub cpu_load: f64,
+    pub mem_alloc_mib: u64,
+    pub mem_total_mib: u64,
+    pub mem_free_mib: u64,
+    pub gpu_used: u32,
+    pub gpu_total: u32,
+    pub gres: String,
+    pub ssh_ok: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct SlurmJobInfo {
+    pub job_id: String,
+    pub name: String,
+    pub user: String,
+    pub partition: String,
+    pub state: String,
+    pub elapsed: String,
+    pub time_limit: String,
+    pub cpus: u32,
+    pub mem: String,
+    pub gpus: u32,
+    pub nodelist: String,
+    pub reason: String,
+    pub work_dir: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SlurmClusterInfo {
+    pub nodes: Vec<SlurmNodeInfo>,
+    pub jobs: Vec<SlurmJobInfo>,
+    pub total_cpus: u32,
+    pub alloc_cpus: u32,
+    pub avail_cpus: u32,
+    pub total_mem_mib: u64,
+    pub alloc_mem_mib: u64,
+    pub avail_mem_mib: u64,
+    pub total_gpus: u32,
+    pub used_gpus: u32,
+    pub avail_gpus: u32,
+    pub running_jobs: u32,
+    pub pending_jobs: u32,
+}
+
+impl SlurmClusterInfo {
+    pub fn write_json(&self, j: &mut Json) {
+        j.obj_begin();
+        j.field_u64("total_cpus", self.total_cpus as u64);
+        j.field_u64("alloc_cpus", self.alloc_cpus as u64);
+        j.field_u64("avail_cpus", self.avail_cpus as u64);
+        j.field_u64("total_mem_mib", self.total_mem_mib);
+        j.field_u64("alloc_mem_mib", self.alloc_mem_mib);
+        j.field_u64("avail_mem_mib", self.avail_mem_mib);
+        j.field_u64("total_gpus", self.total_gpus as u64);
+        j.field_u64("used_gpus", self.used_gpus as u64);
+        j.field_u64("avail_gpus", self.avail_gpus as u64);
+        j.field_u64("running_jobs", self.running_jobs as u64);
+        j.field_u64("pending_jobs", self.pending_jobs as u64);
+
+        j.field_arr_begin("nodes");
+        for n in &self.nodes {
+            j.obj_begin();
+            j.field_str("name", &n.name);
+            j.field_str("partitions", &n.partitions);
+            j.field_str("state", &n.state);
+            j.field_u64("cpu_alloc", n.cpu_alloc as u64);
+            j.field_u64("cpu_total", n.cpu_total as u64);
+            j.field_f64_2("cpu_load", n.cpu_load);
+            j.field_u64("mem_alloc_mib", n.mem_alloc_mib);
+            j.field_u64("mem_total_mib", n.mem_total_mib);
+            j.field_u64("mem_free_mib", n.mem_free_mib);
+            j.field_u64("gpu_used", n.gpu_used as u64);
+            j.field_u64("gpu_total", n.gpu_total as u64);
+            j.field_str("gres", &n.gres);
+            j.field_bool("ssh_ok", n.ssh_ok);
+            j.obj_end();
+        }
+        j.arr_end();
+
+        j.field_arr_begin("jobs");
+        for job in &self.jobs {
+            j.obj_begin();
+            j.field_str("job_id", &job.job_id);
+            j.field_str("name", &job.name);
+            j.field_str("user", &job.user);
+            j.field_str("partition", &job.partition);
+            j.field_str("state", &job.state);
+            j.field_str("elapsed", &job.elapsed);
+            j.field_str("time_limit", &job.time_limit);
+            j.field_u64("cpus", job.cpus as u64);
+            j.field_str("mem", &job.mem);
+            j.field_u64("gpus", job.gpus as u64);
+            j.field_str("nodelist", &job.nodelist);
+            j.field_str("reason", &job.reason);
+            j.field_str("work_dir", &job.work_dir);
+            j.obj_end();
+        }
+        j.arr_end();
+        j.obj_end();
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct RemoteNodeSnapshot {
     pub alias: String,
     pub target: String,
+    pub jump_host: Option<String>,
     pub user: Option<String>,
     pub source: String,
     pub active_sessions: u32,
@@ -67,6 +177,7 @@ pub struct RemoteNodeSnapshot {
     pub proc_total: u32,
     pub proc_running: u32,
     pub gpus: Vec<GpuInfo>,
+    pub slurm: Option<SlurmClusterInfo>,
     pub command_groups: Vec<CommandGroup>,
     pub processes: Vec<ProcessInfo>,
     pub top_procs: Vec<RemoteProcInfo>,
@@ -79,6 +190,7 @@ impl RemoteNodeSnapshot {
         Self {
             alias: cfg.alias.clone(),
             target: cfg.hostname.clone().unwrap_or_else(|| cfg.alias.clone()),
+            jump_host: None,
             user: cfg.user.clone(),
             source: cfg.source.clone(),
             active_sessions,
@@ -101,6 +213,43 @@ impl RemoteNodeSnapshot {
             proc_total: 0,
             proc_running: 0,
             gpus: Vec::new(),
+            slurm: None,
+            command_groups: Vec::new(),
+            processes: Vec::new(),
+            top_procs: Vec::new(),
+            error: None,
+            updated_ms: 0,
+        }
+    }
+
+    fn new_jump(jump_host: &str, compute_node: &str) -> Self {
+        Self {
+            alias: format!("{jump_host}/{compute_node}"),
+            target: compute_node.to_string(),
+            jump_host: Some(jump_host.to_string()),
+            user: None,
+            source: "slurm".to_string(),
+            active_sessions: 0,
+            status: "idle".to_string(),
+            latency_ms: 0,
+            hostname: String::new(),
+            kernel: String::new(),
+            uptime_sec: 0,
+            load_1: 0.0,
+            load_5: 0.0,
+            load_15: 0.0,
+            cpu_pct: 0.0,
+            cpu_count: 1,
+            mem_used_kib: 0,
+            mem_total_kib: 0,
+            mem_available_kib: 0,
+            mem_cached_kib: 0,
+            swap_used_kib: 0,
+            swap_total_kib: 0,
+            proc_total: 0,
+            proc_running: 0,
+            gpus: Vec::new(),
+            slurm: None,
             command_groups: Vec::new(),
             processes: Vec::new(),
             top_procs: Vec::new(),
@@ -150,6 +299,7 @@ impl RemoteNodeSnapshot {
         j.obj_begin();
         j.field_str("alias", &self.alias);
         j.field_str("target", &self.target);
+        j.field_opt_str("jump_host", self.jump_host.as_deref());
         j.field_opt_str("user", self.user.as_deref());
         j.field_str("source", &self.source);
         j.field_u64("active_sessions", self.active_sessions as u64);
@@ -177,6 +327,14 @@ impl RemoteNodeSnapshot {
             g.write_json(j);
         }
         j.arr_end();
+
+        if let Some(ref slurm) = self.slurm {
+            j.key("slurm");
+            slurm.write_json(j);
+        } else {
+            j.key("slurm");
+            j.null_val();
+        }
 
         j.field_arr_begin("command_groups");
         for g in &self.command_groups {
@@ -256,9 +414,45 @@ CPU=$(awk -v a1="$a1" -v b1="$b1" -v c1="$c1" -v d1="$d1" -v e1="$e1" -v f1="$f1
           "BEGIN{act1=a1+b1+c1+f1+g1+h1;tot1=act1+d1+e1;act2=a2+b2+c2+f2+g2+h2;tot2=act2+d2+e2;dt=tot2-tot1;printf \"%.1f\", (dt>0?((act2-act1)/dt)*100:0)}")
 MEM=$(awk "/^MemTotal:/{t=\$2} /^MemAvailable:/{a=\$2} /^MemFree:/{f=\$2} /^Buffers:/{b=\$2} /^Cached:/{c=\$2} /^SwapTotal:/{st=\$2} /^SwapFree:/{sf=\$2} END{if(a==0)a=f; printf \"%d|%d|%d|%d|%d|%d\", t-a, t, a, b+c, st-sf, st}" /proc/meminfo 2>/dev/null || echo "0|0|0|0|0|0")
 echo "META2|$H|$K|$U|$L|$CPU|$MEM|$NCPU"
+HAS_LOCAL_GPU=0
 if command -v nvidia-smi >/dev/null 2>&1; then
-  nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed --format=csv,noheader,nounits 2>/dev/null | sed "s/^/GPU|/"
-  nvidia-smi pmon -c 1 -s m 2>/dev/null | awk "!/^#/ && NF>=5 && \$2~/^[0-9]+$/ {printf \"PMON|%s|%s|%s|%s\n\", \$1, \$2, \$3, \$4}"
+  GPU_OUT=$(nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed --format=csv,noheader,nounits 2>/dev/null)
+  if [ -n "$GPU_OUT" ]; then
+    HAS_LOCAL_GPU=1
+    printf "%s\n" "$GPU_OUT" | sed "s/^/GPU|/"
+    nvidia-smi pmon -c 1 -s m 2>/dev/null | awk "!/^#/ && NF>=5 && \$2~/^[0-9]+$/ {printf \"PMON|%s|%s|%s|%s\n\", \$1, \$2, \$3, \$4}"
+  fi
+fi
+if command -v scontrol >/dev/null 2>&1 && command -v squeue >/dev/null 2>&1; then
+  SNODES=$(scontrol -o -d show node 2>/dev/null)
+  if [ -n "$SNODES" ]; then
+    printf "%s\n" "$SNODES" | awk '\''
+      function gnum(s,   a, b, n, i, k, t) {
+        if (s == "" || s ~ /null/) return 0
+        gsub(/\([^)]*\)/, "", s); t = 0
+        n = split(s, a, ",")
+        for (i = 1; i <= n; i++) if (a[i] ~ /gpu/) { k = split(a[i], b, ":"); t += b[k] + 0 }
+        return t
+      }
+      {
+        delete f
+        for (i = 1; i <= NF; i++) if (index($i, "=")) { k = $i; sub(/=.*/, "", k); v = $i; sub(/^[^=]*=/, "", v); f[k] = v }
+        if (f["NodeName"] == "") next
+        ct = (f["CPUEfctv"] != "" ? f["CPUEfctv"] : f["CPUTot"]) + 0
+        printf "SLURM_NODE|%s|%s|%s|%d|%d|%s|%d|%d|%d|%d|%d|%s\n", f["NodeName"], f["Partitions"], f["State"], f["CPUAlloc"]+0, ct, (f["CPULoad"] != "" ? f["CPULoad"] : "0"), f["AllocMem"]+0, f["RealMemory"]+0, f["FreeMem"]+0, gnum(f["GresUsed"]), gnum(f["Gres"]), f["Gres"]
+      }'\''
+    squeue -h -o "%i|%u|%P|%T|%M|%l|%C|%m|%b|%N|%r|%j|%Z" 2>/dev/null | head -n 40 | sed "s/^/SLURM_JOB|/"
+    if [ "$HAS_LOCAL_GPU" -eq 0 ]; then
+      GPU_NODES=$(printf "%s\n" "$SNODES" | awk "/Gres=[^ ]*gpu/ { sub(/^NodeName=/, \"\", \$1); print \$1 }" | head -n 4)
+      for gn in $GPU_NODES; do
+        GOUT=$(ssh -n -o BatchMode=yes -o ConnectTimeout=2 "$gn" "nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed --format=csv,noheader,nounits 2>/dev/null | sed \"s/^/SGPU|$gn|/\"; nvidia-smi pmon -c 1 -s m 2>/dev/null | awk \"!/^#/ && NF>=5 && \\\$2~/^[0-9]+$/ {cmd=\\\$NF; printf \\\"SPMON|$gn|%s|%s|%s|%s|%s\\n\\\", \\\$1, \\\$2, \\\$3, \\\$4, cmd}\"" 2>/dev/null)
+        if [ -n "$GOUT" ]; then
+          echo "SLURM_SSH_OK|$gn"
+          printf "%s\n" "$GOUT"
+        fi
+      done
+    fi
+  fi
 fi
 ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,comm=,args= --sort=-rss 2>/dev/null | head -n 120 | while IFS= read -r line; do
   set -- $line
@@ -483,14 +677,20 @@ pub fn resolve_ssh_config_path(override_path: Option<&Path>) -> Option<PathBuf> 
 pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Result<(), String> {
     let mut got_meta = false;
     snap.gpus.clear();
+    snap.slurm = None;
     snap.command_groups.clear();
     snap.processes.clear();
     snap.top_procs.clear();
 
     let mut gpu_pid_usage: HashMap<u32, GpuPidUsage> = HashMap::new();
     let mut raw_pmon: Vec<(u32, u32, String, u64)> = Vec::new();
+    let mut raw_spmon: Vec<(String, u32, u32, String, u64, String)> = Vec::new();
     let mut raw_procs: Vec<ProcessInfo> = Vec::new();
     let mut running_cnt = 0u32;
+    let mut slurm_nodes: Vec<SlurmNodeInfo> = Vec::new();
+    let mut slurm_jobs: Vec<SlurmJobInfo> = Vec::new();
+    let mut slurm_ssh_ok: HashSet<String> = HashSet::new();
+    let mut slurm_gpu_map: HashMap<(String, u32), usize> = HashMap::new();
 
     for line in out.lines() {
         if let Some(rest) = line.strip_prefix("META2|") {
@@ -572,6 +772,104 @@ pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Re
                         .merge_kind(&kind, gidx, mem_mib);
                     raw_pmon.push((gidx, pid, kind, mem_mib));
                 }
+            }
+        } else if let Some(rest) = line.strip_prefix("SLURM_SSH_OK|") {
+            let name = rest.trim();
+            if !name.is_empty() {
+                slurm_ssh_ok.insert(name.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("SGPU|") {
+            // SGPU|nodename|index, name, util, mem_util, mem_used, mem_total, temp, power, limit, fan
+            if let Some((node_name, csv)) = rest.split_once('|') {
+                let cols: Vec<&str> = csv.split(',').map(|s| s.trim()).collect();
+                if cols.len() >= 10 {
+                    let dev_idx = cols[0].parse().unwrap_or(0);
+                    let list_idx = snap.gpus.len();
+                    slurm_gpu_map.insert((node_name.trim().to_string(), dev_idx), list_idx);
+                    snap.gpus.push(GpuInfo {
+                        index: list_idx as u32,
+                        name: format!("{}:{}", node_name.trim(), cols[1]),
+                        util_pct: cols[2].parse().unwrap_or(0),
+                        mem_util_pct: cols[3].parse().unwrap_or(0),
+                        mem_used_mib: cols[4].parse().unwrap_or(0),
+                        mem_total_mib: cols[5].parse().unwrap_or(0),
+                        temp_c: cols[6].parse().unwrap_or(0),
+                        power_w: cols[7].parse().unwrap_or(0.0),
+                        power_limit_w: cols[8].parse().unwrap_or(0.0),
+                        fan_pct: cols[9].parse().ok(),
+                        processes: Vec::new(),
+                    });
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("SPMON|") {
+            // SPMON|nodename|gidx|pid|kind|mem_mib|comm
+            let cols: Vec<&str> = rest.split('|').collect();
+            if cols.len() >= 6 {
+                if let (Ok(gidx), Ok(pid)) = (cols[1].trim().parse::<u32>(), cols[2].trim().parse::<u32>()) {
+                    let node_name = cols[0].trim().to_string();
+                    let kind = cols[3].trim().to_string();
+                    let mem_mib = cols[4].trim().parse::<u64>().unwrap_or(0);
+                    let comm = cols[5].trim().to_string();
+                    raw_spmon.push((node_name, gidx, pid, kind, mem_mib, comm));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("SLURM_NODE|") {
+            // SLURM_NODE|name|part|state|cpu_alloc|cpu_tot|load|mem_alloc|mem_tot|mem_free|gpu_used|gpu_tot|gres
+            let cols: Vec<&str> = rest.split('|').collect();
+            if cols.len() >= 12 {
+                let gres = cols.get(11).map(|s| s.trim()).unwrap_or("");
+                slurm_nodes.push(SlurmNodeInfo {
+                    name: cols[0].trim().to_string(),
+                    partitions: cols[1].trim().to_string(),
+                    state: cols[2].trim().to_string(),
+                    cpu_alloc: cols[3].trim().parse().unwrap_or(0),
+                    cpu_total: cols[4].trim().parse().unwrap_or(0),
+                    cpu_load: cols[5].trim().parse().unwrap_or(0.0),
+                    mem_alloc_mib: cols[6].trim().parse().unwrap_or(0),
+                    mem_total_mib: cols[7].trim().parse().unwrap_or(0),
+                    mem_free_mib: cols[8].trim().parse().unwrap_or(0),
+                    gpu_used: cols[9].trim().parse().unwrap_or(0),
+                    gpu_total: cols[10].trim().parse().unwrap_or(0),
+                    gres: if gres == "(null)" { String::new() } else { gres.to_string() },
+                    ssh_ok: false,
+                });
+            }
+        } else if let Some(rest) = line.strip_prefix("SLURM_JOB|") {
+            // SLURM_JOB|id|user|part|state|elapsed|limit|cpus|mem|tres|nodelist|reason|name|workdir
+            let cols: Vec<&str> = rest.splitn(13, '|').collect();
+            if cols.len() >= 12 {
+                let raw_state = cols[3].trim();
+                let short_st = match raw_state {
+                    "RUNNING" => "R",
+                    "PENDING" => "PD",
+                    "COMPLETING" => "CG",
+                    "CONFIGURING" => "CF",
+                    "SUSPENDED" => "S",
+                    other => &other[..other.len().min(3)],
+                }
+                .to_string();
+                let limit_raw = cols[5].trim();
+                let time_limit = if limit_raw == "UNLIMITED" {
+                    "UNLIM".to_string()
+                } else {
+                    limit_raw.to_string()
+                };
+                let gpus = parse_slurm_gpu_count(cols[8].trim());
+                slurm_jobs.push(SlurmJobInfo {
+                    job_id: cols[0].trim().to_string(),
+                    user: cols[1].trim().to_string(),
+                    partition: cols[2].trim().to_string(),
+                    state: short_st,
+                    elapsed: cols[4].trim().to_string(),
+                    time_limit,
+                    cpus: cols[6].trim().parse().unwrap_or(0),
+                    mem: cols[7].trim().to_string(),
+                    gpus,
+                    nodelist: cols[9].trim().to_string(),
+                    reason: cols[10].trim().to_string(),
+                    name: cols[11].trim().to_string(),
+                    work_dir: cols.get(12).map(|s| s.trim().to_string()).unwrap_or_default(),
+                });
             }
         } else if let Some(rest) = line.strip_prefix("PROC2|") {
             // PROC2|pid|ppid|user|state|threads|cpu|rss|comm|cwd|cmdline
@@ -689,9 +987,57 @@ pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Re
             });
         }
     }
+    for (node_name, gidx, pid, kind, mem_mib, comm) in raw_spmon {
+        if let Some(&list_idx) = slurm_gpu_map.get(&(node_name.clone(), gidx)) {
+            if let Some(gpu) = snap.gpus.get_mut(list_idx) {
+                gpu.processes.push(GpuProcess {
+                    pid,
+                    user: node_name,
+                    comm,
+                    kind,
+                    mem_mib,
+                });
+            }
+        }
+    }
     for g in &mut snap.gpus {
         g.processes
             .sort_by(|a, b| b.mem_mib.cmp(&a.mem_mib).then_with(|| a.pid.cmp(&b.pid)));
+    }
+
+    if snap.jump_host.is_none() && (!slurm_nodes.is_empty() || !slurm_jobs.is_empty()) {
+        let mut info = SlurmClusterInfo::default();
+        for n in &mut slurm_nodes {
+            n.ssh_ok = slurm_ssh_ok.contains(&n.name);
+            info.total_cpus = info.total_cpus.saturating_add(n.cpu_total);
+            info.alloc_cpus = info.alloc_cpus.saturating_add(n.cpu_alloc);
+            info.total_mem_mib = info.total_mem_mib.saturating_add(n.mem_total_mib);
+            info.alloc_mem_mib = info.alloc_mem_mib.saturating_add(n.mem_alloc_mib);
+            info.total_gpus = info.total_gpus.saturating_add(n.gpu_total);
+            info.used_gpus = info.used_gpus.saturating_add(n.gpu_used);
+            let st_up = n.state.to_ascii_uppercase();
+            let offline = st_up.contains("DOWN")
+                || st_up.contains("DRAIN")
+                || st_up.contains("FAIL")
+                || st_up.contains("NOT_RESP");
+            if !offline {
+                info.avail_cpus = info.avail_cpus.saturating_add(n.cpu_total.saturating_sub(n.cpu_alloc));
+                info.avail_mem_mib = info
+                    .avail_mem_mib
+                    .saturating_add(n.mem_total_mib.saturating_sub(n.mem_alloc_mib));
+                info.avail_gpus = info.avail_gpus.saturating_add(n.gpu_total.saturating_sub(n.gpu_used));
+            }
+        }
+        for job in &slurm_jobs {
+            if job.state == "PD" {
+                info.pending_jobs += 1;
+            } else {
+                info.running_jobs += 1;
+            }
+        }
+        info.nodes = slurm_nodes;
+        info.jobs = slurm_jobs;
+        snap.slurm = Some(info);
     }
 
     snap.proc_total = raw_procs.len() as u32;
@@ -744,7 +1090,13 @@ pub fn probe_ssh_host(
     if let Some(cfg) = ssh_config {
         cmd.arg("-F").arg(cfg);
     }
-    cmd.arg(alias).arg(REMOTE_PROBE_SCRIPT);
+    if let Some(ref jump) = existing.jump_host {
+        cmd.arg("-J").arg(jump);
+        cmd.arg(&existing.target);
+    } else {
+        cmd.arg(alias);
+    }
+    cmd.arg(REMOTE_PROBE_SCRIPT);
 
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -875,7 +1227,22 @@ impl SshManager {
         list
     }
 
+    /// Ensures a dynamic ProxyJump node (`<jump_host>/<compute_node>`) exists in the
+    /// node map and returns its canonical alias.
+    pub fn ensure_jump_node(&self, jump_host: &str, compute_node: &str) -> String {
+        let alias = format!("{jump_host}/{compute_node}");
+        let mut map = self.nodes.lock().unwrap();
+        map.entry(alias.clone())
+            .or_insert_with(|| RemoteNodeSnapshot::new_jump(jump_host, compute_node));
+        alias
+    }
+
     pub fn probe_one_async(&self, alias: &str) {
+        if let Some((jump, target)) = alias.split_once('/') {
+            if !jump.is_empty() && !target.is_empty() {
+                self.ensure_jump_node(jump, target);
+            }
+        }
         let alias = alias.to_string();
         let existing = {
             let mut map = self.nodes.lock().unwrap();
@@ -929,7 +1296,10 @@ impl SshManager {
     pub fn probe_all_async(&self) {
         let targets: Vec<String> = {
             let map = self.nodes.lock().unwrap();
-            map.keys().cloned().collect()
+            map.values()
+                .filter(|n| n.jump_host.is_none())
+                .map(|n| n.alias.clone())
+                .collect()
         };
         let nodes = Arc::clone(&self.nodes);
         let in_flight = Arc::clone(&self.in_flight);
@@ -1028,6 +1398,43 @@ impl SshManager {
         for h in handles {
             let _ = h.join();
         }
+    }
+}
+
+fn parse_slurm_gpu_count(tres: &str) -> u32 {
+    let mut total = 0u32;
+    for part in tres.split(',') {
+        let p = part.trim();
+        if p.to_ascii_lowercase().contains("gpu") {
+            let clean = p.split('(').next().unwrap_or(p);
+            if let Some(last) = clean.rsplit(':').next() {
+                if let Ok(n) = last.parse::<u32>() {
+                    total = total.saturating_add(n);
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Extracts the first concrete node name from a Slurm nodelist (e.g. `node1`, `node[01-04]`, `a,b`).
+pub fn first_slurm_node(nodelist: &str) -> Option<String> {
+    let s = nodelist.trim();
+    if s.is_empty() || s.starts_with('(') || s == "N/A" {
+        return None;
+    }
+    let first = s.split(',').next()?.trim();
+    if let Some((prefix, rest)) = first.split_once('[') {
+        let inner = rest.split(']').next()?;
+        let item = inner.split(',').next()?.split('-').next()?;
+        if !prefix.is_empty() && !item.is_empty() {
+            return Some(format!("{prefix}{item}"));
+        }
+    }
+    if first.is_empty() {
+        None
+    } else {
+        Some(first.to_string())
     }
 }
 
@@ -1133,5 +1540,51 @@ PROC2|100|1|elim|Ss|1|0.1|12000|bash|/home/elim|bash
         assert_eq!(snap.command_groups[0].gpu_kind, "C");
         assert_eq!(snap.command_groups[0].sample_cwd, "/workspace");
         assert_eq!(snap.processes[0].ppid, 100);
+    }
+
+    #[test]
+    fn parses_slurm_cluster_nodes_jobs_and_remote_gpus() {
+        let cfg = SshHostConfig {
+            alias: "head-01".into(),
+            hostname: None,
+            user: None,
+            port: None,
+            source: "config".into(),
+        };
+        let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 1);
+        let payload = "\
+META2|head-01|6.8.0|10000|0.10|0.15|0.20|1.2|4000000|256000000|252000000|1000000|0|0|32
+SLURM_NODE|gpu-a|gpu|MIXED|8|40|0.93|98304|118000|51594|1|1|gpu:a6000:1
+SLURM_NODE|cpu-a|compute|IDLE|0|48|0.02|0|225000|180000|0|0|(null)
+SLURM_JOB|1872|alice|gpu|RUNNING|1:16:40|12:00:00|8|96G|gres/gpu:a6000:1|gpu-a|None|train_srv|/home/alice/proj
+SLURM_JOB|1873|bob|compute|PENDING|0:00|UNLIMITED|16|64G|N/A||Resources|eval_run|/home/bob
+SLURM_SSH_OK|gpu-a
+SGPU|gpu-a|0, NVIDIA RTX A6000, 95, 82, 47800, 49140, 84, 290.5, 300.0, 60
+SPMON|gpu-a|0|70083|C|47600|python
+PROC2|100|1|root|Ss|1|0.1|12000|sshd|/root|/usr/sbin/sshd
+";
+        parse_remote_probe_output(payload, &mut snap).expect("ok");
+        let slurm = snap.slurm.as_ref().expect("slurm parsed");
+        assert_eq!(slurm.nodes.len(), 2);
+        assert_eq!(slurm.nodes[0].name, "gpu-a");
+        assert!(slurm.nodes[0].ssh_ok);
+        assert!(!slurm.nodes[1].ssh_ok);
+        assert_eq!(slurm.total_cpus, 88);
+        assert_eq!(slurm.alloc_cpus, 8);
+        assert_eq!(slurm.avail_cpus, 80);
+        assert_eq!(slurm.total_gpus, 1);
+        assert_eq!(slurm.used_gpus, 1);
+        assert_eq!(slurm.running_jobs, 1);
+        assert_eq!(slurm.pending_jobs, 1);
+        assert_eq!(slurm.jobs[0].gpus, 1);
+        assert_eq!(slurm.jobs[0].state, "R");
+        assert_eq!(slurm.jobs[1].state, "PD");
+        assert_eq!(slurm.jobs[1].time_limit, "UNLIM");
+        assert_eq!(snap.gpus.len(), 1);
+        assert_eq!(snap.gpus[0].name, "gpu-a:NVIDIA RTX A6000");
+        assert_eq!(snap.gpus[0].processes.len(), 1);
+        assert_eq!(snap.gpus[0].processes[0].pid, 70083);
+        assert_eq!(first_slurm_node("node[01-04]").as_deref(), Some("node01"));
+        assert_eq!(first_slurm_node("(Resources)"), None);
     }
 }

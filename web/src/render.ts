@@ -43,9 +43,13 @@ export function renderNodeStrip(
   for (const n of snap.nodes) {
     const activeTag = n.active_sessions > 0
       ? `<span class="tag">SSH×${n.active_sessions}</span>`
+      : n.slurm
+      ? `<span class="tag">SLURM</span>`
       : "";
     const meta = n.status === "online"
-      ? `CPU ${n.cpu_pct.toFixed(0)}% · ${fmtKib(n.mem_used_kib)}`
+      ? n.slurm
+        ? `${n.slurm.nodes.length}N · ${n.slurm.running_jobs}R/${n.slurm.pending_jobs}PD`
+        : `CPU ${n.cpu_pct.toFixed(0)}% · ${fmtKib(n.mem_used_kib)}`
       : n.status;
     parts.push(
       `<button class="node-pill ${activeTab === n.alias ? "active" : ""}" data-tab="${escHtml(n.alias)}">` +
@@ -279,20 +283,118 @@ export function renderLocalDashboard(
   }
 }
 
+function firstSlurmNode(nodelist: string): string | null {
+  const s = nodelist.trim();
+  if (!s || s.startsWith("(") || s === "N/A") return null;
+  const first = s.split(",")[0]?.trim() || "";
+  const idx = first.indexOf("[");
+  if (idx > 0) {
+    const prefix = first.slice(0, idx);
+    const inner = first.slice(idx + 1).split("]")[0] || "";
+    const item = (inner.split(",")[0] || "").split("-")[0] || "";
+    return item ? `${prefix}${item}` : null;
+  }
+  return first || null;
+}
+
 export function renderRemoteBanner(container: HTMLElement, node: RemoteNodeSnapshot): void {
   const errHtml = node.error ? `<div class="err-box mono">Probe error: ${escHtml(node.error)}</div>` : "";
+  const viaBadge = node.jump_host
+    ? ` <span class="badge mono">via ${escHtml(node.jump_host)}</span>`
+    : "";
+  const slurmBadge = node.slurm
+    ? ` <span class="badge ok">SLURM ${node.slurm.nodes.length}N · ${node.slurm.running_jobs}R/${node.slurm.pending_jobs}PD</span>`
+    : "";
+  const backBtn = node.jump_host
+    ? `<button class="btn small" data-tab="${escHtml(node.jump_host)}">← ${escHtml(node.jump_host)}</button>`
+    : "";
+
+  let slurmHtml = "";
+  if (node.slurm) {
+    const sl = node.slurm;
+    const nodeRows = sl.nodes
+      .map((sn) => {
+        const stUp = sn.state.toUpperCase();
+        const stCls = stUp.includes("DOWN") || stUp.includes("DRAIN") || stUp.includes("FAIL")
+          ? "hot-val"
+          : stUp.includes("MIX") || stUp.includes("RESV")
+          ? "warn-val"
+          : stUp.includes("ALLOC")
+          ? "gpu-val"
+          : "";
+        const gpuCell = sn.gpu_total > 0 ? `${sn.gpu_used}/${sn.gpu_total}` : "-";
+        const sshTag = sn.ssh_ok ? ` <span class="badge ok">SSH</span>` : "";
+        const tipTitle = `Slurm Node: ${sn.name} · ${sn.partitions} · ${sn.state}`;
+        const tipStats = `CPU ${sn.cpu_alloc}/${sn.cpu_total} (load ${sn.cpu_load.toFixed(2)}) | MEM ${(sn.mem_alloc_mib / 1024).toFixed(1)}/${(sn.mem_total_mib / 1024).toFixed(1)}G (free ${(sn.mem_free_mib / 1024).toFixed(1)}G) | GRES ${sn.gres || "-"}`;
+        return `<tr class="tree-row" data-jump-head="${escHtml(node.alias)}" data-jump-node="${escHtml(sn.name)}" data-tip-title="${escHtml(tipTitle)}" data-tip-stats="${escHtml(tipStats)}" data-tip-cwd="${escHtml(`ssh -J ${node.alias} ${sn.name}`)}" data-tip-cmd="Click to inspect live processes via ProxyJump">` +
+          `<td class="mono"><strong>${escHtml(sn.name)}</strong>${sshTag}</td>` +
+          `<td class="mono muted">${escHtml(sn.partitions)}</td>` +
+          `<td class="mono ${stCls}">${escHtml(sn.state)}</td>` +
+          `<td class="num mono">${sn.cpu_alloc}/${sn.cpu_total}</td>` +
+          `<td class="num mono muted">${sn.cpu_load.toFixed(2)}</td>` +
+          `<td class="num mono">${(sn.mem_alloc_mib / 1024).toFixed(1)}/${(sn.mem_total_mib / 1024).toFixed(1)}G</td>` +
+          `<td class="num mono ${sn.gpu_used > 0 ? "gpu-val" : "muted"}">${gpuCell}</td>` +
+          `</tr>`;
+      })
+      .join("");
+
+    const jobRows = sl.jobs.length > 0
+      ? sl.jobs
+          .map((j) => {
+            const where = j.state === "PD" ? `(${j.reason})` : j.nodelist;
+            const targetNode = j.state !== "PD" ? firstSlurmNode(j.nodelist) : null;
+            const jumpAttrs = targetNode
+              ? ` class="tree-row" data-jump-head="${escHtml(node.alias)}" data-jump-node="${escHtml(targetNode)}"`
+              : "";
+            const tipTitle = `Job ${j.job_id}: ${j.name} · ${j.user} · ${j.state}`;
+            const tipStats = `PART ${j.partition} | CPU ${j.cpus} | MEM ${j.mem} | GPU ${j.gpus || "-"} | TIME ${j.elapsed}/${j.time_limit} | NODE ${where}`;
+            return `<tr${jumpAttrs} data-tip-title="${escHtml(tipTitle)}" data-tip-stats="${escHtml(tipStats)}" data-tip-cwd="${escHtml(j.work_dir)}" data-tip-cmd="${escHtml(targetNode ? `Click to inspect ${targetNode} via ProxyJump` : `Pending: ${j.reason}`)}">` +
+              `<td class="mono muted">${escHtml(j.job_id)}</td>` +
+              `<td class="mono">${escHtml(j.user)}</td>` +
+              `<td class="mono muted">${escHtml(j.partition)}</td>` +
+              `<td class="mono ${j.state === "PD" ? "warn-val" : ""}">${escHtml(j.state)}</td>` +
+              `<td class="num mono">${escHtml(j.elapsed)}</td>` +
+              `<td class="num mono">${j.cpus}</td>` +
+              `<td class="num mono">${escHtml(j.mem)}</td>` +
+              `<td class="num mono ${j.gpus > 0 ? "gpu-val" : "muted"}">${j.gpus || "-"}</td>` +
+              `<td class="mono">${escHtml(where)}</td>` +
+              `<td class="mono">${escHtml(j.name)}</td>` +
+              `</tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="10" class="muted mono">(no active or pending Slurm jobs)</td></tr>`;
+
+    slurmHtml =
+      `<section class="slurm-grid">` +
+      `<article class="panel">` +
+      `<div class="panel-head"><span>SLURM NODES (click → ProxyJump)</span>` +
+      `<span class="mono muted">CPU ${sl.alloc_cpus}/${sl.total_cpus} · MEM ${(sl.alloc_mem_mib / 1024).toFixed(0)}/${(sl.total_mem_mib / 1024).toFixed(0)}G · GPU ${sl.used_gpus}/${sl.total_gpus}</span></div>` +
+      `<div class="table-wrap slurm-wrap"><table><thead><tr>` +
+      `<th>NODE</th><th>PART</th><th>STATE</th><th class="num">CPU</th><th class="num">LOAD</th><th class="num">MEM</th><th class="num">GPU</th>` +
+      `</tr></thead><tbody>${nodeRows}</tbody></table></div></article>` +
+      `<article class="panel">` +
+      `<div class="panel-head"><span>SLURM JOBS (${sl.running_jobs} RUN / ${sl.pending_jobs} PEND)</span>` +
+      `<span class="mono muted">avail CPU ${sl.avail_cpus} · MEM ${(sl.avail_mem_mib / 1024).toFixed(0)}G · GPU ${sl.avail_gpus}</span></div>` +
+      `<div class="table-wrap slurm-wrap"><table><thead><tr>` +
+      `<th>JOBID</th><th>USER</th><th>PART</th><th>ST</th><th class="num">TIME</th><th class="num">CPU</th><th class="num">MEM</th><th class="num">G</th><th>NODE</th><th>NAME</th>` +
+      `</tr></thead><tbody>${jobRows}</tbody></table></div></article>` +
+      `</section>`;
+  }
+
   container.innerHTML =
     `<section class="card remote-head">` +
-    `<div><strong style="font-size:15px">SSH: ${escHtml(node.alias)}</strong> ` +
+    `<div><strong style="font-size:15px">SSH: ${escHtml(node.alias)}</strong>${viaBadge} ` +
     `<span class="badge mono">${escHtml(node.hostname || node.target)}</span> ` +
     `<span class="badge mono">${escHtml(node.status)}${node.latency_ms ? ` · ${node.latency_ms}ms` : ""}</span>` +
     (node.active_sessions > 0 ? ` <span class="badge ok">SSH×${node.active_sessions} active</span>` : "") +
+    `${slurmBadge}` +
     `</div>` +
     `<div style="display:flex;gap:8px">` +
+    `${backBtn}` +
     `<button class="btn small" data-probe="${escHtml(node.alias)}">Re-Probe</button>` +
     `<button class="btn small" data-tab="local">Back to Local</button>` +
     `</div>` +
-    `</section>${errHtml}`;
+    `</section>${errHtml}${slurmHtml}`;
 }
 
 export function renderClusterView(container: HTMLElement, snap: DashboardSnapshot): void {

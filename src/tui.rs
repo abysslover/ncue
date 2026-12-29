@@ -668,10 +668,16 @@ pub fn render_ssh_cli(snap: &DashboardSnapshot, target: Option<&str>) -> String 
             let _ = writeln!(out, "ncue ssh: host `{alias}` not found (discovered: {})", snap.nodes.len());
             return out;
         };
+        let via = n
+            .jump_host
+            .as_deref()
+            .map(|j| format!(" via {j}"))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "ncue ssh {} ({}) | status={} rtt={}ms sessions={} load={:.2} up={}",
+            "ncue ssh {}{} ({}) | status={} rtt={}ms sessions={} load={:.2} up={}",
             n.alias,
+            via,
             n.target,
             n.status,
             n.latency_ms,
@@ -695,6 +701,108 @@ pub fn render_ssh_cli(snap: &DashboardSnapshot, target: Option<&str>) -> String 
                 "GPU{} {} | Util {:3}% | VRAM {}/{} MiB | {}C | {:.0}/{:.0}W",
                 g.index, g.name, g.util_pct, g.mem_used_mib, g.mem_total_mib, g.temp_c, g.power_w, g.power_limit_w
             );
+            for p in g.processes.iter().take(4) {
+                let _ = writeln!(
+                    out,
+                    "  gpu-proc pid={} {} [{}] {} ({})",
+                    p.pid,
+                    p.comm,
+                    p.kind,
+                    fmt_mib(p.mem_mib),
+                    p.user
+                );
+            }
+        }
+        if let Some(ref sl) = n.slurm {
+            let _ = writeln!(
+                out,
+                "\nSLURM CLUSTER | CPU {}/{} (avail {}) | MEM {:.1}/{:.1}G (avail {:.1}G) | GPU {}/{} (avail {}) | JOBS {}R/{}PD",
+                sl.alloc_cpus,
+                sl.total_cpus,
+                sl.avail_cpus,
+                sl.alloc_mem_mib as f64 / 1024.0,
+                sl.total_mem_mib as f64 / 1024.0,
+                sl.avail_mem_mib as f64 / 1024.0,
+                sl.used_gpus,
+                sl.total_gpus,
+                sl.avail_gpus,
+                sl.running_jobs,
+                sl.pending_jobs
+            );
+            let _ = writeln!(
+                out,
+                "{:<10} {:<10} {:<10} {:>8} {:>6} {:>13} {:>7} {}",
+                "NODE", "PART", "STATE", "CPU", "LOAD", "MEM(ALLOC/T)", "GPU", "SSH"
+            );
+            for sn in &sl.nodes {
+                let cpu = format!("{}/{}", sn.cpu_alloc, sn.cpu_total);
+                let mem = format!(
+                    "{:.1}/{:.1}G",
+                    sn.mem_alloc_mib as f64 / 1024.0,
+                    sn.mem_total_mib as f64 / 1024.0
+                );
+                let gpu = if sn.gpu_total > 0 {
+                    format!("{}/{}", sn.gpu_used, sn.gpu_total)
+                } else {
+                    "-".to_string()
+                };
+                let ssh_s = if sn.ssh_ok {
+                    format!("ncue ssh {}/{}", n.alias, sn.name)
+                } else {
+                    "-".to_string()
+                };
+                let _ = writeln!(
+                    out,
+                    "{:<10} {:<10} {:<10} {:>8} {:>6.2} {:>13} {:>7} {}",
+                    sn.name.chars().take(10).collect::<String>(),
+                    sn.partitions.chars().take(10).collect::<String>(),
+                    sn.state.chars().take(10).collect::<String>(),
+                    cpu,
+                    sn.cpu_load,
+                    mem,
+                    gpu,
+                    ssh_s
+                );
+            }
+            if !sl.jobs.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "\nSLURM JOBS ({} running, {} pending)",
+                    sl.running_jobs, sl.pending_jobs
+                );
+                let _ = writeln!(
+                    out,
+                    "{:<8} {:<10} {:<8} {:<3} {:>10} {:>10} {:>4} {:>6} {:>3} {:<12} {}",
+                    "JOBID", "USER", "PART", "ST", "ELAPSED", "LIMIT", "CPU", "MEM", "GPU", "NODE", "NAME"
+                );
+                for job in &sl.jobs {
+                    let where_s = if job.state == "PD" {
+                        format!("({})", job.reason)
+                    } else {
+                        job.nodelist.clone()
+                    };
+                    let gpu_s = if job.gpus > 0 {
+                        format!("{}", job.gpus)
+                    } else {
+                        "-".to_string()
+                    };
+                    let _ = writeln!(
+                        out,
+                        "{:<8} {:<10} {:<8} {:<3} {:>10} {:>10} {:>4} {:>6} {:>3} {:<12} {}",
+                        job.job_id.chars().take(8).collect::<String>(),
+                        job.user.chars().take(10).collect::<String>(),
+                        job.partition.chars().take(8).collect::<String>(),
+                        job.state,
+                        job.elapsed.chars().take(10).collect::<String>(),
+                        job.time_limit.chars().take(10).collect::<String>(),
+                        job.cpus,
+                        job.mem.chars().take(6).collect::<String>(),
+                        gpu_s,
+                        where_s.chars().take(12).collect::<String>(),
+                        job.name.chars().take(28).collect::<String>()
+                    );
+                }
+            }
         }
         if !n.top_procs.is_empty() {
             let _ = writeln!(out, "\n{:>7}  {:<10}  {:>7}  {:>6}  {}", "PID", "USER", "HOST", "CPU%", "COMMAND");
@@ -726,11 +834,19 @@ pub fn render_ssh_cli(snap: &DashboardSnapshot, target: Option<&str>) -> String 
         } else {
             "-".to_string()
         };
-        let gpu = n
-            .gpus
-            .first()
-            .map(|g| format!("{}% {}/{}M", g.util_pct, g.mem_used_mib, g.mem_total_mib))
-            .unwrap_or_else(|| "-".to_string());
+        let gpu = if let Some(ref sl) = n.slurm {
+            let g0 = n
+                .gpus
+                .first()
+                .map(|g| format!(" {}% {}/{}M", g.util_pct, g.mem_used_mib, g.mem_total_mib))
+                .unwrap_or_default();
+            format!("SLURM({}N {}R/{}PD){g0}", sl.nodes.len(), sl.running_jobs, sl.pending_jobs)
+        } else {
+            n.gpus
+                .first()
+                .map(|g| format!("{}% {}/{}M", g.util_pct, g.mem_used_mib, g.mem_total_mib))
+                .unwrap_or_else(|| "-".to_string())
+        };
         let _ = writeln!(
             out,
             "{:<18} {:<8} {:>4} {:>6} {:>5.1}% {:>14} {}",

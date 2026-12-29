@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::gpu::{GpuCollector, GpuInfo};
 use crate::procfs::{self_rss_kib, LocalSnapshot, ProcCollector};
-use crate::ssh::{RemoteNodeSnapshot, SshManager};
+use crate::ssh::{first_slurm_node, RemoteNodeSnapshot, SlurmClusterInfo, SshManager};
 use crate::tree::{build_process_tree, TreeSort};
 use crate::DashboardSnapshot;
 
@@ -275,6 +275,7 @@ enum HitAction {
     ToggleExpandAll,
     FocusLocal,
     FocusRemote(String),
+    FocusJump(String, String),
 }
 
 struct HitRect {
@@ -891,6 +892,19 @@ fn apply_action(ctx: &mut AppContext, action: HitAction) {
             *ctx.focused_remote.lock().unwrap() = Some(alias.clone());
             ctx.ssh_mgr.probe_one_async(&alias);
         }
+        HitAction::FocusJump(jump, node) => {
+            let alias = ctx.ssh_mgr.ensure_jump_node(&jump, &node);
+            ctx.ui.tab = ViewTab::Local;
+            let changed = ctx.ui.active_remote.as_deref() != Some(alias.as_str());
+            ctx.ui.active_remote = Some(alias.clone());
+            if changed {
+                ctx.ui.group_filter = None;
+                ctx.ui.expanded_pids.clear();
+                ctx.ui.proc_scroll = 0;
+            }
+            *ctx.focused_remote.lock().unwrap() = Some(alias.clone());
+            ctx.ssh_mgr.probe_one_async(&alias);
+        }
         HitAction::Sort(s) => {
             ctx.ui.sort = s;
             ctx.ui.proc_scroll = 0;
@@ -996,15 +1010,27 @@ fn render_frame(c: &mut Canvas, w: i32, h: i32, snap: &DashboardSnapshot, ui: &m
         .and_then(|alias| snap.nodes.iter().find(|n| n.alias == alias));
 
     let host_info = if let Some(rn) = active_remote_node {
+        let slurm_tag = rn
+            .slurm
+            .as_ref()
+            .map(|s| format!("  SLURM {}N {}R/{}PD", s.nodes.len(), s.running_jobs, s.pending_jobs))
+            .unwrap_or_default();
+        let via_tag = rn
+            .jump_host
+            .as_deref()
+            .map(|j| format!(" via {j}"))
+            .unwrap_or_default();
         format!(
-            "[SSH: {}] {}  {}  rtt {}ms  up {}  load {:.2} {:.2} {:.2}",
+            "[SSH: {}{}] {}  {}{}  rtt {}ms  up {}  load {:.2} {:.2} {:.2}",
             rn.alias,
+            via_tag,
             if rn.hostname.is_empty() {
                 &rn.target
             } else {
                 &rn.hostname
             },
             rn.status,
+            slurm_tag,
             rn.latency_ms,
             fmt_uptime(rn.uptime_sec),
             rn.load_1,
@@ -1052,6 +1078,12 @@ fn render_frame(c: &mut Canvas, w: i32, h: i32, snap: &DashboardSnapshot, ui: &m
             false,
             HitAction::ProbeOne(rn.alias.clone()),
         );
+        if let Some(ref jump) = rn.jump_host {
+            let back_lbl = format!("< {}", trunc_chars(jump, 10));
+            let bw = (back_lbl.len() as i32) * 8 + 14;
+            rx -= bw + 6;
+            c.button(rx, 10, bw, 24, &back_lbl, false, HitAction::FocusRemote(jump.clone()));
+        }
     } else {
         c.button(rx, 10, 84, 24, "PROBE SSH", false, HitAction::ProbeAll);
     }
@@ -1226,7 +1258,12 @@ fn render_host_dashboard(
         let tot: u64 = gpus.iter().map(|g| g.mem_total_mib).sum();
         format!("{} GPU | {}/{}", gpus.len(), fmt_mib(used), fmt_mib(tot))
     };
-    c.panel(gx, kpi_y, gpu_w, kpi_h, "GPU (GPUSTAT)", &gpu_hdr);
+    let gpu_title = if remote_meta.and_then(|rn| rn.slurm.as_ref()).is_some() && !gpus.is_empty() {
+        "SLURM GPU (LIVE)"
+    } else {
+        "GPU (GPUSTAT)"
+    };
+    c.panel(gx, kpi_y, gpu_w, kpi_h, gpu_title, &gpu_hdr);
     if gpus.is_empty() {
         if let Some(rn) = remote_meta {
             if let Some(ref err) = rn.error {
@@ -1328,10 +1365,21 @@ fn render_host_dashboard(
         }
     }
 
-    // 2) Main Split Area
-    let split_y = kpi_y + kpi_h + gap;
+    // 1.5) Optional Slurm Cluster Section
     let footer_h = 46;
-    let split_h = (h - split_y - footer_h - pad - gap).max(160);
+    let split_y = if let Some((rn, slurm)) =
+        remote_meta.and_then(|rn| rn.slurm.as_ref().map(|s| (rn, s)))
+    {
+        let slurm_y = kpi_y + kpi_h + gap;
+        let slurm_h = (h / 4).clamp(132, 194);
+        render_slurm_band(c, pad, slurm_y, w - pad * 2, slurm_h, gap, &rn.alias, slurm, ui);
+        slurm_y + slurm_h + gap
+    } else {
+        kpi_y + kpi_h + gap
+    };
+
+    // 2) Main Split Area
+    let split_h = (h - split_y - footer_h - pad - gap).max(140);
     let left_w = ((w - pad * 2 - gap) * 35) / 100;
     let right_w = w - pad * 2 - gap - left_w;
 
@@ -1793,7 +1841,13 @@ fn render_host_dashboard(
             let is_sel = ui.active_remote.as_deref() == Some(n.alias.as_str());
             let txt = if n.status == "online" {
                 let g = n.gpus.iter().map(|g| g.mem_used_mib).sum::<u64>();
-                if g > 0 {
+                if let Some(ref sl) = n.slurm {
+                    if g > 0 {
+                        format!("{} SLURM({}N) G:{}", n.alias, sl.nodes.len(), fmt_mib(g))
+                    } else {
+                        format!("{} SLURM({}N {}R)", n.alias, sl.nodes.len(), sl.running_jobs)
+                    }
+                } else if g > 0 {
                     format!("{} C:{:.0}% G:{}", n.alias, n.cpu_pct, fmt_mib(g))
                 } else {
                     format!("{} C:{:.0}% M:{}", n.alias, n.cpu_pct, fmt_kib(n.mem_used_kib))
@@ -1838,6 +1892,247 @@ fn render_host_dashboard(
             });
             nx += pw + 8;
         }
+    }
+}
+
+fn slurm_state_color(st: &str) -> ColorRef {
+    let up = st.to_ascii_uppercase();
+    if up.contains("DOWN") || up.contains("DRAIN") || up.contains("FAIL") || up.contains("NOT_RESP") {
+        HOT
+    } else if up.contains("MIX") || up.contains("RESV") || up.contains("MAINT") {
+        WARN
+    } else if up.contains("ALLOC") {
+        GPU_TEXT
+    } else {
+        OK
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_slurm_band(
+    c: &mut Canvas,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    gap: i32,
+    head_alias: &str,
+    slurm: &SlurmClusterInfo,
+    ui: &UiState,
+) {
+    let left_w = ((w - gap) * 52) / 100;
+    let right_w = w - gap - left_w;
+
+    let sum_lbl = format!(
+        "CPU {}/{} | MEM {:.0}/{:.0}G | GPU {}/{}",
+        slurm.alloc_cpus,
+        slurm.total_cpus,
+        slurm.alloc_mem_mib as f64 / 1024.0,
+        slurm.total_mem_mib as f64 / 1024.0,
+        slurm.used_gpus,
+        slurm.total_gpus,
+    );
+    c.panel(x, y, left_w, h, "SLURM NODES (click -> ProxyJump)", &sum_lbl);
+    c.text(
+        x + 12,
+        y + 39,
+        "NODE      PART      STATE     CPU       MEM           GPU",
+        MUTED,
+        c.font_bold,
+    );
+    c.hline(x + 8, x + left_w - 8, y + 44, BORDER);
+
+    let row_h = 22;
+    let max_nodes = ((h - 54) / row_h).max(1) as usize;
+    let mut ny = y + 48;
+    for (idx, sn) in slurm.nodes.iter().take(max_nodes).enumerate() {
+        let hover_id = 0x3000_0000_u64 | (idx as u64);
+        let is_hov = ui.hovered_id == Some(hover_id);
+        if is_hov || idx % 2 == 1 {
+            c.fill(
+                x + 8,
+                ny,
+                left_w - 16,
+                row_h,
+                if is_hov { ACCENT_BG } else { rgb(0x0f151d) },
+            );
+        }
+
+        let st_clr = slurm_state_color(&sn.state);
+        c.fill(x + 12, ny + 7, 7, 7, st_clr);
+        c.text(x + 24, ny + 15, &trunc_chars(&sn.name, 8), TEXT, c.font_bold);
+        c.text(x + 92, ny + 15, &trunc_chars(&sn.partitions, 8), MUTED, c.font_reg);
+        c.text(x + 168, ny + 15, &trunc_chars(&sn.state, 8), st_clr, c.font_bold);
+
+        let cpu_pct = if sn.cpu_total > 0 {
+            (sn.cpu_alloc as f64 / sn.cpu_total as f64) * 100.0
+        } else {
+            0.0
+        };
+        let cpu_s = format!("{:>2}/{:<3}", sn.cpu_alloc, sn.cpu_total);
+        c.text(x + 240, ny + 15, &cpu_s, pct_color(cpu_pct), c.font_reg);
+        if left_w >= 540 {
+            c.bar(x + 292, ny + 8, 34, 6, cpu_pct, pct_color(cpu_pct));
+        }
+
+        let mem_pct = if sn.mem_total_mib > 0 {
+            (sn.mem_alloc_mib as f64 / sn.mem_total_mib as f64) * 100.0
+        } else {
+            0.0
+        };
+        let mem_s = format!(
+            "{:.0}/{:.0}G",
+            sn.mem_alloc_mib as f64 / 1024.0,
+            sn.mem_total_mib as f64 / 1024.0
+        );
+        let mem_x = if left_w >= 540 { x + 334 } else { x + 300 };
+        c.text(mem_x, ny + 15, &format!("{:<9}", mem_s), pct_color(mem_pct), c.font_reg);
+
+        let gpu_x = mem_x + 82;
+        let gpu_s = if sn.gpu_total > 0 {
+            format!("{}/{}", sn.gpu_used, sn.gpu_total)
+        } else {
+            "-".to_string()
+        };
+        c.text(gpu_x, ny + 15, &gpu_s, if sn.gpu_used > 0 { GPU_TEXT } else { MUTED }, c.font_bold);
+        if sn.ssh_ok && gpu_x + 40 < x + left_w - 12 {
+            c.text(gpu_x + 36, ny + 15, "[SSH]", OK, c.font_bold);
+        }
+
+        c.hits.push(HitRect {
+            x: x + 8,
+            y: ny,
+            w: left_w - 16,
+            h: row_h,
+            action: HitAction::FocusJump(head_alias.to_string(), sn.name.clone()),
+        });
+        c.hovers.push(HoverZone {
+            id: hover_id,
+            x: x + 8,
+            y: ny,
+            w: left_w - 16,
+            h: row_h,
+            title: format!("Slurm Node: {}  |  part: {}  |  state: {}", sn.name, sn.partitions, sn.state),
+            stats: format!(
+                "CPU {}/{} (load {:.2}) | MEM alloc {:.1}G / {:.1}G (free {:.1}G) | GRES {}",
+                sn.cpu_alloc,
+                sn.cpu_total,
+                sn.cpu_load,
+                sn.mem_alloc_mib as f64 / 1024.0,
+                sn.mem_total_mib as f64 / 1024.0,
+                sn.mem_free_mib as f64 / 1024.0,
+                if sn.gres.is_empty() { "-" } else { &sn.gres }
+            ),
+            cwd: if sn.ssh_ok {
+                format!("ssh -J {head_alias} {} (ready)", sn.name)
+            } else {
+                format!("ssh -J {head_alias} {} (click to test)", sn.name)
+            },
+            cmdline: "Click row to open full local-style dashboard for this compute node".to_string(),
+        });
+        ny += row_h;
+    }
+
+    let rx = x + left_w + gap;
+    let job_title = format!("SLURM JOBS ({} RUN / {} PEND)", slurm.running_jobs, slurm.pending_jobs);
+    let avail_lbl = format!(
+        "avail CPU {} | MEM {:.0}G | GPU {}",
+        slurm.avail_cpus,
+        slurm.avail_mem_mib as f64 / 1024.0,
+        slurm.avail_gpus
+    );
+    c.panel(rx, y, right_w, h, &job_title, &avail_lbl);
+    c.text(
+        rx + 12,
+        y + 39,
+        "JOBID   USER     PART   ST  TIME      CPU  MEM   G NODE     NAME",
+        MUTED,
+        c.font_bold,
+    );
+    c.hline(rx + 8, rx + right_w - 8, y + 44, BORDER);
+
+    if slurm.jobs.is_empty() {
+        c.text(rx + 14, y + 68, "(no active or pending Slurm jobs)", MUTED, c.font_reg);
+        return;
+    }
+
+    let j_row_h = 20;
+    let max_jobs = ((h - 54) / j_row_h).max(1) as usize;
+    let mut jy = y + 48;
+    for (idx, job) in slurm.jobs.iter().take(max_jobs).enumerate() {
+        let hover_id = 0x4000_0000_u64 | (idx as u64);
+        let is_hov = ui.hovered_id == Some(hover_id);
+        if is_hov || idx % 2 == 1 {
+            c.fill(
+                rx + 8,
+                jy,
+                right_w - 16,
+                j_row_h,
+                if is_hov { ACCENT_BG } else { rgb(0x0f151d) },
+            );
+        }
+        let where_s = if job.state == "PD" {
+            format!("({})", job.reason)
+        } else {
+            job.nodelist.clone()
+        };
+        let gpu_s = if job.gpus > 0 {
+            format!("{}", job.gpus)
+        } else {
+            "-".to_string()
+        };
+        let line = format!(
+            "{:<7} {:<8} {:<6} {:<2} {:>8} {:>4} {:>5} {:>2} {:<8} {}",
+            trunc_chars(&job.job_id, 7),
+            trunc_chars(&job.user, 8),
+            trunc_chars(&job.partition, 6),
+            trunc_chars(&job.state, 2),
+            trunc_chars(&job.elapsed, 8),
+            job.cpus,
+            trunc_chars(&job.mem, 5),
+            gpu_s,
+            trunc_chars(&where_s, 8),
+            job.name
+        );
+        let jclr = if job.state == "PD" {
+            WARN
+        } else if job.gpus > 0 {
+            GPU_TEXT
+        } else {
+            TEXT
+        };
+        c.text_trunc(rx + 12, jy + 14, &line, right_w - 24, 8, jclr, c.font_reg);
+
+        if job.state != "PD" {
+            if let Some(target_node) = first_slurm_node(&job.nodelist) {
+                c.hits.push(HitRect {
+                    x: rx + 8,
+                    y: jy,
+                    w: right_w - 16,
+                    h: j_row_h,
+                    action: HitAction::FocusJump(head_alias.to_string(), target_node),
+                });
+            }
+        }
+        c.hovers.push(HoverZone {
+            id: hover_id,
+            x: rx + 8,
+            y: jy,
+            w: right_w - 16,
+            h: j_row_h,
+            title: format!("Job {} : {} | user: {} | state: {}", job.job_id, job.name, job.user, job.state),
+            stats: format!(
+                "PART {} | CPU {} | MEM {} | GPU {} | TIME {} / {} | NODE {}",
+                job.partition, job.cpus, job.mem, gpu_s, job.elapsed, job.time_limit, where_s
+            ),
+            cwd: job.work_dir.clone(),
+            cmdline: if job.state == "PD" {
+                format!("Pending reason: {}", job.reason)
+            } else {
+                format!("Click row to inspect node {} via ProxyJump", job.nodelist)
+            },
+        });
+        jy += j_row_h;
     }
 }
 

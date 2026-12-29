@@ -295,6 +295,8 @@ tbody tr:hover { background: #161f2c; }
 .gpu-val { color: #d8b4fe; font-weight: 600; }
 
 .remote-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.slurm-grid { display: grid; grid-template-columns: minmax(340px, 1fr) minmax(420px, 1.15fr); gap: 12px; align-items: start; }
+.slurm-wrap { max-height: 220px; }
 .err-box { background: #2c1215; border: 1px solid #7f1d1d; color: #fecaca; padding: 10px 12px; border-radius: 8px; }
 
 .tree-row { cursor: pointer; }
@@ -321,4 +323,5 @@ tbody tr:hover { background: #161f2c; }
 @media (max-width: 1060px) {
   .kpi-grid { grid-template-columns: 1fr; }
   .split { grid-template-columns: 1fr; }
+  .slurm-grid { grid-template-columns: 1fr; }
 }

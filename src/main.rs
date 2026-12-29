@@ -58,7 +58,7 @@ ncue {} (Node + CUE) — top + gpustat + SSH multi-node dashboard
   ncue                  Launch native X11 GUI (detached, non-blocking)
   ncue top              Top memory commands (HOST | GPU split + C/G type)
   ncue gpu              GPU utilization, VRAM & Compute/Graphics processes
-  ncue ssh [HOST]       Discover & inspect SSH nodes (or one host)
+  ncue ssh [HOST|H/N]   Inspect SSH nodes, Slurm clusters, or H/N via ProxyJump
   ncue web [--port N]   Start embedded TypeScript web dashboard (:8792)
   ncue tui              Live interactive terminal dashboard
   ncue once | json      One-shot full terminal or JSON snapshot
@@ -76,7 +76,7 @@ COMMANDS:
   ncue                     Launch native X11 GUI detached & return immediately
   ncue top | mem           Print HOST | GPU split top memory commands & exit
   ncue gpu                 Print gpustat-style GPU + C/G process breakdown & exit
-  ncue ssh [HOST]          Probe & print SSH nodes (or inspect one HOST) & exit
+  ncue ssh [HOST|H/N]      Probe & print SSH/Slurm nodes (or H/N via ProxyJump)
   ncue web | --web         Start TypeScript web dashboard (detached by default)
   ncue tui | --tui         Live interactive terminal dashboard
   ncue once | --once       One-shot full terminal snapshot & exit

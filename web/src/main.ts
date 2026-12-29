@@ -38,6 +38,14 @@ function redraw(): void {
   } else {
     const node = latest.nodes.find((n) => n.alias === state.activeTab);
     if (!node) {
+      if (state.activeTab.includes("/")) {
+        // Pending newly requested ProxyJump node until next SSE tick arrives
+        remoteEl.hidden = false;
+        localEl.hidden = true;
+        clusterEl.hidden = true;
+        remoteEl.innerHTML = `<section class="card remote-head"><div><strong>SSH: ${escHtml(state.activeTab)}</strong> <span class="badge mono">probing via ProxyJump...</span></div><button class="btn small" data-tab="local">Back to Local</button></section>`;
+        return;
+      }
       state.activeTab = "local";
       redraw();
       return;
@@ -98,6 +106,17 @@ function wireEvents(): void {
 
     if (target.id === "clusterProbeAll") {
       void probeAll();
+      return;
+    }
+
+    const jumpRow = target.closest<HTMLElement>("[data-jump-head][data-jump-node]");
+    if (jumpRow?.dataset.jumpHead && jumpRow.dataset.jumpNode) {
+      const jumpAlias = `${jumpRow.dataset.jumpHead}/${jumpRow.dataset.jumpNode}`;
+      state.activeTab = jumpAlias;
+      state.groupFilter = null;
+      state.expandedPids.clear();
+      void probeNode(jumpAlias);
+      redraw();
       return;
     }
 

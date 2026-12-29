@@ -19,9 +19,10 @@ Designed around strict resource budgets:
 - **Collapsed-by-default Process Tree + Hover Tooltips**:
   - Right panel shows a collapsible `[+]`/`[-]` process tree with subtree Host/GPU/CPU rollups, `TREE`/`FLAT` toggle, and `+ALL`/`-ALL`.
   - Hovering any command group or process row displays a floating tooltip with `PID/PPID`, `HOST | GPU`, `cwd:` working directory, and full `cmd:` command line.
-- **Unified SSH Multi-Node Perspective**:
+- **Unified SSH Multi-Node Perspective & Automatic Slurm Cluster View**:
   - Automatically discovers active `ssh` / `ssh.exe` sessions and `~/.ssh/config` hosts (zero hardcoded hosts).
-  - Selecting any SSH node (e.g. from the bottom node bar or `SSH` overview tab) renders **the exact same full dashboard perspective** for that remote node — including multi-GPU grids (up to 8 GPUs), remote `nvidia-smi pmon` `C`/`G` VRAM per process, `TOP MEMORY (HOST | GPU)` split bars, collapsed remote `PROCESS TREE`, and `cwd`/`cmd` hover tooltips, with live 3s auto-refresh.
+  - Selecting any SSH node (from the bottom node bar or `SSH` overview tab) renders **the exact same full dashboard perspective** for that remote node — including multi-GPU grids (up to 8 GPUs), remote `nvidia-smi pmon` `C`/`G` VRAM per process, `TOP MEMORY (HOST | GPU)` split bars, collapsed remote `PROCESS TREE`, and `cwd`/`cmd` hover tooltips, with live 3s auto-refresh.
+  - When a remote host runs **Slurm** (`scontrol` + `squeue` auto-detected, read-only), `ncue` automatically enriches its view with a `slurm-top`-style **SLURM NODES** + **SLURM JOBS** cluster panel, aggregates live `nvidia-smi` GPU telemetry from reachable Slurm GPU nodes into the GPU card, and supports **one-click ProxyJump drill-down** (`ssh -J <head> <compute>`) into any compute node to view its full local-style dashboard.
 - **Windows GPU & Process Telemetry**:
   - Queries NVIDIA GPUs via `nvidia-smi` (with `CREATE_NO_WINDOW`) and automatically falls back to **DXGI** (`dxgi.dll`) for Intel/AMD integrated/discrete GPUs.
   - Reads Windows per-process WorkingSet, CPU %, threads, username, full command line, and working directory (`cwd`) via Win32/PEB APIs.
@@ -32,7 +33,7 @@ Designed around strict resource budgets:
 ncue                  # Quick CLI summary + detached native GUI (Linux X11 / Windows Win32)
 ncue top              # HOST | GPU split top memory commands (C / G / C+G)
 ncue gpu              # gpustat-style GPU + Compute/Graphics process breakdown
-ncue ssh [HOST]       # Discover & inspect SSH nodes (or one specific host)
+ncue ssh [HOST|H/N]   # Inspect SSH nodes, Slurm clusters, or H/N via ProxyJump
 ncue web [--port N]   # Start embedded TypeScript web dashboard (:8792, detached)
 ncue tui              # Live interactive terminal dashboard (Linux & Windows VT100)
 ncue once | json      # One-shot full terminal or JSON snapshot

@@ -99,9 +99,58 @@ export interface RemoteProcInfo {
   cmdline: string;
 }
 
+export interface SlurmNodeInfo {
+  name: string;
+  partitions: string;
+  state: string;
+  cpu_alloc: number;
+  cpu_total: number;
+  cpu_load: number;
+  mem_alloc_mib: number;
+  mem_total_mib: number;
+  mem_free_mib: number;
+  gpu_used: number;
+  gpu_total: number;
+  gres: string;
+  ssh_ok: boolean;
+}
+
+export interface SlurmJobInfo {
+  job_id: string;
+  name: string;
+  user: string;
+  partition: string;
+  state: string;
+  elapsed: string;
+  time_limit: string;
+  cpus: number;
+  mem: string;
+  gpus: number;
+  nodelist: string;
+  reason: string;
+  work_dir: string;
+}
+
+export interface SlurmClusterInfo {
+  total_cpus: number;
+  alloc_cpus: number;
+  avail_cpus: number;
+  total_mem_mib: number;
+  alloc_mem_mib: number;
+  avail_mem_mib: number;
+  total_gpus: number;
+  used_gpus: number;
+  avail_gpus: number;
+  running_jobs: number;
+  pending_jobs: number;
+  nodes: SlurmNodeInfo[];
+  jobs: SlurmJobInfo[];
+}
+
 export interface RemoteNodeSnapshot {
   alias: string;
   target: string;
+  jump_host: string | null;
   user: string | null;
   source: string;
   active_sessions: number;
@@ -124,6 +173,7 @@ export interface RemoteNodeSnapshot {
   proc_total: number;
   proc_running: number;
   gpus: GpuInfo[];
+  slurm: SlurmClusterInfo | null;
   command_groups: CommandGroup[];
   processes: ProcessInfo[];
   top_procs: RemoteProcInfo[];
