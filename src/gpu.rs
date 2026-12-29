@@ -289,6 +289,7 @@ fn sample_dxgi_gpus() -> Vec<GpuInfo> {
     #[link(name = "kernel32")]
     extern "system" {
         fn LoadLibraryA(name: *const u8) -> *mut c_void;
+        fn FreeLibrary(module: *mut c_void) -> i32;
         fn GetProcAddress(module: *mut c_void, proc_name: *const u8) -> *mut c_void;
     }
 
@@ -408,6 +409,7 @@ fn sample_dxgi_gpus() -> Vec<GpuInfo> {
             idx += 1;
         }
         f_release(factory);
+        FreeLibrary(dll);
         gpus
     }
 }
