@@ -20,13 +20,16 @@ export interface CommandGroup {
   gpu_devs: string;
   top_pid: number;
   sample_cmd: string;
+  sample_cwd: string;
 }
 
 export interface ProcessInfo {
   pid: number;
+  ppid: number;
   user: string;
   comm: string;
   cmdline: string;
+  cwd: string;
   state: string;
   threads: number;
   rss_kib: number;

@@ -1,4 +1,4 @@
-import { escHtml, filterAndSortProcs, fmtKib, fmtMib, fmtUptime, heatColor, pctLevel } from "./format.ts";
+import { buildProcessTree, escHtml, filterAndSortProcs, fmtKib, fmtMib, fmtUptime, heatColor, pctLevel } from "./format.ts";
 import type { DashboardSnapshot, RemoteNodeSnapshot, SortKey } from "./types.ts";
 
 export interface UiState {
@@ -7,6 +7,9 @@ export interface UiState {
   query: string;
   groupFilter: string | null;
   paused: boolean;
+  treeMode: boolean;
+  expandAll: boolean;
+  expandedPids: Set<number>;
 }
 
 export function renderNodeStrip(
@@ -155,7 +158,7 @@ export function renderLocalDashboard(snap: DashboardSnapshot, state: UiState): v
         const gpuBadge = g.gpu_mem_mib > 0
           ? `<span class="gpu-val">G:${fmtMib(g.gpu_mem_mib)}${g.gpu_kind ? ` <span class="kind-pill">${escHtml(g.gpu_kind)}${g.gpu_devs ? ` ${escHtml(g.gpu_devs)}` : ""}</span>` : ""}</span>`
           : `<span class="muted">G:-</span>`;
-        return `<div class="group-row ${sel}" data-group="${escHtml(g.name)}">` +
+        return `<div class="group-row ${sel}" data-group="${escHtml(g.name)}" data-tip-title="${escHtml(`${g.name} (×${g.count}, top PID ${g.top_pid})`)}" data-tip-stats="${escHtml(`HOST ${fmtKib(g.rss_kib)} (${g.mem_pct.toFixed(1)}%) | GPU ${g.gpu_mem_mib > 0 ? `${fmtMib(g.gpu_mem_mib)} ${g.gpu_kind}` : "-"} | CPU ${g.cpu_pct.toFixed(1)}%`)}" data-tip-cwd="${escHtml(g.sample_cwd)}" data-tip-cmd="${escHtml(g.sample_cmd)}">` +
           `<div class="group-top">` +
           `<span class="group-name mono">${escHtml(g.name)} <span class="muted">×${g.count}</span></span>` +
           `<span class="group-meta mono"><strong class="host-val">H:${fmtKib(g.rss_kib)}</strong> <span class="muted">|</span> ${gpuBadge}</span>` +
@@ -171,35 +174,76 @@ export function renderLocalDashboard(snap: DashboardSnapshot, state: UiState): v
       .join("");
   }
 
-  // Process Table
-  const procs = filterAndSortProcs(l.processes, state.query, state.groupFilter, state.sortBy);
+  // Process Tree (collapsed by default) or Flat Table
   const clearBtn = document.getElementById("clearFilterBtn");
   if (clearBtn) clearBtn.hidden = !state.groupFilter && !state.query;
+  setText("procPanelTitle", state.treeMode ? "PROCESS TREE (CLICK TO EXPAND)" : "PROCESSES (FLAT)");
 
   const tbody = document.getElementById("procBody");
   if (tbody) {
-    const maxRss = l.processes[0]?.rss_kib || 1;
-    tbody.innerHTML = procs
-      .map((p) => {
-        const rssClass = p.mem_pct >= 15 ? "hot-val" : p.mem_pct >= 5 ? "warn-val" : "";
-        const cpuClass = p.cpu_pct >= 80 ? "hot-val" : p.cpu_pct >= 25 ? "warn-val" : "";
-        const barW = Math.min(100, (p.rss_kib / maxRss) * 100);
-        const args = p.cmdline !== p.comm ? `<div class="cmd-args mono" title="${escHtml(p.cmdline)}">${escHtml(p.cmdline)}</div>` : "";
-        const gpuCell = p.gpu_mem_mib > 0
-          ? `${fmtMib(p.gpu_mem_mib)}${p.gpu_kind ? ` <span class="kind-pill">${escHtml(p.gpu_kind)}</span>` : ""}`
-          : "-";
-        return `<tr>` +
-          `<td class="num mono muted">${p.pid}</td>` +
-          `<td class="mono muted">${escHtml(p.user)}</td>` +
-          `<td class="cmd-cell"><div class="cmd-main mono">${escHtml(p.comm)}</div>${args}</td>` +
-          `<td class="num mono ${rssClass}"><div class="rss-wrap"><span>${fmtKib(p.rss_kib)} <small class="muted">${p.mem_pct.toFixed(1)}%</small></span><div class="mini-bar"><div style="width:${barW.toFixed(1)}%"></div></div></div></td>` +
-          `<td class="num mono muted">${p.swap_kib > 0 ? fmtKib(p.swap_kib) : "-"}</td>` +
-          `<td class="num mono ${cpuClass}">${p.cpu_pct.toFixed(1)}</td>` +
-          `<td class="num mono ${p.gpu_mem_mib > 0 ? "gpu-val" : "muted"}">${gpuCell}</td>` +
-          `<td class="num mono muted">${p.threads}</td>` +
-          `</tr>`;
-      })
-      .join("");
+    const maxRss = Math.max(1, ...l.processes.map((p) => p.rss_kib));
+    if (state.treeMode) {
+      const rows = buildProcessTree(
+        l.processes,
+        state.sortBy,
+        state.expandedPids,
+        state.expandAll,
+        state.query,
+        state.groupFilter,
+      );
+      tbody.innerHTML = rows
+        .map((r) => {
+          const p = r.proc;
+          const memPct = l.mem.total_kib > 0 ? (r.displayRssKib / l.mem.total_kib) * 100 : p.mem_pct;
+          const rssClass = memPct >= 15 ? "hot-val" : memPct >= 5 ? "warn-val" : "";
+          const cpuClass = r.displayCpuPct >= 80 ? "hot-val" : r.displayCpuPct >= 25 ? "warn-val" : "";
+          const barW = Math.min(100, (r.displayRssKib / maxRss) * 100);
+          const gpuCell = r.displayGpuMib > 0
+            ? `${fmtMib(r.displayGpuMib)}${r.displayGpuKind ? ` <span class="kind-pill">${escHtml(r.displayGpuKind)}</span>` : ""}`
+            : "-";
+          const glyph = r.hasChildren ? (r.isExpanded ? "▾" : "▸") : "·";
+          const indent = r.depth * 14;
+          const cnt = r.hasChildren && !r.isExpanded ? `<span class="tree-cnt">+${r.descendants}</span>` : "";
+          const tipTitle = `PID ${p.pid} (PPID ${p.ppid}) · ${p.comm} · ${p.user}`;
+          const tipStats = `HOST ${fmtKib(p.rss_kib)} (tree ${fmtKib(r.displayRssKib)}) | GPU ${gpuCell.replace(/<[^>]+>/g, "")} | CPU ${p.cpu_pct.toFixed(1)}%`;
+          return `<tr class="${r.hasChildren ? "tree-row" : ""}" ${r.hasChildren ? `data-tree-pid="${p.pid}"` : ""} data-tip-title="${escHtml(tipTitle)}" data-tip-stats="${escHtml(tipStats)}" data-tip-cwd="${escHtml(p.cwd)}" data-tip-cmd="${escHtml(p.cmdline)}">` +
+            `<td class="num mono muted">${p.pid}</td>` +
+            `<td class="mono muted">${escHtml(p.user)}</td>` +
+            `<td class="cmd-cell"><div class="cmd-main mono" style="padding-left:${indent}px"><span class="tree-toggle">${glyph}</span>${escHtml(p.comm)}${cnt}</div></td>` +
+            `<td class="num mono ${rssClass}"><div class="rss-wrap"><span>${fmtKib(r.displayRssKib)} <small class="muted">${memPct.toFixed(1)}%</small></span><div class="mini-bar"><div style="width:${barW.toFixed(1)}%"></div></div></div></td>` +
+            `<td class="num mono muted">${p.swap_kib > 0 ? fmtKib(p.swap_kib) : "-"}</td>` +
+            `<td class="num mono ${cpuClass}">${r.displayCpuPct.toFixed(1)}</td>` +
+            `<td class="num mono ${r.displayGpuMib > 0 ? "gpu-val" : "muted"}">${gpuCell}</td>` +
+            `<td class="num mono muted">${p.threads}</td>` +
+            `</tr>`;
+        })
+        .join("");
+    } else {
+      const procs = filterAndSortProcs(l.processes, state.query, state.groupFilter, state.sortBy);
+      tbody.innerHTML = procs
+        .map((p) => {
+          const rssClass = p.mem_pct >= 15 ? "hot-val" : p.mem_pct >= 5 ? "warn-val" : "";
+          const cpuClass = p.cpu_pct >= 80 ? "hot-val" : p.cpu_pct >= 25 ? "warn-val" : "";
+          const barW = Math.min(100, (p.rss_kib / maxRss) * 100);
+          const args = p.cmdline !== p.comm ? `<div class="cmd-args mono">${escHtml(p.cmdline)}</div>` : "";
+          const gpuCell = p.gpu_mem_mib > 0
+            ? `${fmtMib(p.gpu_mem_mib)}${p.gpu_kind ? ` <span class="kind-pill">${escHtml(p.gpu_kind)}</span>` : ""}`
+            : "-";
+          const tipTitle = `PID ${p.pid} (PPID ${p.ppid}) · ${p.comm} · ${p.user}`;
+          const tipStats = `HOST ${fmtKib(p.rss_kib)} (${p.mem_pct.toFixed(1)}%) | GPU ${p.gpu_mem_mib > 0 ? `${fmtMib(p.gpu_mem_mib)} ${p.gpu_kind}` : "-"} | CPU ${p.cpu_pct.toFixed(1)}%`;
+          return `<tr data-tip-title="${escHtml(tipTitle)}" data-tip-stats="${escHtml(tipStats)}" data-tip-cwd="${escHtml(p.cwd)}" data-tip-cmd="${escHtml(p.cmdline)}">` +
+            `<td class="num mono muted">${p.pid}</td>` +
+            `<td class="mono muted">${escHtml(p.user)}</td>` +
+            `<td class="cmd-cell"><div class="cmd-main mono">${escHtml(p.comm)}</div>${args}</td>` +
+            `<td class="num mono ${rssClass}"><div class="rss-wrap"><span>${fmtKib(p.rss_kib)} <small class="muted">${p.mem_pct.toFixed(1)}%</small></span><div class="mini-bar"><div style="width:${barW.toFixed(1)}%"></div></div></div></td>` +
+            `<td class="num mono muted">${p.swap_kib > 0 ? fmtKib(p.swap_kib) : "-"}</td>` +
+            `<td class="num mono ${cpuClass}">${p.cpu_pct.toFixed(1)}</td>` +
+            `<td class="num mono ${p.gpu_mem_mib > 0 ? "gpu-val" : "muted"}">${gpuCell}</td>` +
+            `<td class="num mono muted">${p.threads}</td>` +
+            `</tr>`;
+        })
+        .join("");
+    }
   }
 }
 

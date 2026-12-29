@@ -297,6 +297,27 @@ tbody tr:hover { background: #161f2c; }
 .remote-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .err-box { background: #2c1215; border: 1px solid #7f1d1d; color: #fecaca; padding: 10px 12px; border-radius: 8px; }
 
+.tree-row { cursor: pointer; }
+.tree-toggle { display: inline-block; width: 16px; color: var(--accent); font-weight: 700; }
+.tree-cnt { font-size: 10px; color: var(--accent); background: #102638; border-radius: 4px; padding: 0 4px; margin-left: 4px; }
+.hover-tip {
+  position: fixed;
+  z-index: 99;
+  max-width: 520px;
+  pointer-events: none;
+  background: #0d1520;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 8px 10px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.65);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.tip-title { font-weight: 700; color: var(--text); margin-bottom: 2px; }
+.tip-stats { color: var(--accent); margin-bottom: 4px; }
+.tip-cwd { color: #86efac; word-break: break-all; margin-bottom: 3px; }
+.tip-cmd { color: var(--muted); word-break: break-all; }
+
 @media (max-width: 1060px) {
   .kpi-grid { grid-template-columns: 1fr; }
   .split { grid-template-columns: 1fr; }

@@ -34,9 +34,11 @@ pub struct MemInfo {
 #[derive(Clone, Debug)]
 pub struct ProcessInfo {
     pub pid: u32,
+    pub ppid: u32,
     pub user: String,
     pub comm: String,
     pub cmdline: String,
+    pub cwd: String,
     pub state: char,
     pub threads: u32,
     pub rss_kib: u64,
@@ -61,6 +63,7 @@ pub struct CommandGroup {
     pub gpu_devs: String,
     pub top_pid: u32,
     pub sample_cmd: String,
+    pub sample_cwd: String,
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +127,7 @@ impl LocalSnapshot {
             j.field_str("gpu_devs", &g.gpu_devs);
             j.field_u64("top_pid", g.top_pid as u64);
             j.field_str("sample_cmd", &g.sample_cmd);
+            j.field_str("sample_cwd", &g.sample_cwd);
             j.obj_end();
         }
         j.arr_end();
@@ -132,9 +136,11 @@ impl LocalSnapshot {
         for p in &self.processes {
             j.obj_begin();
             j.field_u64("pid", p.pid as u64);
+            j.field_u64("ppid", p.ppid as u64);
             j.field_str("user", &p.user);
             j.field_str("comm", &p.comm);
             j.field_str("cmdline", &p.cmdline);
+            j.field_str("cwd", &p.cwd);
             let mut st = [0u8; 4];
             j.field_str("state", p.state.encode_utf8(&mut st));
             j.field_u64("threads", p.threads as u64);
@@ -243,7 +249,7 @@ impl ProcCollector {
         self.prev_instant = Some(now);
 
         let command_groups = build_command_groups(&all_procs, mem.total_kib, 20);
-        let processes = select_top_processes(&mut all_procs, 80);
+        let processes = select_top_processes(&mut all_procs, 180);
 
         LocalSnapshot {
             hostname: self.hostname.clone(),
@@ -328,6 +334,7 @@ impl ProcCollector {
                 .unwrap_or_else(|| uid.to_string());
 
             let cmdline = read_cmdline(pid, &parsed.comm);
+            let cwd = read_cwd(pid);
             let mem_pct = if mem_total_kib > 0 {
                 (rss_kib as f64 / mem_total_kib as f64) * 100.0
             } else {
@@ -336,9 +343,11 @@ impl ProcCollector {
 
             procs.push(ProcessInfo {
                 pid,
+                ppid: parsed.ppid,
                 user,
                 comm: parsed.comm,
                 cmdline,
+                cwd,
                 state: parsed.state,
                 threads: parsed.threads,
                 rss_kib,
@@ -453,6 +462,7 @@ fn read_all_proc_ticks() -> HashMap<u32, u64> {
 pub(crate) struct ParsedStat {
     comm: String,
     state: char,
+    ppid: u32,
     utime: u64,
     stime: u64,
     threads: u32,
@@ -470,8 +480,10 @@ pub(crate) fn parse_proc_stat(raw: &str) -> Option<ParsedStat> {
     let mut fields = rest.split_whitespace();
     // field 3 (index 0 after ") "): state
     let state = fields.next()?.chars().next().unwrap_or('?');
-    // skip fields 4..13 (10 fields: ppid..cmajflt)
-    for _ in 0..10 {
+    // field 4: ppid
+    let ppid = fields.next()?.parse::<u32>().ok().unwrap_or(0);
+    // skip fields 5..13 (9 fields: pgrp..cmajflt)
+    for _ in 0..9 {
         fields.next()?;
     }
     // field 14: utime, field 15: stime
@@ -493,11 +505,27 @@ pub(crate) fn parse_proc_stat(raw: &str) -> Option<ParsedStat> {
     Some(ParsedStat {
         comm,
         state,
+        ppid,
         utime,
         stime,
         threads,
         rss_pages,
     })
+}
+
+fn read_cwd(pid: u32) -> String {
+    match fs::read_link(format!("/proc/{pid}/cwd")) {
+        Ok(p) => {
+            let s = p.to_string_lossy();
+            if s.len() > 200 {
+                let tail: String = s.chars().rev().take(196).collect::<String>().chars().rev().collect();
+                format!("...{tail}")
+            } else {
+                s.into_owned()
+            }
+        }
+        Err(_) => String::new(),
+    }
 }
 
 fn read_status_uid_swap(pid: u32) -> (u32, u64) {
@@ -728,6 +756,7 @@ pub fn build_command_groups(
         top_pid: u32,
         top_score: u64,
         sample: &'a str,
+        sample_cwd: &'a str,
     }
 
     let mut by_name: HashMap<&str, Acc<'_>> = HashMap::with_capacity(128);
@@ -746,6 +775,7 @@ pub fn build_command_groups(
             top_pid: p.pid,
             top_score: 0,
             sample: p.cmdline.as_str(),
+            sample_cwd: p.cwd.as_str(),
         });
         entry.count += 1;
         entry.rss_kib = entry.rss_kib.saturating_add(p.rss_kib);
@@ -769,6 +799,11 @@ pub fn build_command_groups(
             entry.top_pid = p.pid;
             entry.top_score = score;
             entry.sample = p.cmdline.as_str();
+            if !p.cwd.is_empty() {
+                entry.sample_cwd = p.cwd.as_str();
+            }
+        } else if entry.sample_cwd.is_empty() && !p.cwd.is_empty() {
+            entry.sample_cwd = p.cwd.as_str();
         }
     }
 
@@ -800,6 +835,7 @@ pub fn build_command_groups(
                 gpu_devs: a.devs.join(","),
                 top_pid: a.top_pid,
                 sample_cmd: a.sample.to_string(),
+                sample_cwd: a.sample_cwd.to_string(),
             }
         })
         .collect();
@@ -819,14 +855,15 @@ pub fn build_command_groups(
 fn select_top_processes(procs: &mut Vec<ProcessInfo>, limit: usize) -> Vec<ProcessInfo> {
     if procs.len() <= limit {
         procs.sort_by(|a, b| {
-            b.rss_kib
-                .cmp(&a.rss_kib)
-                .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+            let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+            let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+            tb.cmp(&ta).then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
         });
         return std::mem::take(procs);
     }
 
-    let mut keep_pids: HashSet<u32> = HashSet::with_capacity(limit + 16);
+    let ppid_map: HashMap<u32, u32> = procs.iter().map(|p| (p.pid, p.ppid)).collect();
+    let mut keep_pids: HashSet<u32> = HashSet::with_capacity(limit + 32);
 
     // Always include every GPU process
     for p in procs.iter() {
@@ -835,20 +872,20 @@ fn select_top_processes(procs: &mut Vec<ProcessInfo>, limit: usize) -> Vec<Proce
         }
     }
 
-    // Top CPU processes (up to 15)
+    // Top CPU processes (up to 20)
     let mut by_cpu: Vec<usize> = (0..procs.len()).collect();
     by_cpu.sort_by(|&a, &b| procs[b].cpu_pct.total_cmp(&procs[a].cpu_pct));
-    for &idx in by_cpu.iter().take(15) {
+    for &idx in by_cpu.iter().take(20) {
         if procs[idx].cpu_pct >= 0.5 {
             keep_pids.insert(procs[idx].pid);
         }
     }
 
-    // Fill remainder with top RSS processes
+    // Fill remainder with top combined (Host + GPU) memory processes
     procs.sort_by(|a, b| {
-        b.rss_kib
-            .cmp(&a.rss_kib)
-            .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+        let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+        let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+        tb.cmp(&ta).then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
     });
     for p in procs.iter() {
         if keep_pids.len() >= limit {
@@ -857,14 +894,30 @@ fn select_top_processes(procs: &mut Vec<ProcessInfo>, limit: usize) -> Vec<Proce
         keep_pids.insert(p.pid);
     }
 
+    // Preserve parent chains so the process tree stays intact
+    let seeds: Vec<u32> = keep_pids.iter().copied().collect();
+    for seed in seeds {
+        let mut cur = seed;
+        for _ in 0..12 {
+            let Some(&parent) = ppid_map.get(&cur) else {
+                break;
+            };
+            if parent <= 1 || parent == cur || !ppid_map.contains_key(&parent) {
+                break;
+            }
+            keep_pids.insert(parent);
+            cur = parent;
+        }
+    }
+
     let mut out: Vec<ProcessInfo> = procs
         .drain(..)
         .filter(|p| keep_pids.contains(&p.pid))
         .collect();
     out.sort_by(|a, b| {
-        b.rss_kib
-            .cmp(&a.rss_kib)
-            .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
+        let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+        let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+        tb.cmp(&ta).then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
     });
     out
 }
@@ -879,6 +932,7 @@ mod tests {
         let p = parse_proc_stat(line).expect("parsed");
         assert_eq!(p.comm, "Web Content (1)");
         assert_eq!(p.state, 'R');
+        assert_eq!(p.ppid, 1);
         assert_eq!(p.utime, 250);
         assert_eq!(p.stime, 75);
         assert_eq!(p.threads, 12);
@@ -909,9 +963,11 @@ SwapFree:        3500000 kB
         let procs = vec![
             ProcessInfo {
                 pid: 10,
+                ppid: 1,
                 user: "u".into(),
                 comm: "chrome".into(),
                 cmdline: "chrome --type=renderer".into(),
+                cwd: "/home/u".into(),
                 state: 'S',
                 threads: 4,
                 rss_kib: 500_000,
@@ -924,9 +980,11 @@ SwapFree:        3500000 kB
             },
             ProcessInfo {
                 pid: 11,
+                ppid: 10,
                 user: "u".into(),
                 comm: "chrome".into(),
                 cmdline: "chrome --type=gpu".into(),
+                cwd: "/home/u".into(),
                 state: 'S',
                 threads: 2,
                 rss_kib: 300_000,
@@ -939,9 +997,11 @@ SwapFree:        3500000 kB
             },
             ProcessInfo {
                 pid: 20,
+                ppid: 1,
                 user: "u".into(),
                 comm: "python3".into(),
                 cmdline: "python3 train.py".into(),
+                cwd: "/work/train".into(),
                 state: 'R',
                 threads: 8,
                 rss_kib: 1_200_000,

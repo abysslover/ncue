@@ -1,3 +1,4 @@
+import { escHtml } from "./format.ts";
 import { renderClusterView, renderLocalDashboard, renderNodeStrip, renderRemoteNode, type UiState } from "./render.ts";
 import type { DashboardSnapshot, SortKey } from "./types.ts";
 
@@ -7,6 +8,9 @@ const state: UiState = {
   query: "",
   groupFilter: null,
   paused: false,
+  treeMode: true,
+  expandAll: false,
+  expandedPids: new Set<number>(),
 };
 
 let latest: DashboardSnapshot | null = null;
@@ -114,6 +118,21 @@ function wireEvents(): void {
       return;
     }
 
+    const treeRow = target.closest<HTMLElement>("[data-tree-pid]");
+    if (treeRow?.dataset.treePid) {
+      const pid = Number(treeRow.dataset.treePid);
+      if (state.expandAll) {
+        state.expandAll = false;
+        state.expandedPids.clear();
+      } else if (state.expandedPids.has(pid)) {
+        state.expandedPids.delete(pid);
+      } else {
+        state.expandedPids.add(pid);
+      }
+      redraw();
+      return;
+    }
+
     const gpuChip = target.closest<HTMLElement>("[data-pid]");
     if (gpuChip?.dataset.pid) {
       const input = document.getElementById("searchInput") as HTMLInputElement | null;
@@ -152,6 +171,51 @@ function wireEvents(): void {
   searchInput?.addEventListener("input", () => {
     state.query = searchInput.value;
     redraw();
+  });
+
+  // Tree / Flat & Expand-All buttons
+  const treeBtn = document.getElementById("treeModeBtn");
+  const expBtn = document.getElementById("expandAllBtn");
+  treeBtn?.addEventListener("click", () => {
+    state.treeMode = !state.treeMode;
+    treeBtn.textContent = state.treeMode ? "Tree" : "Flat";
+    treeBtn.classList.toggle("active", state.treeMode);
+    if (expBtn) expBtn.hidden = !state.treeMode;
+    redraw();
+  });
+  expBtn?.addEventListener("click", () => {
+    state.expandAll = !state.expandAll;
+    if (!state.expandAll) state.expandedPids.clear();
+    expBtn.textContent = state.expandAll ? "-All" : "+All";
+    expBtn.classList.toggle("active", state.expandAll);
+    redraw();
+  });
+
+  // Floating hover tooltip (cwd + cmdline)
+  const tip = document.getElementById("hoverTip");
+  document.addEventListener("mousemove", (e) => {
+    if (!tip) return;
+    const el = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-tip-title]");
+    if (!el) {
+      tip.hidden = true;
+      return;
+    }
+    const cwd = el.dataset.tipCwd || "(permission denied or unavailable)";
+    const cmd = el.dataset.tipCmd || "";
+    tip.innerHTML =
+      `<div class="tip-title mono">${escHtml(el.dataset.tipTitle || "")}</div>` +
+      `<div class="tip-stats mono">${escHtml(el.dataset.tipStats || "")}</div>` +
+      `<div class="tip-cwd mono">cwd: ${escHtml(cwd)}</div>` +
+      `<div class="tip-cmd mono">cmd: ${escHtml(cmd)}</div>`;
+    tip.hidden = false;
+    const x = e.clientX + 16 + tip.offsetWidth > window.innerWidth - 10
+      ? Math.max(10, e.clientX - tip.offsetWidth - 16)
+      : e.clientX + 16;
+    const y = e.clientY + 18 + tip.offsetHeight > window.innerHeight - 10
+      ? Math.max(10, e.clientY - tip.offsetHeight - 14)
+      : e.clientY + 18;
+    tip.style.left = `${x}px`;
+    tip.style.top = `${y}px`;
   });
 
   // Clear filter

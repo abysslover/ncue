@@ -82,9 +82,11 @@
 
       <article class="panel procs-panel">
         <div class="panel-head">
-          <span>PROCESSES</span>
+          <span id="procPanelTitle">PROCESS TREE</span>
           <div class="proc-controls">
-            <input id="searchInput" type="search" placeholder="Filter cmd / user / pid..." autocomplete="off">
+            <input id="searchInput" type="search" placeholder="Filter cmd / cwd / pid..." autocomplete="off">
+            <button id="expandAllBtn" class="btn small">+All</button>
+            <button id="treeModeBtn" class="btn small active">Tree</button>
             <div class="seg" id="sortSeg">
               <button data-sort="mem" class="active">MEM</button>
               <button data-sort="cpu">CPU</button>
@@ -117,6 +119,7 @@
 
   <main id="remoteView" class="layout" hidden></main>
   <main id="clusterView" class="layout" hidden></main>
+  <div id="hoverTip" class="hover-tip" hidden></div>
 
   <script type="module" src="/app.js"></script>
 </body>

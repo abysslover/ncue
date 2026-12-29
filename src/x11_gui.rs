@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +10,7 @@ use crate::gpu::GpuCollector;
 use crate::gui::has_display;
 use crate::procfs::{self_rss_kib, ProcCollector};
 use crate::ssh::SshManager;
+use crate::tree::{build_process_tree, TreeSort};
 use crate::DashboardSnapshot;
 
 const RTLD_LAZY: c_int = 1;
@@ -31,11 +33,15 @@ type KeySym = c_ulong;
 // X11 Event masks & types
 const KEY_PRESS_MASK: c_long = 1 << 0;
 const BUTTON_PRESS_MASK: c_long = 1 << 2;
+const LEAVE_WINDOW_MASK: c_long = 1 << 5;
+const POINTER_MOTION_MASK: c_long = 1 << 6;
 const EXPOSURE_MASK: c_long = 1 << 15;
 const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
 
 const KEY_PRESS: c_int = 2;
 const BUTTON_PRESS: c_int = 4;
+const MOTION_NOTIFY: c_int = 6;
+const LEAVE_NOTIFY: c_int = 8;
 const EXPOSE: c_int = 12;
 const CONFIGURE_NOTIFY: c_int = 22;
 const CLIENT_MESSAGE: c_int = 33;
@@ -120,10 +126,31 @@ struct XClientMessageEvent {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct XMotionEvent {
+    r#type: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    window: Window,
+    root: Window,
+    subwindow: Window,
+    time: c_ulong,
+    x: c_int,
+    y: c_int,
+    x_root: c_int,
+    y_root: c_int,
+    state: c_uint,
+    is_hint: c_char,
+    same_screen: c_int,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 union XEvent {
     r#type: c_int,
     xkey: XKeyEvent,
     xbutton: XButtonEvent,
+    xmotion: XMotionEvent,
     xconfigure: XConfigureEvent,
     xclient: XClientMessageEvent,
     pad: [c_long; 24],
@@ -340,6 +367,9 @@ enum HitAction {
     OpenWeb,
     SelectGroup(String),
     ClearFilter,
+    ToggleTreeNode(u32),
+    ToggleTreeMode,
+    ToggleExpandAll,
     SelectNode(usize),
     SelectNodeAndOpen(usize),
 }
@@ -352,6 +382,19 @@ struct HitRect {
     action: HitAction,
 }
 
+#[derive(Clone)]
+struct HoverZone {
+    id: u64,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    title: String,
+    stats: String,
+    cwd: String,
+    cmdline: String,
+}
+
 struct Canvas<'a> {
     x11: &'a X11Lib,
     dpy: *mut Display,
@@ -361,6 +404,7 @@ struct Canvas<'a> {
     font_bold: Font,
     font_big: Font,
     hits: Vec<HitRect>,
+    hovers: Vec<HoverZone>,
 }
 
 impl<'a> Canvas<'a> {
@@ -478,9 +522,15 @@ struct UiState {
     sort: SortBy,
     paused: bool,
     group_filter: Option<String>,
+    tree_mode: bool,
+    expand_all: bool,
+    expanded_pids: HashSet<u32>,
     proc_scroll: usize,
     node_selected: usize,
     node_scroll: usize,
+    mouse_x: i32,
+    mouse_y: i32,
+    hovered_id: Option<u64>,
 }
 
 pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<(), String> {
@@ -553,7 +603,12 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
         (x11.select_input)(
             dpy,
             win,
-            EXPOSURE_MASK | KEY_PRESS_MASK | BUTTON_PRESS_MASK | STRUCTURE_NOTIFY_MASK,
+            EXPOSURE_MASK
+                | KEY_PRESS_MASK
+                | BUTTON_PRESS_MASK
+                | POINTER_MOTION_MASK
+                | LEAVE_WINDOW_MASK
+                | STRUCTURE_NOTIFY_MASK,
         );
     }
 
@@ -645,11 +700,18 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
         sort: SortBy::Mem,
         paused: false,
         group_filter: None,
+        tree_mode: true,
+        expand_all: false,
+        expanded_pids: HashSet::new(),
         proc_scroll: 0,
         node_selected: 0,
         node_scroll: 0,
+        mouse_x: -1,
+        mouse_y: -1,
+        hovered_id: None,
     };
     let mut hits: Vec<HitRect> = Vec::new();
+    let mut hovers: Vec<HoverZone> = Vec::new();
     let mut running = true;
     let mut ev = XEvent { pad: [0; 24] };
 
@@ -662,6 +724,27 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
             match ev_type {
                 EXPOSE => {
                     dirty.store(true, Ordering::Release);
+                }
+                MOTION_NOTIFY => {
+                    let me = unsafe { ev.xmotion };
+                    ui.mouse_x = me.x;
+                    ui.mouse_y = me.y;
+                    let next_hover = hovers
+                        .iter()
+                        .find(|z| {
+                            me.x >= z.x && me.x <= z.x + z.w && me.y >= z.y && me.y <= z.y + z.h
+                        })
+                        .map(|z| z.id);
+                    if next_hover != ui.hovered_id {
+                        ui.hovered_id = next_hover;
+                        dirty.store(true, Ordering::Release);
+                    }
+                }
+                LEAVE_NOTIFY => {
+                    if ui.hovered_id.is_some() {
+                        ui.hovered_id = None;
+                        dirty.store(true, Ordering::Release);
+                    }
                 }
                 CONFIGURE_NOTIFY => {
                     let cfg = unsafe { ev.xconfigure };
@@ -721,6 +804,17 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
                             paused_flag.store(ui.paused, Ordering::Relaxed);
                         }
                         0x77 | 0x57 => launch_web_companion(),
+                        0x74 | 0x54 => {
+                            ui.tree_mode = !ui.tree_mode;
+                            ui.proc_scroll = 0;
+                        }
+                        0x65 | 0x45 => {
+                            ui.expand_all = !ui.expand_all;
+                            if !ui.expand_all {
+                                ui.expanded_pids.clear();
+                            }
+                            ui.proc_scroll = 0;
+                        }
                         XK_ESCAPE => {
                             ui.group_filter = None;
                             ui.proc_scroll = 0;
@@ -779,6 +873,25 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
                                             ui.group_filter = None;
                                             ui.proc_scroll = 0;
                                         }
+                                        HitAction::ToggleTreeNode(pid) => {
+                                            if ui.expand_all {
+                                                ui.expand_all = false;
+                                                ui.expanded_pids.clear();
+                                            } else if !ui.expanded_pids.remove(pid) {
+                                                ui.expanded_pids.insert(*pid);
+                                            }
+                                        }
+                                        HitAction::ToggleTreeMode => {
+                                            ui.tree_mode = !ui.tree_mode;
+                                            ui.proc_scroll = 0;
+                                        }
+                                        HitAction::ToggleExpandAll => {
+                                            ui.expand_all = !ui.expand_all;
+                                            if !ui.expand_all {
+                                                ui.expanded_pids.clear();
+                                            }
+                                            ui.proc_scroll = 0;
+                                        }
                                         HitAction::SelectNode(idx) => {
                                             ui.node_selected = *idx;
                                         }
@@ -827,10 +940,17 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
                 font_reg,
                 font_bold,
                 font_big,
-                hits: Vec::with_capacity(64),
+                hits: Vec::with_capacity(96),
+                hovers: Vec::with_capacity(96),
             };
             render_frame(&mut canvas, win_w, win_h, &snap, &mut ui);
+            if let Some(hid) = ui.hovered_id {
+                if let Some(zone) = canvas.hovers.iter().find(|z| z.id == hid).cloned() {
+                    draw_tooltip(&canvas, win_w, win_h, &zone, ui.mouse_x, ui.mouse_y);
+                }
+            }
             hits = canvas.hits;
+            hovers = canvas.hovers;
             drop(snap);
 
             unsafe {
@@ -1192,97 +1312,323 @@ fn render_local(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
             h: row_h - 4,
             action: HitAction::SelectGroup(g.name.clone()),
         });
+        c.hovers.push(HoverZone {
+            id: 0x1000_0000_u64 | (g.top_pid as u64),
+            x: lx + 8,
+            y: ry,
+            w: left_w - 16,
+            h: row_h - 4,
+            title: format!("{} (x{}, top PID {})", g.name, g.count, g.top_pid),
+            stats: format!(
+                "HOST {} ({:.1}%) | GPU {} | CPU {:.1}%",
+                fmt_kib(g.rss_kib),
+                g.mem_pct,
+                gpu_part,
+                g.cpu_pct
+            ),
+            cwd: g.sample_cwd.clone(),
+            cmdline: g.sample_cmd.clone(),
+        });
         ry += row_h;
     }
 
-    // -- Right Panel: PROCESSES --
+    // -- Right Panel: PROCESS TREE (collapsed by default) or FLAT TOP --
     let rx = lx + left_w + gap;
-    c.panel(rx, split_y, right_w, split_h, "PROCESSES (TOP + GPUSTAT)", "");
+    let right_title = if ui.tree_mode {
+        "PROCESS TREE (click [+] to expand)"
+    } else {
+        "PROCESSES (FLAT TOP + GPUSTAT)"
+    };
+    c.panel(rx, split_y, right_w, split_h, right_title, "");
 
-    // Sort buttons in process panel header
+    // Header buttons in process panel
     let mut bx = rx + right_w - 10;
     for (s, lbl) in [(SortBy::Pid, "PID"), (SortBy::Gpu, "GPU"), (SortBy::Cpu, "CPU"), (SortBy::Mem, "MEM")] {
-        bx -= 48;
-        c.button(bx, split_y + 5, 44, 20, lbl, ui.sort == s, HitAction::Sort(s));
+        bx -= 44;
+        c.button(bx, split_y + 5, 40, 20, lbl, ui.sort == s, HitAction::Sort(s));
+    }
+    bx -= 54;
+    c.button(
+        bx,
+        split_y + 5,
+        48,
+        20,
+        if ui.tree_mode { "TREE" } else { "FLAT" },
+        ui.tree_mode,
+        HitAction::ToggleTreeMode,
+    );
+    if ui.tree_mode {
+        bx -= 54;
+        c.button(
+            bx,
+            split_y + 5,
+            50,
+            20,
+            if ui.expand_all { "-ALL" } else { "+ALL" },
+            ui.expand_all,
+            HitAction::ToggleExpandAll,
+        );
     }
     if ui.group_filter.is_some() {
-        bx -= 66;
-        c.button(bx, split_y + 5, 60, 20, "CLEAR", false, HitAction::ClearFilter);
-    }
-
-    // Filter & sort processes
-    let mut procs: Vec<_> = l
-        .processes
-        .iter()
-        .filter(|p| {
-            ui.group_filter
-                .as_deref()
-                .map(|f| p.comm == f)
-                .unwrap_or(true)
-        })
-        .collect();
-    match ui.sort {
-        SortBy::Mem => procs.sort_by(|a, b| b.rss_kib.cmp(&a.rss_kib)),
-        SortBy::Cpu => procs.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct).then_with(|| b.rss_kib.cmp(&a.rss_kib))),
-        SortBy::Gpu => procs.sort_by(|a, b| b.gpu_mem_mib.cmp(&a.gpu_mem_mib).then_with(|| b.rss_kib.cmp(&a.rss_kib))),
-        SortBy::Pid => procs.sort_by_key(|p| p.pid),
+        bx -= 58;
+        c.button(bx, split_y + 5, 54, 20, "CLEAR", false, HitAction::ClearFilter);
     }
 
     let hdr_y = split_y + 44;
-    c.text(rx + 12, hdr_y, "    PID USER       HOST   MEM%  SWAP   CPU%   GPU(TYPE) THR COMMAND", MUTED, c.font_bold);
-    c.hline(rx + 8, rx + right_w - 8, hdr_y + 6, BORDER);
-
-    let p_row_h = 20;
+    let p_row_h = 21;
     let visible_rows = ((split_h - 60) / p_row_h).max(1) as usize;
-    let max_scroll = procs.len().saturating_sub(visible_rows);
-    if ui.proc_scroll > max_scroll {
-        ui.proc_scroll = max_scroll;
-    }
 
-    let mut py = hdr_y + 22;
-    for (idx, p) in procs.iter().skip(ui.proc_scroll).take(visible_rows).enumerate() {
-        if idx % 2 == 1 {
-            c.fill(rx + 8, py - 14, right_w - 16, p_row_h, 0x0f151d);
-        }
-        let gpu_s = if p.gpu_mem_mib > 0 {
-            let tag = if p.gpu_kind.is_empty() {
-                fmt_mib(p.gpu_mem_mib)
-            } else {
-                format!("{} {}", fmt_mib(p.gpu_mem_mib), p.gpu_kind)
-            };
-            format!("{:>10}", tag)
-        } else {
-            "         -".to_string()
+    if ui.tree_mode {
+        let tsort = match ui.sort {
+            SortBy::Mem => TreeSort::Mem,
+            SortBy::Cpu => TreeSort::Cpu,
+            SortBy::Gpu => TreeSort::Gpu,
+            SortBy::Pid => TreeSort::Pid,
         };
-        let swap_s = if p.swap_kib > 0 {
-            format!("{:>5}", fmt_kib(p.swap_kib))
-        } else {
-            "    -".to_string()
-        };
-        let prefix = format!(
-            "{:>7} {:<8} {:>6} {:>5.1}% {} {:>5.1}% {} {:>3} ",
-            p.pid,
-            trunc_ascii(&p.user, 8),
-            fmt_kib(p.rss_kib),
-            p.mem_pct,
-            swap_s,
-            p.cpu_pct,
-            gpu_s,
-            p.threads.min(999)
+        let tree_rows = build_process_tree(
+            &l.processes,
+            tsort,
+            &ui.expanded_pids,
+            ui.expand_all,
+            ui.group_filter.as_deref(),
         );
-        let row_clr = if p.gpu_mem_mib > 0 {
-            GPU_TEXT
-        } else if p.mem_pct >= 10.0 || p.cpu_pct >= 80.0 {
-            0xfca5a5
-        } else if p.mem_pct >= 4.0 || p.cpu_pct >= 25.0 {
-            0xfcd34d
-        } else {
-            TEXT
-        };
-        c.text(rx + 12, py, &prefix, row_clr, c.font_reg);
-        let cmd_x = rx + 12 + (prefix.len() as i32) * 8;
-        c.text_trunc(cmd_x, py, &p.cmdline, rx + right_w - cmd_x - 10, 8, MUTED, c.font_reg);
-        py += p_row_h;
+        c.text(
+            rx + 12,
+            hdr_y,
+            "    PID USER       HOST   GPU(TYPE)   CPU% TREE (hover for cwd & cmd)",
+            MUTED,
+            c.font_bold,
+        );
+        c.hline(rx + 8, rx + right_w - 8, hdr_y + 6, BORDER);
+
+        let max_scroll = tree_rows.len().saturating_sub(visible_rows);
+        if ui.proc_scroll > max_scroll {
+            ui.proc_scroll = max_scroll;
+        }
+
+        let mut py = hdr_y + 22;
+        for (idx, row) in tree_rows
+            .iter()
+            .skip(ui.proc_scroll)
+            .take(visible_rows)
+            .enumerate()
+        {
+            let p = row.proc;
+            let hover_id = 0x2000_0000_u64 | (p.pid as u64);
+            let is_hovered = ui.hovered_id == Some(hover_id);
+            let row_bg = if is_hovered {
+                ACCENT_BG
+            } else if idx % 2 == 1 {
+                0x0f151d
+            } else {
+                PANEL
+            };
+            if is_hovered || idx % 2 == 1 {
+                c.fill(rx + 8, py - 14, right_w - 16, p_row_h, row_bg);
+            }
+
+            let gpu_s = if row.display_gpu_mib > 0 {
+                let tag = if row.display_gpu_kind.is_empty() {
+                    fmt_mib(row.display_gpu_mib)
+                } else {
+                    format!("{} {}", fmt_mib(row.display_gpu_mib), row.display_gpu_kind)
+                };
+                format!("{:>10}", tag)
+            } else {
+                "         -".to_string()
+            };
+            let prefix = format!(
+                "{:>7} {:<8} {:>6} {} {:>5.1}% ",
+                p.pid,
+                trunc_ascii(&p.user, 8),
+                fmt_kib(row.display_rss_kib),
+                gpu_s,
+                row.display_cpu_pct,
+            );
+            let row_clr = if row.display_gpu_mib > 0 {
+                GPU_TEXT
+            } else if row.display_rss_kib >= 1024 * 1024 || row.display_cpu_pct >= 80.0 {
+                0xfca5a5
+            } else if row.display_rss_kib >= 256 * 1024 || row.display_cpu_pct >= 25.0 {
+                0xfcd34d
+            } else {
+                TEXT
+            };
+            c.text(rx + 12, py, &prefix, row_clr, c.font_reg);
+
+            let tree_x = rx + 12 + (prefix.len() as i32) * 8;
+            let glyph = if row.has_children {
+                if row.is_expanded { "[-] " } else { "[+] " }
+            } else {
+                " .  "
+            };
+            let count_tag = if row.has_children && !row.is_expanded {
+                format!(" (+{})", row.descendants)
+            } else {
+                String::new()
+            };
+            let tree_label = format!("{}{}{}{}", row.prefix, glyph, p.comm, count_tag);
+            let name_clr = if row.has_children {
+                ACCENT
+            } else if row.matches_filter {
+                TEXT
+            } else {
+                MUTED
+            };
+            c.text_trunc(
+                tree_x,
+                py,
+                &tree_label,
+                rx + right_w - tree_x - 10,
+                8,
+                name_clr,
+                if row.has_children { c.font_bold } else { c.font_reg },
+            );
+
+            if row.has_children {
+                c.hits.push(HitRect {
+                    x: rx + 8,
+                    y: py - 14,
+                    w: right_w - 16,
+                    h: p_row_h,
+                    action: HitAction::ToggleTreeNode(p.pid),
+                });
+            }
+            let gpu_tip = if p.gpu_mem_mib > 0 {
+                format!("{} [{} {}]", fmt_mib(p.gpu_mem_mib), p.gpu_kind, p.gpu_devs)
+            } else if row.display_gpu_mib > 0 {
+                format!("subtree {} [{}]", fmt_mib(row.display_gpu_mib), row.display_gpu_kind)
+            } else {
+                "-".to_string()
+            };
+            c.hovers.push(HoverZone {
+                id: hover_id,
+                x: rx + 8,
+                y: py - 14,
+                w: right_w - 16,
+                h: p_row_h,
+                title: format!(
+                    "PID {} (PPID {}) | {} | user: {}{}",
+                    p.pid,
+                    p.ppid,
+                    p.comm,
+                    p.user,
+                    if row.descendants > 0 {
+                        format!(" | +{} children", row.descendants)
+                    } else {
+                        String::new()
+                    }
+                ),
+                stats: format!(
+                    "HOST {} (tree {}) | GPU {} | CPU {:.1}% | THR {}",
+                    fmt_kib(p.rss_kib),
+                    fmt_kib(row.display_rss_kib),
+                    gpu_tip.trim(),
+                    p.cpu_pct,
+                    p.threads
+                ),
+                cwd: p.cwd.clone(),
+                cmdline: p.cmdline.clone(),
+            });
+            py += p_row_h;
+        }
+    } else {
+        // Flat top mode
+        let mut procs: Vec<_> = l
+            .processes
+            .iter()
+            .filter(|p| {
+                ui.group_filter
+                    .as_deref()
+                    .map(|f| p.comm == f)
+                    .unwrap_or(true)
+            })
+            .collect();
+        match ui.sort {
+            SortBy::Mem => procs.sort_by(|a, b| {
+                let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+                let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+                tb.cmp(&ta)
+            }),
+            SortBy::Cpu => procs.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct).then_with(|| b.rss_kib.cmp(&a.rss_kib))),
+            SortBy::Gpu => procs.sort_by(|a, b| b.gpu_mem_mib.cmp(&a.gpu_mem_mib).then_with(|| b.rss_kib.cmp(&a.rss_kib))),
+            SortBy::Pid => procs.sort_by_key(|p| p.pid),
+        }
+
+        c.text(rx + 12, hdr_y, "    PID USER       HOST   MEM%  SWAP   CPU%   GPU(TYPE) THR COMMAND", MUTED, c.font_bold);
+        c.hline(rx + 8, rx + right_w - 8, hdr_y + 6, BORDER);
+
+        let max_scroll = procs.len().saturating_sub(visible_rows);
+        if ui.proc_scroll > max_scroll {
+            ui.proc_scroll = max_scroll;
+        }
+
+        let mut py = hdr_y + 22;
+        for (idx, p) in procs.iter().skip(ui.proc_scroll).take(visible_rows).enumerate() {
+            let hover_id = 0x2000_0000_u64 | (p.pid as u64);
+            let is_hovered = ui.hovered_id == Some(hover_id);
+            if is_hovered || idx % 2 == 1 {
+                c.fill(rx + 8, py - 14, right_w - 16, p_row_h, if is_hovered { ACCENT_BG } else { 0x0f151d });
+            }
+            let gpu_s = if p.gpu_mem_mib > 0 {
+                let tag = if p.gpu_kind.is_empty() {
+                    fmt_mib(p.gpu_mem_mib)
+                } else {
+                    format!("{} {}", fmt_mib(p.gpu_mem_mib), p.gpu_kind)
+                };
+                format!("{:>10}", tag)
+            } else {
+                "         -".to_string()
+            };
+            let swap_s = if p.swap_kib > 0 {
+                format!("{:>5}", fmt_kib(p.swap_kib))
+            } else {
+                "    -".to_string()
+            };
+            let prefix = format!(
+                "{:>7} {:<8} {:>6} {:>5.1}% {} {:>5.1}% {} {:>3} ",
+                p.pid,
+                trunc_ascii(&p.user, 8),
+                fmt_kib(p.rss_kib),
+                p.mem_pct,
+                swap_s,
+                p.cpu_pct,
+                gpu_s,
+                p.threads.min(999)
+            );
+            let row_clr = if p.gpu_mem_mib > 0 {
+                GPU_TEXT
+            } else if p.mem_pct >= 10.0 || p.cpu_pct >= 80.0 {
+                0xfca5a5
+            } else if p.mem_pct >= 4.0 || p.cpu_pct >= 25.0 {
+                0xfcd34d
+            } else {
+                TEXT
+            };
+            c.text(rx + 12, py, &prefix, row_clr, c.font_reg);
+            let cmd_x = rx + 12 + (prefix.len() as i32) * 8;
+            c.text_trunc(cmd_x, py, &p.cmdline, rx + right_w - cmd_x - 10, 8, MUTED, c.font_reg);
+
+            c.hovers.push(HoverZone {
+                id: hover_id,
+                x: rx + 8,
+                y: py - 14,
+                w: right_w - 16,
+                h: p_row_h,
+                title: format!("PID {} (PPID {}) | {} | user: {}", p.pid, p.ppid, p.comm, p.user),
+                stats: format!(
+                    "HOST {} ({:.1}%) | GPU {} | CPU {:.1}% | THR {}",
+                    fmt_kib(p.rss_kib),
+                    p.mem_pct,
+                    if p.gpu_mem_mib > 0 { format!("{} {}", fmt_mib(p.gpu_mem_mib), p.gpu_kind) } else { "-".into() },
+                    p.cpu_pct,
+                    p.threads
+                ),
+                cwd: p.cwd.clone(),
+                cmdline: p.cmdline.clone(),
+            });
+            py += p_row_h;
+        }
     }
 
     // 3) Bottom SSH Summary Bar
@@ -1483,6 +1829,77 @@ fn render_ssh_view(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot,
         c.panel(rx, y, right_w, vh, "NODE INSPECTOR", "");
         c.text(rx + 12, y + 54, "No SSH nodes discovered.", MUTED, c.font_reg);
     }
+}
+
+fn draw_tooltip(c: &Canvas<'_>, win_w: i32, win_h: i32, z: &HoverZone, mx: i32, my: i32) {
+    let tip_w = 560.min(win_w - 28);
+    let max_chars = ((tip_w - 24) / 8).max(24) as usize;
+    let cwd_str = if z.cwd.is_empty() {
+        "cwd: (permission denied or unavailable)".to_string()
+    } else {
+        format!("cwd: {}", z.cwd)
+    };
+    let cwd_lines = wrap_ascii(&cwd_str, max_chars, 2);
+    let cmd_lines = wrap_ascii(&format!("cmd: {}", z.cmdline), max_chars, 4);
+
+    let line_h = 16;
+    let total_lines = 2 + cwd_lines.len() + cmd_lines.len();
+    let tip_h = (total_lines as i32) * line_h + 20;
+
+    // Position neatly below/above cursor without overflowing window bounds
+    let mut tx = mx + 16;
+    if tx + tip_w > win_w - 12 {
+        tx = (mx - tip_w - 16).max(12);
+    }
+    let mut ty = my + 18;
+    if ty + tip_h > win_h - 12 {
+        ty = (my - tip_h - 14).max(48);
+    }
+
+    // Drop shadow + dark card
+    c.fill(tx + 4, ty + 4, tip_w, tip_h, 0x05080c);
+    c.fill(tx, ty, tip_w, tip_h, 0x0d1520);
+    c.stroke(tx, ty, tip_w, tip_h, ACCENT);
+
+    let mut y = ty + 20;
+    c.text_trunc(tx + 10, y, &z.title, tip_w - 20, 8, TEXT, c.font_bold);
+    y += line_h;
+    c.text_trunc(tx + 10, y, &z.stats, tip_w - 20, 8, ACCENT, c.font_reg);
+    y += line_h + 2;
+    for l in &cwd_lines {
+        c.text(tx + 10, y, l, 0x86efac, c.font_reg);
+        y += line_h;
+    }
+    for l in &cmd_lines {
+        c.text(tx + 10, y, l, MUTED, c.font_reg);
+        y += line_h;
+    }
+}
+
+fn wrap_ascii(s: &str, width: usize, max_lines: usize) -> Vec<String> {
+    let clean: String = s
+        .chars()
+        .map(|c| if c.is_ascii() && !c.is_control() { c } else { '?' })
+        .collect();
+    if clean.len() <= width {
+        return vec![clean];
+    }
+    let mut out = Vec::with_capacity(max_lines);
+    let mut rest = clean.as_str();
+    for line_idx in 0..max_lines {
+        if rest.len() <= width {
+            out.push(rest.to_string());
+            break;
+        }
+        if line_idx + 1 == max_lines {
+            let cut = width.saturating_sub(2);
+            out.push(format!("{}..", &rest[..cut]));
+            break;
+        }
+        out.push(rest[..width].to_string());
+        rest = &rest[width..];
+    }
+    out
 }
 
 fn pct_color(pct: f64) -> c_ulong {
