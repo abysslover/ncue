@@ -4,6 +4,54 @@ use std::process::Command;
 use crate::json::Json;
 use crate::procfs::{load_uid_map, lookup_pid_meta};
 
+#[derive(Clone, Debug, Default)]
+pub struct GpuPidUsage {
+    pub mem_mib: u64,
+    pub compute: bool,
+    pub graphics: bool,
+    pub gpu_indices: Vec<u32>,
+}
+
+impl GpuPidUsage {
+    pub fn kind_str(&self) -> &'static str {
+        match (self.compute, self.graphics) {
+            (true, true) => "C+G",
+            (true, false) => "C",
+            (false, true) => "G",
+            (false, false) => "",
+        }
+    }
+
+    pub fn gpus_label(&self) -> String {
+        if self.gpu_indices.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        for (i, idx) in self.gpu_indices.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('G');
+            out.push_str(&idx.to_string());
+        }
+        out
+    }
+
+    pub fn merge_kind(&mut self, kind: &str, gpu_idx: u32, mem_mib: u64) {
+        self.mem_mib = self.mem_mib.saturating_add(mem_mib);
+        if kind.contains('C') {
+            self.compute = true;
+        }
+        if kind.contains('G') {
+            self.graphics = true;
+        }
+        if !self.gpu_indices.contains(&gpu_idx) {
+            self.gpu_indices.push(gpu_idx);
+            self.gpu_indices.sort_unstable();
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GpuProcess {
     pub pid: u32,
@@ -76,7 +124,7 @@ impl GpuCollector {
         }
     }
 
-    pub fn sample(&mut self) -> (Vec<GpuInfo>, HashMap<u32, u64>) {
+    pub fn sample(&mut self) -> (Vec<GpuInfo>, HashMap<u32, GpuPidUsage>) {
         if !self.available {
             return (Vec::new(), HashMap::new());
         }
@@ -102,7 +150,7 @@ impl GpuCollector {
             return (gpus, HashMap::new());
         }
 
-        let mut pid_mem: HashMap<u32, u64> = HashMap::new();
+        let mut pid_usage: HashMap<u32, GpuPidUsage> = HashMap::new();
         let mut pmon_ok = false;
 
         // `nvidia-smi pmon -c 1 -s m` captures BOTH Compute (C) and Graphics (G) VRAM usage
@@ -115,7 +163,10 @@ impl GpuCollector {
                 for (gpu_idx, pid, kind, mem_mib) in
                     parse_pmon_output(&String::from_utf8_lossy(&pmon_out.stdout))
                 {
-                    *pid_mem.entry(pid).or_insert(0) += mem_mib;
+                    pid_usage
+                        .entry(pid)
+                        .or_default()
+                        .merge_kind(&kind, gpu_idx, mem_mib);
                     if let Some(gpu) = gpus.iter_mut().find(|g| g.index == gpu_idx) {
                         let (comm, user) = lookup_pid_meta(pid, &self.uid_map);
                         gpu.processes.push(GpuProcess {
@@ -149,8 +200,12 @@ impl GpuCollector {
                             continue;
                         };
                         let mem_mib = cols[2].parse::<u64>().unwrap_or(0);
-                        *pid_mem.entry(pid).or_insert(0) += mem_mib;
                         if let Some(&idx) = uuid_to_idx.get(cols[1]) {
+                            let gpu_idx = gpus[idx].index;
+                            pid_usage
+                                .entry(pid)
+                                .or_default()
+                                .merge_kind("C", gpu_idx, mem_mib);
                             let (comm, user) = lookup_pid_meta(pid, &self.uid_map);
                             gpus[idx].processes.push(GpuProcess {
                                 pid,
@@ -170,7 +225,7 @@ impl GpuCollector {
                 .sort_by(|a, b| b.mem_mib.cmp(&a.mem_mib).then_with(|| a.pid.cmp(&b.pid)));
         }
 
-        (gpus, pid_mem)
+        (gpus, pid_usage)
     }
 }
 
@@ -215,7 +270,6 @@ pub(crate) fn parse_pmon_output(text: &str) -> Vec<(u32, u32, String, u64)> {
             continue;
         }
         let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        // Format: gpu_idx pid type fb_mb [ccpm_mb] command...
         if cols.len() < 5 {
             continue;
         }
@@ -255,5 +309,15 @@ mod tests {
         assert_eq!(procs.len(), 2);
         assert_eq!(procs[0], (0, 2421134, "C".to_string(), 36866));
         assert_eq!(procs[1], (0, 4045634, "C+G".to_string(), 1163));
+    }
+
+    #[test]
+    fn merges_gpu_pid_usage_kinds() {
+        let mut u = GpuPidUsage::default();
+        u.merge_kind("C", 0, 2048);
+        u.merge_kind("G", 1, 512);
+        assert_eq!(u.mem_mib, 2560);
+        assert_eq!(u.kind_str(), "C+G");
+        assert_eq!(u.gpus_label(), "G0,G1");
     }
 }

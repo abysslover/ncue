@@ -16,6 +16,8 @@ export interface CommandGroup {
   mem_pct: number;
   cpu_pct: number;
   gpu_mem_mib: number;
+  gpu_kind: string;
+  gpu_devs: string;
   top_pid: number;
   sample_cmd: string;
 }
@@ -32,6 +34,8 @@ export interface ProcessInfo {
   mem_pct: number;
   cpu_pct: number;
   gpu_mem_mib: number;
+  gpu_kind: string;
+  gpu_devs: string;
 }
 
 export interface LocalSnapshot {
@@ -54,6 +58,7 @@ export interface GpuProcess {
   pid: number;
   user: string;
   comm: string;
+  kind: string;
   mem_mib: number;
 }
 

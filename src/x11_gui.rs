@@ -154,6 +154,16 @@ type FnXPending = unsafe extern "C" fn(*mut Display) -> c_int;
 type FnXNextEvent = unsafe extern "C" fn(*mut Display, *mut XEvent) -> c_int;
 type FnXInternAtom = unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> Atom;
 type FnXSetWMProtocols = unsafe extern "C" fn(*mut Display, Window, *mut Atom, c_int) -> c_int;
+type FnXChangeProperty = unsafe extern "C" fn(
+    *mut Display,
+    Window,
+    Atom,
+    Atom,
+    c_int,
+    c_int,
+    *const u8,
+    c_int,
+) -> c_int;
 type FnXCreateGC = unsafe extern "C" fn(*mut Display, Drawable, c_ulong, *mut c_void) -> GC;
 type FnXFreeGC = unsafe extern "C" fn(*mut Display, GC) -> c_int;
 type FnXCreatePixmap =
@@ -202,6 +212,7 @@ struct X11Lib {
     next_event: FnXNextEvent,
     intern_atom: FnXInternAtom,
     set_wm_protocols: FnXSetWMProtocols,
+    change_property: Option<FnXChangeProperty>,
     create_gc: FnXCreateGC,
     free_gc: FnXFreeGC,
     create_pixmap: FnXCreatePixmap,
@@ -267,6 +278,7 @@ impl X11Lib {
                 next_event: sym(handle, b"XNextEvent\0")?,
                 intern_atom: sym(handle, b"XInternAtom\0")?,
                 set_wm_protocols: sym(handle, b"XSetWMProtocols\0")?,
+                change_property: sym(handle, b"XChangeProperty\0"),
                 create_gc: sym(handle, b"XCreateGC\0")?,
                 free_gc: sym(handle, b"XFreeGC\0")?,
                 create_pixmap: sym(handle, b"XCreatePixmap\0")?,
@@ -501,9 +513,43 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
             BG,
         )
     };
-    let title = CString::new("ncue — Node + CUE").unwrap();
+    // Use pure ASCII for legacy XStoreName (Latin-1 only) and UTF8_STRING for _NET_WM_NAME
+    let ascii_title = CString::new("ncue - Node + CUE").unwrap();
     unsafe {
-        (x11.store_name)(dpy, win, title.as_ptr());
+        (x11.store_name)(dpy, win, ascii_title.as_ptr());
+        if let Some(change_prop) = x11.change_property {
+            let prop_mode_replace: c_int = 0;
+            let net_wm_name = (x11.intern_atom)(dpy, b"_NET_WM_NAME\0".as_ptr() as *const c_char, 0);
+            let utf8_string = (x11.intern_atom)(dpy, b"UTF8_STRING\0".as_ptr() as *const c_char, 0);
+            let title_bytes = b"ncue - Node + CUE";
+            if net_wm_name != 0 && utf8_string != 0 {
+                change_prop(
+                    dpy,
+                    win,
+                    net_wm_name,
+                    utf8_string,
+                    8,
+                    prop_mode_replace,
+                    title_bytes.as_ptr(),
+                    title_bytes.len() as c_int,
+                );
+            }
+            let wm_class = (x11.intern_atom)(dpy, b"WM_CLASS\0".as_ptr() as *const c_char, 0);
+            let xa_string: Atom = 31;
+            let class_bytes = b"ncue\0ncue\0";
+            if wm_class != 0 {
+                change_prop(
+                    dpy,
+                    win,
+                    wm_class,
+                    xa_string,
+                    8,
+                    prop_mode_replace,
+                    class_bytes.as_ptr(),
+                    class_bytes.len() as c_int,
+                );
+            }
+        }
         (x11.select_input)(
             dpy,
             win,
@@ -1069,16 +1115,29 @@ fn render_local(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
     let left_w = ((w - pad * 2 - gap) * 35) / 100;
     let right_w = w - pad * 2 - gap - left_w;
 
-    // -- Left Panel: TOP MEMORY COMMANDS --
+    // -- Left Panel: TOP MEMORY COMMANDS (HOST | GPU split) --
     let lx = pad;
     let grp_hint = match &ui.group_filter {
         Some(f) => format!("filter: {f} [Esc]"),
-        None => "click to filter".to_string(),
+        None => "C=Comp G=Gfx | click".to_string(),
     };
-    c.panel(lx, split_y, left_w, split_h, "TOP MEMORY COMMANDS", &grp_hint);
+    c.panel(lx, split_y, left_w, split_h, "TOP MEMORY (HOST | GPU)", &grp_hint);
 
-    let max_grp_rss = l.command_groups.first().map(|g| g.rss_kib).unwrap_or(1).max(1);
-    let row_h = 34;
+    let max_host_kib = l
+        .command_groups
+        .iter()
+        .map(|g| g.rss_kib)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let max_gpu_mib = l
+        .command_groups
+        .iter()
+        .map(|g| g.gpu_mem_mib)
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let row_h = 38;
     let max_grp_rows = ((split_h - 36) / row_h).max(1) as usize;
     let mut ry = split_y + 30;
     for g in l.command_groups.iter().take(max_grp_rows) {
@@ -1087,17 +1146,44 @@ fn render_local(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
         c.stroke(lx + 8, ry, left_w - 16, row_h - 4, if is_sel { ACCENT } else { 0x1b2432 });
 
         let name_lbl = format!("{} (x{})", g.name, g.count);
-        let right_lbl = if g.gpu_mem_mib > 0 {
-            format!("{} {:.1}%  C:{:.0}% G:{}M", fmt_kib(g.rss_kib), g.mem_pct, g.cpu_pct, g.gpu_mem_mib)
+        let gpu_part = if g.gpu_mem_mib > 0 {
+            let kind = if g.gpu_kind.is_empty() {
+                String::new()
+            } else if g.gpu_devs.is_empty() {
+                format!(" [{}]", g.gpu_kind)
+            } else {
+                format!(" [{} {}]", g.gpu_kind, g.gpu_devs)
+            };
+            format!("{} {}", fmt_mib(g.gpu_mem_mib), kind).trim_end().to_string()
         } else {
-            format!("{} {:.1}%  CPU {:.0}%", fmt_kib(g.rss_kib), g.mem_pct, g.cpu_pct)
+            "-".to_string()
         };
+        let host_part = format!("H:{}", fmt_kib(g.rss_kib));
+        let right_lbl = format!("{host_part} | G:{gpu_part}");
         let rw = (right_lbl.len() as i32) * 8;
-        c.text_trunc(lx + 14, ry + 15, &name_lbl, left_w - rw - 36, 8, TEXT, c.font_bold);
-        c.text(lx + left_w - rw - 14, ry + 15, &right_lbl, if g.gpu_mem_mib > 0 { GPU_TEXT } else { ACCENT }, c.font_reg);
+        c.text_trunc(lx + 14, ry + 15, &name_lbl, left_w - rw - 34, 8, TEXT, c.font_bold);
+        c.text(
+            lx + left_w - rw - 14,
+            ry + 15,
+            &right_lbl,
+            if g.gpu_mem_mib > 0 { GPU_TEXT } else { ACCENT },
+            c.font_reg,
+        );
 
-        let bar_pct = (g.rss_kib as f64 / max_grp_rss as f64) * 100.0;
-        c.bar(lx + 14, ry + 22, left_w - 28, 4, bar_pct, if is_sel { OK } else { ACCENT });
+        // Vertically-aligned split bar: Left half = Host RAM (cyan), Right half = GPU VRAM (purple)
+        let bx = lx + 14;
+        let bw = left_w - 28;
+        let half = (bw - 6) / 2;
+        let by = ry + 23;
+        let host_pct = (g.rss_kib as f64 / max_host_kib as f64) * 100.0;
+        let gpu_pct = if g.gpu_mem_mib > 0 {
+            (g.gpu_mem_mib as f64 / max_gpu_mib as f64) * 100.0
+        } else {
+            0.0
+        };
+        c.bar(bx, by, half, 5, host_pct, if is_sel { OK } else { ACCENT });
+        c.fill(bx + half + 2, by - 1, 2, 7, BORDER);
+        c.bar(bx + half + 6, by, half, 5, gpu_pct, GPU);
 
         c.hits.push(HitRect {
             x: lx + 8,
@@ -1143,7 +1229,7 @@ fn render_local(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
     }
 
     let hdr_y = split_y + 44;
-    c.text(rx + 12, hdr_y, "    PID USER       RSS   MEM%  SWAP   CPU%    GPU THR COMMAND", MUTED, c.font_bold);
+    c.text(rx + 12, hdr_y, "    PID USER       HOST   MEM%  SWAP   CPU%   GPU(TYPE) THR COMMAND", MUTED, c.font_bold);
     c.hline(rx + 8, rx + right_w - 8, hdr_y + 6, BORDER);
 
     let p_row_h = 20;
@@ -1159,9 +1245,14 @@ fn render_local(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
             c.fill(rx + 8, py - 14, right_w - 16, p_row_h, 0x0f151d);
         }
         let gpu_s = if p.gpu_mem_mib > 0 {
-            format!("{:>5}M", p.gpu_mem_mib)
+            let tag = if p.gpu_kind.is_empty() {
+                fmt_mib(p.gpu_mem_mib)
+            } else {
+                format!("{} {}", fmt_mib(p.gpu_mem_mib), p.gpu_kind)
+            };
+            format!("{:>10}", tag)
         } else {
-            "     -".to_string()
+            "         -".to_string()
         };
         let swap_s = if p.swap_kib > 0 {
             format!("{:>5}", fmt_kib(p.swap_kib))
@@ -1420,6 +1511,14 @@ fn trunc_ascii(s: &str, max: usize) -> String {
         .take(max)
         .map(|c| if c.is_ascii() && !c.is_control() { c } else { '?' })
         .collect()
+}
+
+fn fmt_mib(mib: u64) -> String {
+    if mib >= 1024 {
+        format!("{:.1}G", mib as f64 / 1024.0)
+    } else {
+        format!("{mib}M")
+    }
 }
 
 fn fmt_kib(kib: u64) -> String {

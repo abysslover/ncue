@@ -246,6 +246,13 @@ html, body {
 .group-meta { font-size: 11px; color: var(--muted); display: flex; gap: 8px; white-space: nowrap; }
 .group-bar { height: 4px; background: #17202e; border-radius: 99px; overflow: hidden; margin-top: 4px; }
 .group-bar > div { height: 100%; background: var(--accent); }
+.split-bar { display: flex; align-items: center; gap: 4px; margin-top: 5px; }
+.split-half { flex: 1; height: 5px; background: #17202e; border-radius: 99px; overflow: hidden; }
+.split-div { width: 2px; height: 9px; background: var(--border); border-radius: 1px; }
+.fill-host { height: 100%; background: var(--accent); }
+.fill-gpu { height: 100%; background: var(--gpu); }
+.host-val { color: #7dd3fc; }
+.kind-pill { display: inline-block; font-size: 9px; padding: 0 4px; border-radius: 3px; background: #26163b; border: 1px solid #581c87; color: #e9d5ff; }
 .group-sample { font-size: 10px; color: var(--muted); margin-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .proc-controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }

@@ -119,7 +119,7 @@ export function renderLocalDashboard(snap: DashboardSnapshot, state: UiState): v
             .slice(0, 6)
             .map(
               (p) =>
-                `<span class="gpu-chip mono" data-pid="${p.pid}" title="${escHtml(p.user)}">${p.pid}:${escHtml(p.comm)} (${fmtMib(p.mem_mib)})</span>`,
+                `<span class="gpu-chip mono" data-pid="${p.pid}" title="${escHtml(p.user)} [${escHtml(p.kind)}]">${p.pid}:${escHtml(p.comm)} (${fmtMib(p.mem_mib)} ${escHtml(p.kind)})</span>`,
             )
             .join("");
           const fan = g.fan_pct !== null ? `<span>FAN ${g.fan_pct}%</span>` : "";
@@ -141,23 +141,31 @@ export function renderLocalDashboard(snap: DashboardSnapshot, state: UiState): v
     }
   }
 
-  // Command Memory Groups
+  // Command Memory Groups (HOST | GPU split)
   const groupList = document.getElementById("groupList");
-  const maxGroupRss = l.command_groups[0]?.rss_kib || 1;
-  setText("groupHint", state.groupFilter ? `Filtered: ${state.groupFilter}` : "Click row to filter");
+  const maxHostRss = Math.max(1, ...l.command_groups.map((g) => g.rss_kib));
+  const maxGpuMib = Math.max(1, ...l.command_groups.map((g) => g.gpu_mem_mib));
+  setText("groupHint", state.groupFilter ? `Filtered: ${state.groupFilter}` : "HOST (cyan) | GPU (purple) · C=Comp G=Gfx");
   if (groupList) {
     groupList.innerHTML = l.command_groups
       .map((g) => {
-        const w = Math.max(2, (g.rss_kib / maxGroupRss) * 100);
+        const hostW = g.rss_kib > 0 ? Math.max(2, (g.rss_kib / maxHostRss) * 100) : 0;
+        const gpuW = g.gpu_mem_mib > 0 ? Math.max(2, (g.gpu_mem_mib / maxGpuMib) * 100) : 0;
         const sel = state.groupFilter === g.name ? "selected" : "";
-        const gpuTag = g.gpu_mem_mib > 0 ? `<span class="gpu-val">GPU ${fmtMib(g.gpu_mem_mib)}</span>` : "";
+        const gpuBadge = g.gpu_mem_mib > 0
+          ? `<span class="gpu-val">G:${fmtMib(g.gpu_mem_mib)}${g.gpu_kind ? ` <span class="kind-pill">${escHtml(g.gpu_kind)}${g.gpu_devs ? ` ${escHtml(g.gpu_devs)}` : ""}</span>` : ""}</span>`
+          : `<span class="muted">G:-</span>`;
         return `<div class="group-row ${sel}" data-group="${escHtml(g.name)}">` +
           `<div class="group-top">` +
           `<span class="group-name mono">${escHtml(g.name)} <span class="muted">×${g.count}</span></span>` +
-          `<span class="group-meta mono"><strong>${fmtKib(g.rss_kib)}</strong> (${g.mem_pct.toFixed(1)}%) · CPU ${g.cpu_pct.toFixed(1)}% ${gpuTag}</span>` +
+          `<span class="group-meta mono"><strong class="host-val">H:${fmtKib(g.rss_kib)}</strong> <span class="muted">|</span> ${gpuBadge}</span>` +
           `</div>` +
-          `<div class="group-bar"><div style="width:${w.toFixed(1)}%"></div></div>` +
-          `<div class="group-sample mono" title="${escHtml(g.sample_cmd)}">${escHtml(g.sample_cmd)}</div>` +
+          `<div class="split-bar">` +
+          `<div class="split-half"><div class="fill-host" style="width:${hostW.toFixed(1)}%"></div></div>` +
+          `<span class="split-div"></span>` +
+          `<div class="split-half"><div class="fill-gpu" style="width:${gpuW.toFixed(1)}%"></div></div>` +
+          `</div>` +
+          `<div class="group-sample mono" title="${escHtml(g.sample_cmd)}">CPU ${g.cpu_pct.toFixed(1)}% · ${escHtml(g.sample_cmd)}</div>` +
           `</div>`;
       })
       .join("");
@@ -177,6 +185,9 @@ export function renderLocalDashboard(snap: DashboardSnapshot, state: UiState): v
         const cpuClass = p.cpu_pct >= 80 ? "hot-val" : p.cpu_pct >= 25 ? "warn-val" : "";
         const barW = Math.min(100, (p.rss_kib / maxRss) * 100);
         const args = p.cmdline !== p.comm ? `<div class="cmd-args mono" title="${escHtml(p.cmdline)}">${escHtml(p.cmdline)}</div>` : "";
+        const gpuCell = p.gpu_mem_mib > 0
+          ? `${fmtMib(p.gpu_mem_mib)}${p.gpu_kind ? ` <span class="kind-pill">${escHtml(p.gpu_kind)}</span>` : ""}`
+          : "-";
         return `<tr>` +
           `<td class="num mono muted">${p.pid}</td>` +
           `<td class="mono muted">${escHtml(p.user)}</td>` +
@@ -184,7 +195,7 @@ export function renderLocalDashboard(snap: DashboardSnapshot, state: UiState): v
           `<td class="num mono ${rssClass}"><div class="rss-wrap"><span>${fmtKib(p.rss_kib)} <small class="muted">${p.mem_pct.toFixed(1)}%</small></span><div class="mini-bar"><div style="width:${barW.toFixed(1)}%"></div></div></div></td>` +
           `<td class="num mono muted">${p.swap_kib > 0 ? fmtKib(p.swap_kib) : "-"}</td>` +
           `<td class="num mono ${cpuClass}">${p.cpu_pct.toFixed(1)}</td>` +
-          `<td class="num mono ${p.gpu_mem_mib > 0 ? "gpu-val" : "muted"}">${fmtMib(p.gpu_mem_mib)}</td>` +
+          `<td class="num mono ${p.gpu_mem_mib > 0 ? "gpu-val" : "muted"}">${gpuCell}</td>` +
           `<td class="num mono muted">${p.threads}</td>` +
           `</tr>`;
       })

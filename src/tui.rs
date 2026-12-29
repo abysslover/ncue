@@ -114,6 +114,16 @@ fn term_size() -> (usize, usize) {
     }
 }
 
+fn fmt_mib(mib: u64) -> String {
+    if mib == 0 {
+        "-".to_string()
+    } else if mib >= 1024 {
+        format!("{:.1}G", mib as f64 / 1024.0)
+    } else {
+        format!("{mib}M")
+    }
+}
+
 fn fmt_kib(kib: u64) -> String {
     if kib >= 1024 * 1024 {
         format!("{:.1}G", kib as f64 / (1024.0 * 1024.0))
@@ -243,28 +253,40 @@ pub fn render_snapshot(snap: &DashboardSnapshot, sort: SortBy, color: bool) -> S
         }
     }
 
-    // Command memory groups summary
+    // Command memory groups summary (HOST | GPU split)
     let _ = writeln!(
         out,
-        "\n{b}TOP MEMORY COMMANDS (grouped){rst}  {dim}sort: [m]em [c]pu [g]pu  [p]robe ssh  [q]uit{rst}"
+        "\n{b}TOP MEMORY COMMANDS (HOST | GPU){rst}  {dim}C=Compute G=Graphics | sort: [m]em [c]pu [g]pu [p]robe [q]uit{rst}"
     );
     let _ = writeln!(
         out,
-        "{dim}{:<18} {:>4} {:>9} {:>6} {:>7} {:>8}  {}{rst}",
-        "COMMAND", "CNT", "RSS", "MEM%", "CPU%", "VRAM", "SAMPLE"
+        "{dim}{:<16} {:>3}  {:>7} {:>5} | {:>12}  {:>6}  {}{rst}",
+        "COMMAND", "CNT", "HOST", "MEM%", "GPU (TYPE)", "CPU%", "SAMPLE"
     );
     let max_sample = cols.saturating_sub(62).max(16);
-    for g in l.command_groups.iter().take(6) {
+    for g in l.command_groups.iter().take(8) {
         let sample: String = g.sample_cmd.chars().take(max_sample).collect();
+        let gpu_col = if g.gpu_mem_mib > 0 {
+            let kind = if g.gpu_kind.is_empty() {
+                fmt_mib(g.gpu_mem_mib)
+            } else if g.gpu_devs.is_empty() {
+                format!("{} {}", fmt_mib(g.gpu_mem_mib), g.gpu_kind)
+            } else {
+                format!("{} {} {}", fmt_mib(g.gpu_mem_mib), g.gpu_kind, g.gpu_devs)
+            };
+            kind
+        } else {
+            "-".to_string()
+        };
         let _ = writeln!(
             out,
-            "{:<18} {:>4} {:>9} {:>5.1}% {:>6.1}% {:>7}M  {dim}{}{rst}",
-            g.name.chars().take(18).collect::<String>(),
+            "{:<16} {:>3}  {:>7} {:>4.1}% | {:>12}  {:>5.1}%  {dim}{}{rst}",
+            g.name.chars().take(16).collect::<String>(),
             g.count,
             fmt_kib(g.rss_kib),
             g.mem_pct,
+            gpu_col,
             g.cpu_pct,
-            g.gpu_mem_mib,
             sample
         );
     }
@@ -272,34 +294,47 @@ pub fn render_snapshot(snap: &DashboardSnapshot, sort: SortBy, color: bool) -> S
     // Process table
     let mut procs = l.processes.clone();
     match sort {
-        SortBy::Mem => procs.sort_by(|a, b| b.rss_kib.cmp(&a.rss_kib)),
+        SortBy::Mem => procs.sort_by(|a, b| {
+            let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+            let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+            tb.cmp(&ta)
+        }),
         SortBy::Cpu => procs.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct)),
         SortBy::Gpu => procs.sort_by(|a, b| b.gpu_mem_mib.cmp(&a.gpu_mem_mib).then_with(|| b.rss_kib.cmp(&a.rss_kib))),
     }
     let sort_lbl = match sort {
-        SortBy::Mem => "MEM",
+        SortBy::Mem => "HOST+GPU MEM",
         SortBy::Cpu => "CPU",
         SortBy::Gpu => "GPU",
     };
     let _ = writeln!(out, "\n{b}PROCESSES (by {sort_lbl}){rst}");
     let _ = writeln!(
         out,
-        "{dim}{:>7} {:<10} {:>8} {:>6} {:>6} {:>7}  {}{rst}",
-        "PID", "USER", "RSS", "MEM%", "CPU%", "VRAM", "COMMAND"
+        "{dim}{:>7} {:<10} {:>7} {:>5} | {:>10} {:>6}  {}{rst}",
+        "PID", "USER", "HOST", "MEM%", "GPU(TYPE)", "CPU%", "COMMAND"
     );
-    let proc_rows = rows.saturating_sub(20 + snap.gpus.len() + snap.nodes.len().min(5)).max(6).min(18);
-    let max_cmd = cols.saturating_sub(54).max(16);
+    let proc_rows = rows.saturating_sub(22 + snap.gpus.len() + snap.nodes.len().min(5)).max(6).min(18);
+    let max_cmd = cols.saturating_sub(58).max(16);
     for p in procs.iter().take(proc_rows) {
         let cmd: String = p.cmdline.chars().take(max_cmd).collect();
+        let gpu_col = if p.gpu_mem_mib > 0 {
+            if p.gpu_kind.is_empty() {
+                fmt_mib(p.gpu_mem_mib)
+            } else {
+                format!("{} {}", fmt_mib(p.gpu_mem_mib), p.gpu_kind)
+            }
+        } else {
+            "-".to_string()
+        };
         let _ = writeln!(
             out,
-            "{:>7} {:<10} {:>8} {:>5.1}% {:>5.1}% {:>6}M  {}",
+            "{:>7} {:<10} {:>7} {:>4.1}% | {:>10} {:>5.1}%  {}",
             p.pid,
             p.user.chars().take(10).collect::<String>(),
             fmt_kib(p.rss_kib),
             p.mem_pct,
+            gpu_col,
             p.cpu_pct,
-            p.gpu_mem_mib,
             cmd
         );
     }
@@ -335,6 +370,193 @@ pub fn render_snapshot(snap: &DashboardSnapshot, sort: SortBy, color: bool) -> S
         }
     }
 
+    out
+}
+
+pub fn render_top_cli(snap: &DashboardSnapshot, limit: usize) -> String {
+    let mut out = String::with_capacity(2048);
+    let l = &snap.local;
+    let mem_pct = if l.mem.total_kib > 0 {
+        (l.mem.used_kib as f64 / l.mem.total_kib as f64) * 100.0
+    } else {
+        0.0
+    };
+    let _ = writeln!(
+        out,
+        "ncue top | {} | CPU {:4.1}% | HOST MEM {}/{} ({:.1}%) | SWAP {}/{}",
+        l.hostname,
+        l.cpu_total_pct,
+        fmt_kib(l.mem.used_kib),
+        fmt_kib(l.mem.total_kib),
+        mem_pct,
+        fmt_kib(l.mem.swap_used_kib),
+        fmt_kib(l.mem.swap_total_kib),
+    );
+    let _ = writeln!(out, "\nTOP MEMORY COMMANDS (HOST | GPU)  [C=Compute, G=Graphics, C+G=Both]");
+    let _ = writeln!(
+        out,
+        "{:<16} {:>3}  {:>7} {:>5} | {:>13}  {:>6}  {}",
+        "COMMAND", "CNT", "HOST", "MEM%", "GPU (TYPE)", "CPU%", "SAMPLE"
+    );
+    for g in l.command_groups.iter().take(limit) {
+        let gpu_col = if g.gpu_mem_mib > 0 {
+            format!(
+                "{} {}{}",
+                fmt_mib(g.gpu_mem_mib),
+                g.gpu_kind,
+                if g.gpu_devs.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", g.gpu_devs)
+                }
+            )
+        } else {
+            "-".to_string()
+        };
+        let _ = writeln!(
+            out,
+            "{:<16} {:>3}  {:>7} {:>4.1}% | {:>13}  {:>5.1}%  {}",
+            g.name.chars().take(16).collect::<String>(),
+            g.count,
+            fmt_kib(g.rss_kib),
+            g.mem_pct,
+            gpu_col.trim(),
+            g.cpu_pct,
+            g.sample_cmd.chars().take(64).collect::<String>()
+        );
+    }
+    out
+}
+
+pub fn render_gpu_cli(snap: &DashboardSnapshot) -> String {
+    let mut out = String::with_capacity(2048);
+    if snap.gpus.is_empty() {
+        let _ = writeln!(out, "ncue gpu | {}: no NVIDIA GPU detected", snap.local.hostname);
+        return out;
+    }
+    let _ = writeln!(out, "ncue gpu | {} ({} GPU)", snap.local.hostname, snap.gpus.len());
+    for g in &snap.gpus {
+        let vp = if g.mem_total_mib > 0 {
+            (g.mem_used_mib as f64 / g.mem_total_mib as f64) * 100.0
+        } else {
+            0.0
+        };
+        let _ = writeln!(
+            out,
+            "[GPU{}] {} | Util {:3}% | VRAM {}/{} MiB ({:.1}%) | {}C | {:.1}/{:.0}W{}",
+            g.index,
+            g.name,
+            g.util_pct,
+            g.mem_used_mib,
+            g.mem_total_mib,
+            vp,
+            g.temp_c,
+            g.power_w,
+            g.power_limit_w,
+            g.fan_pct.map(|f| format!(" | Fan {f}%")).unwrap_or_default()
+        );
+        if g.processes.is_empty() {
+            let _ = writeln!(out, "  (no running GPU processes)");
+        } else {
+            let _ = writeln!(out, "  {:>7}  {:<10}  {:>4}  {:>7}  {}", "PID", "USER", "TYPE", "VRAM", "COMMAND");
+            for p in &g.processes {
+                let _ = writeln!(
+                    out,
+                    "  {:>7}  {:<10}  {:>4}  {:>7}  {}",
+                    p.pid,
+                    p.user.chars().take(10).collect::<String>(),
+                    p.kind,
+                    fmt_mib(p.mem_mib),
+                    p.comm
+                );
+            }
+        }
+    }
+    out
+}
+
+pub fn render_ssh_cli(snap: &DashboardSnapshot, target: Option<&str>) -> String {
+    let mut out = String::with_capacity(2048);
+    if let Some(alias) = target {
+        let Some(n) = snap.nodes.iter().find(|n| n.alias == alias) else {
+            let _ = writeln!(out, "ncue ssh: host `{alias}` not found (discovered: {})", snap.nodes.len());
+            return out;
+        };
+        let _ = writeln!(
+            out,
+            "ncue ssh {} ({}) | status={} rtt={}ms sessions={} load={:.2} up={}",
+            n.alias,
+            n.target,
+            n.status,
+            n.latency_ms,
+            n.active_sessions,
+            n.load_1,
+            fmt_uptime(n.uptime_sec)
+        );
+        if let Some(ref e) = n.error {
+            let _ = writeln!(out, "error: {e}");
+        }
+        let _ = writeln!(
+            out,
+            "CPU {:5.1}% | MEM {}/{}",
+            n.cpu_pct,
+            fmt_kib(n.mem_used_kib),
+            fmt_kib(n.mem_total_kib)
+        );
+        for g in &n.gpus {
+            let _ = writeln!(
+                out,
+                "GPU{} {} | Util {:3}% | VRAM {}/{} MiB | {}C | {:.0}/{:.0}W",
+                g.index, g.name, g.util_pct, g.mem_used_mib, g.mem_total_mib, g.temp_c, g.power_w, g.power_limit_w
+            );
+        }
+        if !n.top_procs.is_empty() {
+            let _ = writeln!(out, "\n{:>7}  {:<10}  {:>7}  {:>6}  {}", "PID", "USER", "HOST", "CPU%", "COMMAND");
+            for p in &n.top_procs {
+                let _ = writeln!(
+                    out,
+                    "{:>7}  {:<10}  {:>7}  {:>5.1}%  {}",
+                    p.pid,
+                    p.user.chars().take(10).collect::<String>(),
+                    fmt_kib(p.rss_kib),
+                    p.cpu_pct,
+                    p.cmdline.chars().take(72).collect::<String>()
+                );
+            }
+        }
+        return out;
+    }
+
+    let _ = writeln!(out, "ncue ssh | {} nodes discovered", snap.nodes.len());
+    let _ = writeln!(
+        out,
+        "{:<18} {:<8} {:>4} {:>6} {:>6} {:>14} {}",
+        "ALIAS", "STATUS", "SESS", "RTT", "CPU%", "HOST MEM", "GPU"
+    );
+    for n in &snap.nodes {
+        let rtt = if n.latency_ms > 0 { format!("{}ms", n.latency_ms) } else { "-".to_string() };
+        let mem = if n.mem_total_kib > 0 {
+            format!("{}/{}", fmt_kib(n.mem_used_kib), fmt_kib(n.mem_total_kib))
+        } else {
+            "-".to_string()
+        };
+        let gpu = n
+            .gpus
+            .first()
+            .map(|g| format!("{}% {}/{}M", g.util_pct, g.mem_used_mib, g.mem_total_mib))
+            .unwrap_or_else(|| "-".to_string());
+        let _ = writeln!(
+            out,
+            "{:<18} {:<8} {:>4} {:>6} {:>5.1}% {:>14} {}",
+            n.alias.chars().take(18).collect::<String>(),
+            n.status,
+            n.active_sessions,
+            rtt,
+            n.cpu_pct,
+            mem,
+            gpu
+        );
+    }
     out
 }
 

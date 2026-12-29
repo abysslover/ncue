@@ -3,6 +3,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use crate::gpu::GpuPidUsage;
 use crate::json::Json;
 
 extern "C" {
@@ -43,6 +44,8 @@ pub struct ProcessInfo {
     pub mem_pct: f64,
     pub cpu_pct: f64,
     pub gpu_mem_mib: u64,
+    pub gpu_kind: String,
+    pub gpu_devs: String,
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +57,8 @@ pub struct CommandGroup {
     pub mem_pct: f64,
     pub cpu_pct: f64,
     pub gpu_mem_mib: u64,
+    pub gpu_kind: String,
+    pub gpu_devs: String,
     pub top_pid: u32,
     pub sample_cmd: String,
 }
@@ -115,6 +120,8 @@ impl LocalSnapshot {
             j.field_f64("mem_pct", g.mem_pct);
             j.field_f64("cpu_pct", g.cpu_pct);
             j.field_u64("gpu_mem_mib", g.gpu_mem_mib);
+            j.field_str("gpu_kind", &g.gpu_kind);
+            j.field_str("gpu_devs", &g.gpu_devs);
             j.field_u64("top_pid", g.top_pid as u64);
             j.field_str("sample_cmd", &g.sample_cmd);
             j.obj_end();
@@ -136,6 +143,8 @@ impl LocalSnapshot {
             j.field_f64("mem_pct", p.mem_pct);
             j.field_f64("cpu_pct", p.cpu_pct);
             j.field_u64("gpu_mem_mib", p.gpu_mem_mib);
+            j.field_str("gpu_kind", &p.gpu_kind);
+            j.field_str("gpu_devs", &p.gpu_devs);
             j.obj_end();
         }
         j.arr_end();
@@ -198,7 +207,7 @@ impl ProcCollector {
         self.prev_instant = Some(Instant::now());
     }
 
-    pub fn sample(&mut self, gpu_pid_mem: &HashMap<u32, u64>) -> LocalSnapshot {
+    pub fn sample(&mut self, gpu_pid_usage: &HashMap<u32, GpuPidUsage>) -> LocalSnapshot {
         let now = Instant::now();
         let elapsed_sec = self
             .prev_instant
@@ -229,7 +238,7 @@ impl ProcCollector {
         let (load_1, load_5, load_15) = read_loadavg();
 
         let (mut all_procs, new_ticks, proc_total, proc_running) =
-            self.scan_processes(elapsed_sec, mem.total_kib, gpu_pid_mem);
+            self.scan_processes(elapsed_sec, mem.total_kib, gpu_pid_usage);
         self.prev_proc_ticks = new_ticks;
         self.prev_instant = Some(now);
 
@@ -257,7 +266,7 @@ impl ProcCollector {
         &self,
         elapsed_sec: f64,
         mem_total_kib: u64,
-        gpu_pid_mem: &HashMap<u32, u64>,
+        gpu_pid_usage: &HashMap<u32, GpuPidUsage>,
     ) -> (Vec<ProcessInfo>, HashMap<u32, u64>, u32, u32) {
         let mut procs = Vec::with_capacity(384);
         let mut new_ticks = HashMap::with_capacity(512);
@@ -301,7 +310,10 @@ impl ProcCollector {
             };
 
             let rss_kib = parsed.rss_pages.saturating_mul(self.page_kib);
-            let gpu_mem_mib = gpu_pid_mem.get(&pid).copied().unwrap_or(0);
+            let (gpu_mem_mib, gpu_kind, gpu_devs) = match gpu_pid_usage.get(&pid) {
+                Some(u) => (u.mem_mib, u.kind_str().to_string(), u.gpus_label()),
+                None => (0, String::new(), String::new()),
+            };
 
             // Skip completely idle kernel threads (0 RSS, 0 CPU, 0 GPU) to keep memory and payload tiny
             if rss_kib == 0 && cpu_pct < 0.05 && gpu_mem_mib == 0 {
@@ -334,6 +346,8 @@ impl ProcCollector {
                 mem_pct,
                 cpu_pct,
                 gpu_mem_mib,
+                gpu_kind,
+                gpu_devs,
             });
         }
 
@@ -702,60 +716,100 @@ pub fn build_command_groups(
     mem_total_kib: u64,
     limit: usize,
 ) -> Vec<CommandGroup> {
-    let mut by_name: HashMap<&str, (u32, u64, u64, f64, u64, u32, u64, &str)> =
-        HashMap::with_capacity(128);
+    struct Acc<'a> {
+        count: u32,
+        rss_kib: u64,
+        swap_kib: u64,
+        cpu_pct: f64,
+        gpu_mem_mib: u64,
+        has_compute: bool,
+        has_graphics: bool,
+        devs: Vec<String>,
+        top_pid: u32,
+        top_score: u64,
+        sample: &'a str,
+    }
+
+    let mut by_name: HashMap<&str, Acc<'_>> = HashMap::with_capacity(128);
 
     for p in procs {
-        let entry = by_name.entry(p.comm.as_str()).or_insert((
-            0,
-            0,
-            0,
-            0.0,
-            0,
-            p.pid,
-            0,
-            p.cmdline.as_str(),
-        ));
-        entry.0 += 1;
-        entry.1 = entry.1.saturating_add(p.rss_kib);
-        entry.2 = entry.2.saturating_add(p.swap_kib);
-        entry.3 += p.cpu_pct;
-        entry.4 = entry.4.saturating_add(p.gpu_mem_mib);
-        if p.rss_kib >= entry.6 {
-            entry.5 = p.pid;
-            entry.6 = p.rss_kib;
-            entry.7 = p.cmdline.as_str();
+        let score = p.rss_kib.saturating_add(p.gpu_mem_mib.saturating_mul(1024));
+        let entry = by_name.entry(p.comm.as_str()).or_insert_with(|| Acc {
+            count: 0,
+            rss_kib: 0,
+            swap_kib: 0,
+            cpu_pct: 0.0,
+            gpu_mem_mib: 0,
+            has_compute: false,
+            has_graphics: false,
+            devs: Vec::new(),
+            top_pid: p.pid,
+            top_score: 0,
+            sample: p.cmdline.as_str(),
+        });
+        entry.count += 1;
+        entry.rss_kib = entry.rss_kib.saturating_add(p.rss_kib);
+        entry.swap_kib = entry.swap_kib.saturating_add(p.swap_kib);
+        entry.cpu_pct += p.cpu_pct;
+        entry.gpu_mem_mib = entry.gpu_mem_mib.saturating_add(p.gpu_mem_mib);
+        if p.gpu_kind.contains('C') {
+            entry.has_compute = true;
+        }
+        if p.gpu_kind.contains('G') {
+            entry.has_graphics = true;
+        }
+        if !p.gpu_devs.is_empty() {
+            for dev in p.gpu_devs.split(',') {
+                if !dev.is_empty() && !entry.devs.iter().any(|d| d == dev) {
+                    entry.devs.push(dev.to_string());
+                }
+            }
+        }
+        if score >= entry.top_score {
+            entry.top_pid = p.pid;
+            entry.top_score = score;
+            entry.sample = p.cmdline.as_str();
         }
     }
 
     let mut groups: Vec<CommandGroup> = by_name
         .into_iter()
-        .map(
-            |(name, (count, rss_kib, swap_kib, cpu_pct, gpu_mem_mib, top_pid, _, sample))| {
-                let mem_pct = if mem_total_kib > 0 {
-                    (rss_kib as f64 / mem_total_kib as f64) * 100.0
-                } else {
-                    0.0
-                };
-                CommandGroup {
-                    name: name.to_string(),
-                    count,
-                    rss_kib,
-                    swap_kib,
-                    mem_pct,
-                    cpu_pct,
-                    gpu_mem_mib,
-                    top_pid,
-                    sample_cmd: sample.to_string(),
-                }
-            },
-        )
+        .map(|(name, mut a)| {
+            let mem_pct = if mem_total_kib > 0 {
+                (a.rss_kib as f64 / mem_total_kib as f64) * 100.0
+            } else {
+                0.0
+            };
+            let gpu_kind = match (a.has_compute, a.has_graphics) {
+                (true, true) => "C+G",
+                (true, false) => "C",
+                (false, true) => "G",
+                (false, false) => "",
+            }
+            .to_string();
+            a.devs.sort();
+            CommandGroup {
+                name: name.to_string(),
+                count: a.count,
+                rss_kib: a.rss_kib,
+                swap_kib: a.swap_kib,
+                mem_pct,
+                cpu_pct: a.cpu_pct,
+                gpu_mem_mib: a.gpu_mem_mib,
+                gpu_kind,
+                gpu_devs: a.devs.join(","),
+                top_pid: a.top_pid,
+                sample_cmd: a.sample.to_string(),
+            }
+        })
         .collect();
 
+    // Rank by combined Host RAM + GPU VRAM so GPU-heavy commands surface immediately
     groups.sort_by(|a, b| {
-        b.rss_kib
-            .cmp(&a.rss_kib)
-            .then_with(|| b.gpu_mem_mib.cmp(&a.gpu_mem_mib))
+        let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+        let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+        tb.cmp(&ta)
+            .then_with(|| b.rss_kib.cmp(&a.rss_kib))
             .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
     });
     groups.truncate(limit);
@@ -865,6 +919,8 @@ SwapFree:        3500000 kB
                 mem_pct: 5.0,
                 cpu_pct: 12.0,
                 gpu_mem_mib: 100,
+                gpu_kind: "G".into(),
+                gpu_devs: "G0".into(),
             },
             ProcessInfo {
                 pid: 11,
@@ -878,6 +934,8 @@ SwapFree:        3500000 kB
                 mem_pct: 3.0,
                 cpu_pct: 8.0,
                 gpu_mem_mib: 250,
+                gpu_kind: "C+G".into(),
+                gpu_devs: "G0".into(),
             },
             ProcessInfo {
                 pid: 20,
@@ -891,15 +949,19 @@ SwapFree:        3500000 kB
                 mem_pct: 12.0,
                 cpu_pct: 95.0,
                 gpu_mem_mib: 8192,
+                gpu_kind: "C".into(),
+                gpu_devs: "G0".into(),
             },
         ];
         let groups = build_command_groups(&procs, 10_000_000, 10);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].name, "python3");
         assert_eq!(groups[0].rss_kib, 1_200_000);
+        assert_eq!(groups[0].gpu_kind, "C");
         assert_eq!(groups[1].name, "chrome");
         assert_eq!(groups[1].count, 2);
         assert_eq!(groups[1].rss_kib, 800_000);
         assert_eq!(groups[1].gpu_mem_mib, 350);
+        assert_eq!(groups[1].gpu_kind, "C+G");
     }
 }

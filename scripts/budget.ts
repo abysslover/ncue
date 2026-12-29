@@ -27,7 +27,7 @@ if (size > MAX_BIN_BYTES) {
 
 // 2. Measure --web mode steady-state RSS
 const port = 18792 + Math.floor(Math.random() * 1000);
-const webProc = Bun.spawn([bin, "--web", "--no-open", "--no-probe-ssh", "--port", String(port), "--interval", "500"], {
+const webProc = Bun.spawn([bin, "--web", "--fg", "--no-open", "--no-probe-ssh", "--port", String(port), "--interval", "500"], {
   stdout: "pipe",
   stderr: "pipe",
 });
@@ -67,7 +67,7 @@ try {
 
 // 3. Measure native X11 GUI mode RSS (if DISPLAY is available)
 if (process.env.DISPLAY) {
-  const guiProc = Bun.spawn([bin, "--interval", "500"], {
+  const guiProc = Bun.spawn([bin, "--fg", "--interval", "500"], {
     stdout: "pipe",
     stderr: "pipe",
     env: { ...process.env },

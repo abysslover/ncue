@@ -30,11 +30,14 @@ Designed around strict resource budgets:
 ## Quick Start
 
 ```sh
-ncue                  # Open native X11 GUI window directly
-ncue --web            # Open TypeScript web dashboard in browser (:8792)
-ncue --tui            # Live terminal dashboard
-ncue --once           # One-shot terminal summary
-ncue --json           # One-shot JSON snapshot
+ncue                  # Print quick CLI summary, open native X11 GUI detached & return immediately
+ncue top              # HOST | GPU split top memory commands (with C / G / C+G GPU type)
+ncue gpu              # gpustat-style GPU + Compute/Graphics process breakdown
+ncue ssh [HOST]       # Discover & inspect SSH nodes (or a specific host)
+ncue web [--port N]   # Start TypeScript web dashboard (:8792, detached by default; --fg for foreground)
+ncue tui              # Live interactive terminal dashboard
+ncue once | json      # One-shot full terminal or JSON snapshot
+ncue help             # Full CLI help
 ```
 
 ## Build, Install & Verify

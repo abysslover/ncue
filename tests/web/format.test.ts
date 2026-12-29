@@ -29,9 +29,9 @@ describe("format helpers", () => {
 
   test("filterAndSortProcs filters by group & query and sorts by mem/cpu/gpu", () => {
     const procs: ProcessInfo[] = [
-      { pid: 10, user: "alice", comm: "python3", cmdline: "python3 train.py", state: "R", threads: 4, rss_kib: 500_000, swap_kib: 0, mem_pct: 5, cpu_pct: 12, gpu_mem_mib: 8000 },
-      { pid: 20, user: "bob", comm: "chrome", cmdline: "chrome --gpu", state: "S", threads: 8, rss_kib: 1_200_000, swap_kib: 0, mem_pct: 12, cpu_pct: 5, gpu_mem_mib: 200 },
-      { pid: 30, user: "alice", comm: "rustc", cmdline: "rustc main.rs", state: "R", threads: 16, rss_kib: 400_000, swap_kib: 0, mem_pct: 4, cpu_pct: 180, gpu_mem_mib: 0 },
+      { pid: 10, user: "alice", comm: "python3", cmdline: "python3 train.py", state: "R", threads: 4, rss_kib: 500_000, swap_kib: 0, mem_pct: 5, cpu_pct: 12, gpu_mem_mib: 8000, gpu_kind: "C", gpu_devs: "G0" },
+      { pid: 20, user: "bob", comm: "chrome", cmdline: "chrome --gpu", state: "S", threads: 8, rss_kib: 1_200_000, swap_kib: 0, mem_pct: 12, cpu_pct: 5, gpu_mem_mib: 200, gpu_kind: "C+G", gpu_devs: "G0" },
+      { pid: 30, user: "alice", comm: "rustc", cmdline: "rustc main.rs", state: "R", threads: 16, rss_kib: 400_000, swap_kib: 0, mem_pct: 4, cpu_pct: 180, gpu_mem_mib: 0, gpu_kind: "", gpu_devs: "" },
     ];
 
     expect(filterAndSortProcs(procs, "", null, "mem").map((p) => p.pid)).toEqual([20, 10, 30]);

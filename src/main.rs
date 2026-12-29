@@ -1,5 +1,7 @@
 use std::env;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
+use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
@@ -14,16 +16,24 @@ use ncue::tui::{self, SortBy};
 use ncue::x11_gui;
 use ncue::DashboardSnapshot;
 
+extern "C" {
+    fn setsid() -> i32;
+}
+
 enum Mode {
     Gui,
     Web,
     Tui,
+    Top,
+    Gpu,
+    Ssh(Option<String>),
     Once,
     Json,
 }
 
 struct Cli {
     mode: Mode,
+    fg: bool,
     bind: String,
     port: u16,
     interval_ms: u64,
@@ -31,37 +41,60 @@ struct Cli {
     probe_ssh: bool,
     ssh_config: Option<PathBuf>,
     nodes: Vec<String>,
+    raw_args: Vec<String>,
+}
+
+fn print_quick_cli_summary() {
+    println!(
+        "\
+ncue {} (Node + CUE) — top + gpustat + SSH multi-node dashboard
+  ncue                  Launch native X11 GUI (detached, non-blocking)
+  ncue top              Top memory commands (HOST | GPU split + C/G type)
+  ncue gpu              GPU utilization, VRAM & Compute/Graphics processes
+  ncue ssh [HOST]       Discover & inspect SSH nodes (or one host)
+  ncue web [--port N]   Start embedded TypeScript web dashboard (:8792)
+  ncue tui              Live interactive terminal dashboard
+  ncue once | json      One-shot full terminal or JSON snapshot
+  ncue help             Full options & flags",
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 fn print_help() {
     println!(
         "\
-ncue {} — Node + CUE (ultra-light native X11 + Web top/gpustat/SSH dashboard)
+ncue {} — Node + CUE (ultra-light native X11 + Web + CLI top/gpustat/SSH dashboard)
 
-USAGE:
-  ncue                     Open native X11 GUI dashboard directly (default, no browser)
-  ncue --web [OPTIONS]     Serve TypeScript web dashboard on HTTP/SSE and open in browser
-  ncue --tui [OPTIONS]     Live terminal top + gpustat + SSH dashboard
-  ncue --once [OPTIONS]    Print one terminal snapshot and exit
-  ncue --json [OPTIONS]    Print one JSON snapshot and exit
+COMMANDS:
+  ncue                     Launch native X11 GUI detached & return immediately
+  ncue top | mem           Print HOST | GPU split top memory commands & exit
+  ncue gpu                 Print gpustat-style GPU + C/G process breakdown & exit
+  ncue ssh [HOST]          Probe & print SSH nodes (or inspect one HOST) & exit
+  ncue web | --web         Start TypeScript web dashboard (detached by default)
+  ncue tui | --tui         Live interactive terminal dashboard
+  ncue once | --once       One-shot full terminal snapshot & exit
+  ncue json | --json       One-shot JSON snapshot & exit
+  ncue help | -h | --help  Show this help
 
 OPTIONS:
-  --port <N>               HTTP port for --web mode (default: 8792)
-  --bind <ADDR>            Bind address for --web mode (default: 127.0.0.1)
+  --fg                     Run GUI or web server in foreground (do not detach)
+  --port <N>               HTTP port for web mode (default: 8792)
+  --bind <ADDR>            Bind address for web mode (default: 127.0.0.1)
   --interval <MS>          Refresh interval in ms (default: 1000, range: 250..10000)
   --nodes <H1,H2,...>      Extra SSH node aliases to monitor
   --ssh-config <PATH>      Custom SSH config path (default: ~/.ssh/config)
-  --no-probe-ssh           Skip automatic startup probing of idle ~/.ssh/config hosts
-  --probe-ssh              Probe all discovered SSH nodes immediately (default in GUI/Web)
-  --no-open                Do not auto-open browser in --web mode
-  -V, --version            Show version
-  -h, --help               Show this help",
+  --probe-ssh              Probe all ~/.ssh/config nodes at startup
+  --no-probe-ssh           Skip startup probing of idle ~/.ssh/config nodes
+  --no-open                Do not auto-open browser in web mode
+  -V, --version            Show version",
         env!("CARGO_PKG_VERSION")
     );
 }
 
 fn parse_cli() -> Result<Cli, String> {
+    let raw_args: Vec<String> = env::args().skip(1).collect();
     let mut mode = Mode::Gui;
+    let mut fg = false;
     let mut bind = "127.0.0.1".to_string();
     let mut port: u16 = 8792;
     let mut interval_ms: u64 = 1000;
@@ -70,10 +103,11 @@ fn parse_cli() -> Result<Cli, String> {
     let mut ssh_config: Option<PathBuf> = None;
     let mut nodes: Vec<String> = Vec::new();
 
-    let mut args = env::args().skip(1);
-    while let Some(arg) = args.next() {
+    let mut i = 0;
+    while i < raw_args.len() {
+        let arg = &raw_args[i];
         match arg.as_str() {
-            "-h" | "--help" => {
+            "help" | "-h" | "--help" => {
                 print_help();
                 std::process::exit(0);
             }
@@ -81,30 +115,50 @@ fn parse_cli() -> Result<Cli, String> {
                 println!("ncue {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
-            "--web" => mode = Mode::Web,
-            "--tui" => mode = Mode::Tui,
-            "--once" => mode = Mode::Once,
-            "--json" => mode = Mode::Json,
+            "top" | "mem" => mode = Mode::Top,
+            "gpu" => mode = Mode::Gpu,
+            "ssh" => {
+                let host = raw_args
+                    .get(i + 1)
+                    .filter(|s| !s.starts_with('-'))
+                    .cloned();
+                if host.is_some() {
+                    i += 1;
+                }
+                mode = Mode::Ssh(host);
+            }
+            "web" | "--web" => mode = Mode::Web,
+            "tui" | "--tui" => mode = Mode::Tui,
+            "once" | "--once" => mode = Mode::Once,
+            "json" | "--json" => mode = Mode::Json,
+            "--fg" | "--gui-fg" => fg = true,
             "--no-open" => no_open = true,
             "--probe-ssh" => probe_ssh = Some(true),
             "--no-probe-ssh" => probe_ssh = Some(false),
             "--port" => {
-                let v = args.next().ok_or("--port requires a value")?;
+                i += 1;
+                let v = raw_args.get(i).ok_or("--port requires a value")?;
                 port = v.parse().map_err(|_| format!("invalid --port: {v}"))?;
             }
             "--bind" => {
-                bind = args.next().ok_or("--bind requires a value")?;
+                i += 1;
+                bind = raw_args.get(i).ok_or("--bind requires a value")?.clone();
             }
             "--interval" => {
-                let v = args.next().ok_or("--interval requires a value")?;
+                i += 1;
+                let v = raw_args.get(i).ok_or("--interval requires a value")?;
                 interval_ms = v.parse().map_err(|_| format!("invalid --interval: {v}"))?;
             }
             "--ssh-config" => {
-                let v = args.next().ok_or("--ssh-config requires a path")?;
+                i += 1;
+                let v = raw_args.get(i).ok_or("--ssh-config requires a path")?;
                 ssh_config = Some(PathBuf::from(v));
             }
             "--nodes" => {
-                let v = args.next().ok_or("--nodes requires comma-separated hosts")?;
+                i += 1;
+                let v = raw_args
+                    .get(i)
+                    .ok_or("--nodes requires comma-separated hosts")?;
                 for item in v.split(',') {
                     let t = item.trim();
                     if !t.is_empty() {
@@ -112,15 +166,16 @@ fn parse_cli() -> Result<Cli, String> {
                     }
                 }
             }
-            other => return Err(format!("unknown argument: {other} (try --help)")),
+            other => return Err(format!("unknown argument: {other} (try `ncue help`)")),
         }
+        i += 1;
     }
 
-    // GUI/Web auto-probe all SSH nodes in background; one-shot CLI defaults to active SSH only
     let resolved_probe = probe_ssh.unwrap_or(matches!(mode, Mode::Gui | Mode::Web));
 
     Ok(Cli {
         mode,
+        fg,
         bind,
         port,
         interval_ms: interval_ms.clamp(250, 10_000),
@@ -128,17 +183,63 @@ fn parse_cli() -> Result<Cli, String> {
         probe_ssh: resolved_probe,
         ssh_config,
         nodes,
+        raw_args,
     })
 }
 
-fn collect_once(interval_ms: u64, ssh_mgr: &SshManager, probe_ssh: bool) -> DashboardSnapshot {
+fn spawn_detached(extra_args: &[&str], passthrough: &[String]) -> Result<u32, String> {
+    let exe = env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let mut cmd = Command::new(exe);
+    for a in passthrough {
+        if a != "--fg" && a != "--gui-fg" {
+            cmd.arg(a);
+        }
+    }
+    for &a in extra_args {
+        cmd.arg(a);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = setsid();
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+    Ok(child.id())
+}
+
+fn collect_once(
+    interval_ms: u64,
+    ssh_mgr: &SshManager,
+    probe_all_ssh: bool,
+    probe_host: Option<&str>,
+    include_ssh: bool,
+) -> DashboardSnapshot {
     let mut proc = ProcCollector::new();
     let mut gpu = GpuCollector::new();
     proc.prime();
-    ssh_mgr.probe_blocking_targets(probe_ssh);
+    if include_ssh {
+        if let Some(h) = probe_host {
+            ssh_mgr.probe_one_async(h);
+            // Wait briefly for single-host probe
+            for _ in 0..35 {
+                thread::sleep(Duration::from_millis(100));
+                if let Some(n) = ssh_mgr.snapshot_list().into_iter().find(|n| n.alias == h) {
+                    if n.status != "probing" && n.status != "idle" {
+                        break;
+                    }
+                }
+            }
+        } else {
+            ssh_mgr.probe_blocking_targets(probe_all_ssh);
+        }
+    }
     thread::sleep(Duration::from_millis(120));
-    let (gpus, gpu_pid_mem) = gpu.sample();
-    let local = proc.sample(&gpu_pid_mem);
+    let (gpus, gpu_pid_usage) = gpu.sample();
+    let local = proc.sample(&gpu_pid_usage);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -162,15 +263,74 @@ fn main() {
         }
     };
 
+    // Non-blocking detached launch for default `ncue` GUI and `ncue web`
+    if matches!(cli.mode, Mode::Gui) && !cli.fg {
+        print_quick_cli_summary();
+        if !gui::has_display() {
+            println!("\n(no X11 DISPLAY found; run `ncue tui`, `ncue top`, or `ncue web --no-open`)");
+            return;
+        }
+        match spawn_detached(&["--fg"], &cli.raw_args) {
+            Ok(pid) => {
+                println!("\n-> Native X11 GUI opened in background (pid {pid})");
+            }
+            Err(e) => {
+                eprintln!("ncue: failed to launch GUI: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if matches!(cli.mode, Mode::Web) && !cli.fg {
+        print_quick_cli_summary();
+        match spawn_detached(&["--fg"], &cli.raw_args) {
+            Ok(pid) => {
+                let host = if cli.bind == "0.0.0.0" {
+                    "127.0.0.1"
+                } else {
+                    &cli.bind
+                };
+                println!(
+                    "\n-> Web dashboard running in background: http://{host}:{} (pid {pid})",
+                    cli.port
+                );
+            }
+            Err(e) => {
+                eprintln!("ncue: failed to start web dashboard: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     let ssh_mgr = Arc::new(SshManager::new(cli.ssh_config, cli.nodes));
 
     match cli.mode {
+        Mode::Top => {
+            let snap = collect_once(cli.interval_ms, &ssh_mgr, false, None, false);
+            print!("{}", tui::render_top_cli(&snap, 15));
+        }
+        Mode::Gpu => {
+            let snap = collect_once(cli.interval_ms, &ssh_mgr, false, None, false);
+            print!("{}", tui::render_gpu_cli(&snap));
+        }
+        Mode::Ssh(ref host) => {
+            let snap = collect_once(
+                cli.interval_ms,
+                &ssh_mgr,
+                cli.probe_ssh || host.is_none(),
+                host.as_deref(),
+                true,
+            );
+            print!("{}", tui::render_ssh_cli(&snap, host.as_deref()));
+        }
         Mode::Json => {
-            let snap = collect_once(cli.interval_ms, &ssh_mgr, cli.probe_ssh);
+            let snap = collect_once(cli.interval_ms, &ssh_mgr, cli.probe_ssh, None, true);
             println!("{}", snap.to_json());
         }
         Mode::Once => {
-            let snap = collect_once(cli.interval_ms, &ssh_mgr, cli.probe_ssh);
+            let snap = collect_once(cli.interval_ms, &ssh_mgr, cli.probe_ssh, None, true);
             print!("{}", tui::render_snapshot(&snap, SortBy::Mem, true));
         }
         Mode::Tui => {
@@ -206,9 +366,9 @@ fn main() {
         Mode::Gui => {
             if let Err(e) = x11_gui::run_native_x11_gui(cli.interval_ms, Arc::clone(&ssh_mgr)) {
                 eprintln!(
-                    "ncue: native X11 GUI unavailable ({e}); falling back to --tui (or use --web)"
+                    "ncue: native X11 GUI unavailable ({e}); run `ncue tui`, `ncue top`, or `ncue web`"
                 );
-                tui::run_tui(cli.interval_ms, ssh_mgr, cli.probe_ssh);
+                std::process::exit(1);
             }
         }
     }
