@@ -38,6 +38,7 @@ describe("format helpers", () => {
     expect(filterAndSortProcs(procs, "", null, "cpu").map((p) => p.pid)).toEqual([30, 10, 20]);
     expect(filterAndSortProcs(procs, "", null, "gpu").map((p) => p.pid)).toEqual([10, 20, 30]);
     expect(filterAndSortProcs(procs, "alice", null, "mem").map((p) => p.pid)).toEqual([10, 30]);
+    expect(filterAndSortProcs(procs, "/work/ncue", null, "mem").map((p) => p.pid)).toEqual([30]);
     expect(filterAndSortProcs(procs, "", "chrome", "mem").map((p) => p.pid)).toEqual([20]);
 
     // Tree starts collapsed and rolls up child memory

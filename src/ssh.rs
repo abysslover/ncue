@@ -1,10 +1,11 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::gpu::{GpuInfo, GpuPidUsage, GpuProcess};
 use crate::json::Json;
@@ -261,7 +262,6 @@ impl RemoteNodeSnapshot {
     /// Converts this remote node into a `LocalSnapshot` so GUI and Web UI render
     /// the exact same dashboard perspective as the local host.
     pub fn as_local_view(&self) -> LocalSnapshot {
-        let cores = (self.cpu_count as usize).clamp(1, 128);
         LocalSnapshot {
             hostname: if self.hostname.is_empty() {
                 self.alias.clone()
@@ -274,7 +274,7 @@ impl RemoteNodeSnapshot {
             load_5: self.load_5,
             load_15: self.load_15,
             cpu_total_pct: self.cpu_pct,
-            cpu_cores_pct: vec![self.cpu_pct; cores],
+            cpu_cores_pct: Vec::new(),
             mem: MemInfo {
                 total_kib: self.mem_total_kib,
                 used_kib: self.mem_used_kib,
@@ -401,6 +401,7 @@ impl RemoteNodeSnapshot {
 /// Collects full host metrics, GPU + per-PID C/G VRAM (`pmon`), and top processes with
 /// `ppid`, `cwd`, and `cmdline` so remote nodes render the exact same dashboard view as local.
 const REMOTE_PROBE_SCRIPT: &str = r#"sh -c '
+export LC_ALL=C
 H=$(hostname 2>/dev/null || echo unknown)
 K=$(uname -r 2>/dev/null || echo linux)
 U=$(awk "{print int(\$1)}" /proc/uptime 2>/dev/null || echo 0)
@@ -441,20 +442,34 @@ if command -v scontrol >/dev/null 2>&1 && command -v squeue >/dev/null 2>&1; the
         ct = (f["CPUEfctv"] != "" ? f["CPUEfctv"] : f["CPUTot"]) + 0
         printf "SLURM_NODE|%s|%s|%s|%d|%d|%s|%d|%d|%d|%d|%d|%s\n", f["NodeName"], f["Partitions"], f["State"], f["CPUAlloc"]+0, ct, (f["CPULoad"] != "" ? f["CPULoad"] : "0"), f["AllocMem"]+0, f["RealMemory"]+0, f["FreeMem"]+0, gnum(f["GresUsed"]), gnum(f["Gres"]), f["Gres"]
       }'\''
-    squeue -h -o "%i|%u|%P|%T|%M|%l|%C|%m|%b|%N|%r|%j|%Z" 2>/dev/null | head -n 40 | sed "s/^/SLURM_JOB|/"
+    SJOBS=$(squeue -h -o "%i|%u|%P|%T|%M|%l|%C|%m|%b|%N|%r|%j|%Z" 2>/dev/null)
+    if [ -n "$SJOBS" ]; then
+      printf "%s\n" "$SJOBS" | awk -F"|" '\''{if($4=="PENDING")p++; else r++} END{printf "SLURM_JOB_SUM|%d|%d\n", r+0, p+0}'\''
+      printf "%s\n" "$SJOBS" | head -n 80 | sed "s/^/SLURM_JOB|/"
+    fi
     if [ "$HAS_LOCAL_GPU" -eq 0 ]; then
-      GPU_NODES=$(printf "%s\n" "$SNODES" | awk "/Gres=[^ ]*gpu/ { sub(/^NodeName=/, \"\", \$1); print \$1 }" | head -n 4)
+      GPU_NODES=$(printf "%s\n" "$SNODES" | awk "/Gres=[^ ]*gpu/ { sub(/^NodeName=/, \"\", \$1); print \$1 }" | head -n 8)
+      RCMD='\''nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed --format=csv,noheader,nounits 2>/dev/null | awk "{print \"G|\" \$0}"; nvidia-smi pmon -c 1 -s m 2>/dev/null | awk "!/^#/ && NF>=5 && \$2~/^[0-9]+$/ {printf \"P|%s|%s|%s|%s|%s\n\", \$1, \$2, \$3, \$4, \$NF}"'\''
       for gn in $GPU_NODES; do
-        GOUT=$(ssh -n -o BatchMode=yes -o ConnectTimeout=2 "$gn" "nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed --format=csv,noheader,nounits 2>/dev/null | sed \"s/^/SGPU|$gn|/\"; nvidia-smi pmon -c 1 -s m 2>/dev/null | awk \"!/^#/ && NF>=5 && \\\$2~/^[0-9]+$/ {cmd=\\\$NF; printf \\\"SPMON|$gn|%s|%s|%s|%s|%s\\n\\\", \\\$1, \\\$2, \\\$3, \\\$4, cmd}\"" 2>/dev/null)
-        if [ -n "$GOUT" ]; then
-          echo "SLURM_SSH_OK|$gn"
-          printf "%s\n" "$GOUT"
-        fi
+        case "$gn" in
+          ""|-*|*[!A-Za-z0-9._-]*) continue ;;
+        esac
+        (
+          GOUT=$(ssh -n -o BatchMode=yes -o ConnectTimeout=2 -o ServerAliveInterval=2 -o ServerAliveCountMax=1 -- "$gn" "$RCMD" 2>/dev/null)
+          if [ -n "$GOUT" ]; then
+            printf "SLURM_SSH_OK|%s\n" "$gn"
+            printf "%s\n" "$GOUT" | awk -v n="$gn" '\''/^G\|/{print "SGPU|" n "|" substr($0,3)} /^P\|/{print "SPMON|" n "|" substr($0,3)}'\''
+          fi
+        ) &
       done
+      wait
     fi
   fi
 fi
-ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,comm=,args= --sort=-rss 2>/dev/null | head -n 120 | while IFS= read -r line; do
+{
+  ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,comm=,args= --sort=-rss 2>/dev/null | head -n 90
+  ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,comm=,args= --sort=-pcpu 2>/dev/null | head -n 40
+} | awk '\''!seen[$1]++'\'' | while IFS= read -r line; do
   set -- $line
   pid=$1; ppid=$2; usr=$3; st=$4; thr=$5; cpu=$6; rss=$7; comm=$8
   shift 8 2>/dev/null || true
@@ -472,15 +487,30 @@ const SKIP_GIT_HOSTS: &[&str] = &[
     "sr.ht",
 ];
 
+/// Validates a single SSH host/alias token (blocks option injection via leading `-`, spaces, or control chars).
+pub fn is_valid_ssh_host(s: &str) -> bool {
+    if s.is_empty() || s.len() > 128 || s.starts_with('-') {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':'))
+}
+
+/// Validates a direct SSH host alias or ProxyJump `head/compute` target.
+pub fn is_valid_probe_target(s: &str) -> bool {
+    if let Some((head, compute)) = s.split_once('/') {
+        !compute.contains('/') && is_valid_ssh_host(head) && is_valid_ssh_host(compute)
+    } else {
+        is_valid_ssh_host(s)
+    }
+}
+
 fn is_ignored_host(alias: &str) -> bool {
+    if !is_valid_ssh_host(alias) {
+        return true;
+    }
     let lower = alias.to_ascii_lowercase();
-    if lower.is_empty()
-        || lower.contains('*')
-        || lower.contains('?')
-        || lower.starts_with('!')
-        || lower == "localhost"
-        || lower == "127.0.0.1"
-    {
+    if lower == "localhost" || lower == "127.0.0.1" {
         return true;
     }
     SKIP_GIT_HOSTS.iter().any(|&h| lower == h)
@@ -689,6 +719,7 @@ pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Re
     let mut running_cnt = 0u32;
     let mut slurm_nodes: Vec<SlurmNodeInfo> = Vec::new();
     let mut slurm_jobs: Vec<SlurmJobInfo> = Vec::new();
+    let mut slurm_job_sum: Option<(u32, u32)> = None;
     let mut slurm_ssh_ok: HashSet<String> = HashSet::new();
     let mut slurm_gpu_map: HashMap<(String, u32), usize> = HashMap::new();
 
@@ -833,6 +864,13 @@ pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Re
                     gres: if gres == "(null)" { String::new() } else { gres.to_string() },
                     ssh_ok: false,
                 });
+            }
+        } else if let Some(rest) = line.strip_prefix("SLURM_JOB_SUM|") {
+            let cols: Vec<&str> = rest.split('|').collect();
+            if cols.len() >= 2 {
+                let run = cols[0].trim().parse::<u32>().unwrap_or(0);
+                let pend = cols[1].trim().parse::<u32>().unwrap_or(0);
+                slurm_job_sum = Some((run, pend));
             }
         } else if let Some(rest) = line.strip_prefix("SLURM_JOB|") {
             // SLURM_JOB|id|user|part|state|elapsed|limit|cpus|mem|tres|nodelist|reason|name|workdir
@@ -1028,11 +1066,16 @@ pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Re
                 info.avail_gpus = info.avail_gpus.saturating_add(n.gpu_total.saturating_sub(n.gpu_used));
             }
         }
-        for job in &slurm_jobs {
-            if job.state == "PD" {
-                info.pending_jobs += 1;
-            } else {
-                info.running_jobs += 1;
+        if let Some((run_tot, pend_tot)) = slurm_job_sum {
+            info.running_jobs = run_tot;
+            info.pending_jobs = pend_tot;
+        } else {
+            for job in &slurm_jobs {
+                if job.state == "PD" {
+                    info.pending_jobs += 1;
+                } else {
+                    info.running_jobs += 1;
+                }
             }
         }
         info.nodes = slurm_nodes;
@@ -1075,6 +1118,28 @@ pub fn probe_ssh_host(
 ) -> RemoteNodeSnapshot {
     let mut snap = existing.clone();
     let started = Instant::now();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let target_token = if existing.jump_host.is_some() {
+        existing.target.as_str()
+    } else {
+        alias
+    };
+    if !is_valid_ssh_host(target_token)
+        || existing
+            .jump_host
+            .as_deref()
+            .is_some_and(|j| !is_valid_ssh_host(j))
+    {
+        snap.updated_ms = now_ms;
+        snap.status = "offline".to_string();
+        snap.error = Some("invalid SSH host token".to_string());
+        return snap;
+    }
+
     let mut cmd = Command::new("ssh");
     hide_console(&mut cmd);
     cmd.args([
@@ -1085,6 +1150,10 @@ pub fn probe_ssh_host(
         "-o",
         "ConnectionAttempts=1",
         "-o",
+        "ServerAliveInterval=2",
+        "-o",
+        "ServerAliveCountMax=2",
+        "-o",
         "LogLevel=ERROR",
     ]);
     if let Some(cfg) = ssh_config {
@@ -1092,41 +1161,93 @@ pub fn probe_ssh_host(
     }
     if let Some(ref jump) = existing.jump_host {
         cmd.arg("-J").arg(jump);
-        cmd.arg(&existing.target);
-    } else {
-        cmd.arg(alias);
     }
-    cmd.arg(REMOTE_PROBE_SCRIPT);
+    cmd.arg("--").arg(target_token).arg(REMOTE_PROBE_SCRIPT);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
 
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let mut out_pipe = child.stdout.take();
+            let mut err_pipe = child.stderr.take();
+            let out_h = thread::Builder::new()
+                .name("ncue-ssh-out".into())
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(ref mut p) = out_pipe {
+                        let _ = p.read_to_end(&mut buf);
+                    }
+                    buf
+                })
+                .ok();
+            let err_h = thread::Builder::new()
+                .name("ncue-ssh-err".into())
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    if let Some(ref mut p) = err_pipe {
+                        let _ = p.read_to_end(&mut buf);
+                    }
+                    buf
+                })
+                .ok();
 
-    match cmd.output() {
-        Ok(out) => {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            let mut timed_out = false;
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(st)) => break Some(st),
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            timed_out = true;
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break None;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                }
+            };
+            let stdout_bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+            let stderr_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+
             snap.latency_ms = started.elapsed().as_millis() as u64;
             snap.updated_ms = now_ms;
-            if out.status.success() {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                match parse_remote_probe_output(&stdout, &mut snap) {
-                    Ok(()) => {
-                        snap.status = "online".to_string();
-                        snap.error = None;
+            if timed_out {
+                snap.status = "offline".to_string();
+                snap.error = Some("probe timed out after 6s".to_string());
+            } else if let Some(st) = status {
+                if st.success() {
+                    let stdout = String::from_utf8_lossy(&stdout_bytes);
+                    match parse_remote_probe_output(&stdout, &mut snap) {
+                        Ok(()) => {
+                            snap.status = "online".to_string();
+                            snap.error = None;
+                        }
+                        Err(e) => {
+                            snap.status = "offline".to_string();
+                            snap.error = Some(e);
+                        }
                     }
-                    Err(e) => {
-                        snap.status = "offline".to_string();
-                        snap.error = Some(e);
-                    }
+                } else {
+                    snap.status = "offline".to_string();
+                    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+                    snap.error = Some(if stderr.is_empty() {
+                        format!("ssh exited {st}")
+                    } else {
+                        stderr.chars().take(120).collect()
+                    });
                 }
             } else {
                 snap.status = "offline".to_string();
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                snap.error = Some(if stderr.is_empty() {
-                    format!("ssh exited {}", out.status)
-                } else {
-                    stderr.chars().take(120).collect()
-                });
+                snap.error = Some("ssh wait failed".to_string());
             }
         }
         Err(e) => {
@@ -1227,10 +1348,61 @@ impl SshManager {
         list
     }
 
+    /// Ensures an ad-hoc CLI host (`ncue ssh <HOST>`) or ProxyJump target (`<head>/<node>`)
+    /// is registered in the node map when valid.
+    pub fn ensure_host(&self, target: &str) -> bool {
+        if !is_valid_probe_target(target) {
+            return false;
+        }
+        if let Some((jump, compute)) = target.split_once('/') {
+            self.ensure_jump_node(jump, compute);
+            return true;
+        }
+        let mut map = self.nodes.lock().unwrap();
+        map.entry(target.to_string()).or_insert_with(|| {
+            RemoteNodeSnapshot::new_idle(
+                &SshHostConfig {
+                    alias: target.to_string(),
+                    hostname: None,
+                    user: None,
+                    port: None,
+                    source: "cli".to_string(),
+                },
+                0,
+            )
+        });
+        true
+    }
+
+    /// Checks whether a Web `/api/probe` request targets an already-discovered SSH host
+    /// or a Slurm compute node belonging to a discovered head host.
+    pub fn is_allowed_web_probe(&self, target: &str) -> bool {
+        if !is_valid_probe_target(target) {
+            return false;
+        }
+        let map = self.nodes.lock().unwrap();
+        if map.contains_key(target) {
+            return true;
+        }
+        if let Some((head, compute)) = target.split_once('/') {
+            if let Some(head_snap) = map.get(head) {
+                if let Some(ref sl) = head_snap.slurm {
+                    if sl.nodes.iter().any(|n| n.name == compute) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Ensures a dynamic ProxyJump node (`<jump_host>/<compute_node>`) exists in the
     /// node map and returns its canonical alias.
     pub fn ensure_jump_node(&self, jump_host: &str, compute_node: &str) -> String {
         let alias = format!("{jump_host}/{compute_node}");
+        if !is_valid_ssh_host(jump_host) || !is_valid_ssh_host(compute_node) {
+            return alias;
+        }
         let mut map = self.nodes.lock().unwrap();
         map.entry(alias.clone())
             .or_insert_with(|| RemoteNodeSnapshot::new_jump(jump_host, compute_node));
@@ -1238,10 +1410,11 @@ impl SshManager {
     }
 
     pub fn probe_one_async(&self, alias: &str) {
+        if !is_valid_probe_target(alias) {
+            return;
+        }
         if let Some((jump, target)) = alias.split_once('/') {
-            if !jump.is_empty() && !target.is_empty() {
-                self.ensure_jump_node(jump, target);
-            }
+            self.ensure_jump_node(jump, target);
         }
         let alias = alias.to_string();
         let existing = {
@@ -1367,28 +1540,47 @@ impl SshManager {
         let targets: Vec<String> = {
             let map = self.nodes.lock().unwrap();
             map.values()
-                .filter(|n| all || n.active_sessions > 0 || n.source == "cli")
+                .filter(|n| n.jump_host.is_none() && (all || n.active_sessions > 0 || n.source == "cli"))
                 .map(|n| n.alias.clone())
                 .collect()
         };
+        if targets.is_empty() {
+            return;
+        }
+        let workers = targets.len().min(8);
+        let mut buckets: Vec<Vec<String>> = vec![Vec::new(); workers];
+        for (i, t) in targets.into_iter().enumerate() {
+            buckets[i % workers].push(t);
+        }
         let mut handles = Vec::new();
-        for alias in targets.into_iter().take(8) {
-            let existing = {
-                let map = self.nodes.lock().unwrap();
-                match map.get(&alias) {
-                    Some(v) => v.clone(),
-                    None => continue,
-                }
-            };
+        for bucket in buckets {
             let nodes = Arc::clone(&self.nodes);
+            let in_flight = Arc::clone(&self.in_flight);
             let ssh_config = self.ssh_config.clone();
             if let Ok(h) = thread::Builder::new()
+                .name("ncue-ssh-blk".into())
                 .stack_size(512 * 1024)
                 .spawn(move || {
-                    let updated = probe_ssh_host(&alias, ssh_config.as_deref(), &existing);
-                    let mut map = nodes.lock().unwrap();
-                    if let Some(slot) = map.get_mut(&alias) {
-                        *slot = updated;
+                    for alias in bucket {
+                        let existing = {
+                            let map = nodes.lock().unwrap();
+                            let Some(v) = map.get(&alias) else { continue };
+                            let mut fl = in_flight.lock().unwrap();
+                            if !fl.insert(alias.clone()) {
+                                continue;
+                            }
+                            v.clone()
+                        };
+                        let updated = probe_ssh_host(&alias, ssh_config.as_deref(), &existing);
+                        {
+                            let mut map = nodes.lock().unwrap();
+                            if let Some(slot) = map.get_mut(&alias) {
+                                let active_now = slot.active_sessions;
+                                *slot = updated;
+                                slot.active_sessions = active_now;
+                            }
+                        }
+                        in_flight.lock().unwrap().remove(&alias);
                     }
                 })
             {
@@ -1489,31 +1681,37 @@ Host devbox
             "/key",
             "-o",
             "BatchMode=yes",
-            "alice@gpu1",
+            "alice@compute01",
             "htop",
         ]
         .into_iter()
         .map(String::from)
         .collect();
-        assert_eq!(extract_ssh_target(&argv).as_deref(), Some("gpu1"));
+        assert_eq!(extract_ssh_target(&argv).as_deref(), Some("compute01"));
 
-        let win_argv: Vec<String> = ["C:\\Windows\\System32\\OpenSSH\\ssh.exe", "ahn-elim"]
+        let win_argv: Vec<String> = ["C:\\Windows\\System32\\OpenSSH\\ssh.exe", "node-01"]
             .into_iter()
             .map(String::from)
             .collect();
-        assert_eq!(extract_ssh_target(&win_argv).as_deref(), Some("ahn-elim"));
+        assert_eq!(extract_ssh_target(&win_argv).as_deref(), Some("node-01"));
 
         let git_argv: Vec<String> = ["ssh", "git@github.com", "git-upload-pack", "repo"]
             .into_iter()
             .map(String::from)
             .collect();
         assert_eq!(extract_ssh_target(&git_argv), None);
+
+        // Option injection defense
+        assert!(!is_valid_ssh_host("-oProxyCommand=id"));
+        assert!(!is_valid_probe_target("head/-oProxyCommand=id"));
+        assert!(!is_valid_probe_target("head/node;rm"));
+        assert!(is_valid_probe_target("head-01/gpu-a"));
     }
 
     #[test]
     fn parses_remote_probe_v2_with_pmon_and_tree_fields() {
         let cfg = SshHostConfig {
-            alias: "ahn-elim".into(),
+            alias: "node-01".into(),
             hostname: None,
             user: None,
             port: None,
@@ -1521,25 +1719,26 @@ Host devbox
         };
         let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 1);
         let payload = "\
-META2|ahn-NS|5.15.0|86400|2.35|1.90|1.50|42.5|16384000|65536000|49152000|8000000|1000|4000000|64
+META2|worker-01|5.15.0|86400|2.35|1.90|1.50|42.5|16384000|65536000|49152000|8000000|1000|4000000|64
 GPU|0, NVIDIA RTX 3090, 91, 80, 24000, 24576, 68, 245.5, 350.0, 50
 PMON|0|999|C|23900
-PROC2|999|100|elim|Ssl|8|88.2|8192000|tensorfold|/workspace|tensorfold serve --port 8000
-PROC2|100|1|elim|Ss|1|0.1|12000|bash|/home/elim|bash
+PROC2|999|100|alice|Ssl|8|88.2|8192000|infer-srv|/workspace|infer-srv serve --port 8000
+PROC2|100|1|alice|Ss|1|0.1|12000|bash|/home/alice|bash
 ";
         parse_remote_probe_output(payload, &mut snap).expect("ok");
-        assert_eq!(snap.hostname, "ahn-NS");
+        assert_eq!(snap.hostname, "worker-01");
         assert_eq!(snap.cpu_pct, 42.5);
         assert_eq!(snap.cpu_count, 64);
         assert_eq!(snap.gpus.len(), 1);
         assert_eq!(snap.gpus[0].processes.len(), 1);
-        assert_eq!(snap.gpus[0].processes[0].comm, "tensorfold");
+        assert_eq!(snap.gpus[0].processes[0].comm, "infer-srv");
         assert_eq!(snap.command_groups.len(), 2);
-        assert_eq!(snap.command_groups[0].name, "tensorfold");
+        assert_eq!(snap.command_groups[0].name, "infer-srv");
         assert_eq!(snap.command_groups[0].gpu_mem_mib, 23900);
         assert_eq!(snap.command_groups[0].gpu_kind, "C");
         assert_eq!(snap.command_groups[0].sample_cwd, "/workspace");
         assert_eq!(snap.processes[0].ppid, 100);
+        assert!(snap.as_local_view().cpu_cores_pct.is_empty());
     }
 
     #[test]

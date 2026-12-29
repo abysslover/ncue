@@ -1,4 +1,5 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { homedir, userInfo } from "node:os";
 import { resolve } from "node:path";
 
 const root = resolve(import.meta.dir, "..");
@@ -23,13 +24,32 @@ function sha256(path: string): string {
   return hasher.digest("hex");
 }
 
+function detectRealHome(): string {
+  try {
+    if (typeof process.getuid === "function" && existsSync("/etc/passwd")) {
+      const uid = String(process.getuid());
+      for (const line of readFileSync("/etc/passwd", "utf8").split("\n")) {
+        const cols = line.split(":");
+        if (cols.length >= 6 && cols[2] === uid && existsSync(cols[5])) {
+          return cols[5];
+        }
+      }
+    }
+    const h = userInfo().homedir;
+    if (h && existsSync(h)) return h;
+  } catch {
+    // fallback below
+  }
+  return process.env.HOME || homedir() || "";
+}
+
 function resolveRustToolchain(): {
   rustupHome: string;
   cargoHome: string;
   useNightlyBuildStd: boolean;
   rustLld: string;
 } {
-  const realHome = existsSync("/home/vincent/.rustup") ? "/home/vincent" : process.env.HOME || "";
+  const realHome = detectRealHome();
   const rustupHome = process.env.RUSTUP_HOME || resolve(realHome, ".rustup");
   const cargoHome = process.env.CARGO_HOME || resolve(realHome, ".cargo");
   const nightlyToolchain = resolve(rustupHome, "toolchains/nightly-x86_64-unknown-linux-gnu");
@@ -120,7 +140,8 @@ console.log(
   `==> Building Windows x86_64 release (${useNightlyBuildStd ? "nightly build-std + immediate-abort" : "stable"})`,
 );
 const mingwRoot =
-  process.env.NCUE_MINGW_SYSROOT || "/home/vincent/.local/share/ncue-mingw-sysroot/root";
+  process.env.NCUE_MINGW_SYSROOT ||
+  resolve(detectRealHome(), ".local/share/ncue-mingw-sysroot/root");
 const mingwBin = resolve(mingwRoot, "usr/bin");
 const mingwLib = resolve(mingwRoot, "usr/x86_64-w64-mingw32/lib");
 const gccLib = resolve(mingwRoot, "usr/lib/gcc/x86_64-w64-mingw32/13-win32");

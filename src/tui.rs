@@ -93,7 +93,8 @@ impl RawTermGuard {
             };
         }
         let mut raw = orig;
-        raw.c_lflag &= !(ICANON | ECHO);
+        const ISIG: u32 = 0x0001;
+        raw.c_lflag &= !(ICANON | ECHO | ISIG);
         raw.c_cc[VMIN] = 0;
         raw.c_cc[VTIME] = 1; // 100ms non-blocking poll
         let _ = unsafe { tcsetattr(STDIN_FD, TCSANOW, &raw) };
@@ -197,17 +198,25 @@ mod win_term {
     }
 
     pub struct RawTermGuard {
+        h_in: Handle,
+        orig_in: Dword,
         h_out: Handle,
         orig_out: Dword,
-        active: bool,
+        pub active: bool,
     }
 
     impl RawTermGuard {
         pub fn enter() -> Self {
+            const ENABLE_PROCESSED_INPUT: Dword = 0x0001;
+            let h_in = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
             let h_out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+            let mut orig_in = 0u32;
             let mut orig_out = 0u32;
             let active = if !h_out.is_null() && unsafe { GetConsoleMode(h_out, &mut orig_out) } != 0
             {
+                if !h_in.is_null() && unsafe { GetConsoleMode(h_in, &mut orig_in) } != 0 {
+                    let _ = unsafe { SetConsoleMode(h_in, orig_in & !ENABLE_PROCESSED_INPUT) };
+                }
                 let _ = unsafe {
                     SetConsoleMode(h_out, orig_out | ENABLE_VIRTUAL_TERMINAL_PROCESSING)
                 };
@@ -218,6 +227,8 @@ mod win_term {
                 false
             };
             Self {
+                h_in,
+                orig_in,
                 h_out,
                 orig_out,
                 active,
@@ -230,6 +241,9 @@ mod win_term {
             if self.active {
                 let _ = io::stdout().write_all(b"\x1b[?25h\x1b[?1049l");
                 let _ = io::stdout().flush();
+                if !self.h_in.is_null() {
+                    let _ = unsafe { SetConsoleMode(self.h_in, self.orig_in) };
+                }
                 let _ = unsafe { SetConsoleMode(self.h_out, self.orig_out) };
             }
         }
@@ -247,7 +261,11 @@ mod win_term {
         }
     }
 
-    pub fn poll_key() -> Option<u8> {
+    pub fn poll_key() -> Option<super::TuiKey> {
+        const VK_PRIOR: u16 = 0x21;
+        const VK_NEXT: u16 = 0x22;
+        const VK_UP: u16 = 0x26;
+        const VK_DOWN: u16 = 0x28;
         let h_in = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
         if h_in.is_null() {
             return None;
@@ -267,8 +285,22 @@ mod win_term {
         let mut read = 0u32;
         if unsafe { PeekConsoleInputW(h_in, &mut rec, 1, &mut read) } != 0 && read > 0 {
             let _ = unsafe { ReadConsoleInputW(h_in, &mut rec, 1, &mut read) };
-            if rec.event_type == KEY_EVENT && rec.key.b_key_down != 0 && rec.key.u_char > 0 {
-                return Some((rec.key.u_char & 0xff) as u8);
+            if rec.event_type == KEY_EVENT && rec.key.b_key_down != 0 {
+                match rec.key.w_virtual_key_code {
+                    VK_UP => return Some(super::TuiKey::Up),
+                    VK_DOWN => return Some(super::TuiKey::Down),
+                    VK_PRIOR => return Some(super::TuiKey::PageUp),
+                    VK_NEXT => return Some(super::TuiKey::PageDown),
+                    _ => {}
+                }
+                if rec.key.u_char > 0 {
+                    let b = (rec.key.u_char & 0xff) as u8;
+                    return Some(if b == 27 {
+                        super::TuiKey::Esc
+                    } else {
+                        super::TuiKey::Char(b)
+                    });
+                }
             }
         }
         None
@@ -338,6 +370,16 @@ fn bar(pct: f64, width: usize) -> String {
 }
 
 pub fn render_snapshot(snap: &DashboardSnapshot, sort: SortBy, color: bool) -> String {
+    render_snapshot_ext(snap, sort, color, false, 0)
+}
+
+pub fn render_snapshot_ext(
+    snap: &DashboardSnapshot,
+    sort: SortBy,
+    color: bool,
+    interactive: bool,
+    proc_scroll: usize,
+) -> String {
     let (cols, rows) = term_size();
     let mut out = String::with_capacity(4096);
     let (b, dim, grn, yel, red, cyn, rst) = if color {
@@ -440,17 +482,26 @@ pub fn render_snapshot(snap: &DashboardSnapshot, sort: SortBy, color: bool) -> S
     }
 
     // Command memory groups summary (HOST | GPU split)
-    let _ = writeln!(
-        out,
-        "\n{b}TOP MEMORY COMMANDS (HOST | GPU){rst}  {dim}C=Compute G=Graphics | sort: [m]em [c]pu [g]pu [p]robe [q]uit{rst}"
-    );
+    let compact = rows <= 26;
+    if interactive {
+        let _ = writeln!(
+            out,
+            "\n{b}TOP MEMORY COMMANDS (HOST | GPU){rst}  {dim}C=Compute G=Graphics | [m]em [c]pu [g]pu [p]robe [r]efresh Up/Dn [q/Esc]uit{rst}"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "\n{b}TOP MEMORY COMMANDS (HOST | GPU){rst}  {dim}C=Compute G=Graphics{rst}"
+        );
+    }
     let _ = writeln!(
         out,
         "{dim}{:<16} {:>3}  {:>7} {:>5} | {:>12}  {:>6}  {}{rst}",
         "COMMAND", "CNT", "HOST", "MEM%", "GPU (TYPE)", "CPU%", "SAMPLE"
     );
     let max_sample = cols.saturating_sub(62).max(16);
-    for g in l.command_groups.iter().take(8) {
+    let grp_limit = if compact { 4 } else { 8 };
+    for g in l.command_groups.iter().take(grp_limit) {
         let sample: String = g.sample_cmd.chars().take(max_sample).collect();
         let gpu_col = if g.gpu_mem_mib > 0 {
             let kind = if g.gpu_kind.is_empty() {
@@ -499,9 +550,13 @@ pub fn render_snapshot(snap: &DashboardSnapshot, sort: SortBy, color: bool) -> S
         "{dim}{:>7} {:<10} {:>7} {:>5} | {:>10} {:>6}  {}{rst}",
         "PID", "USER", "HOST", "MEM%", "GPU(TYPE)", "CPU%", "COMMAND"
     );
-    let proc_rows = rows.saturating_sub(22 + snap.gpus.len() + snap.nodes.len().min(5)).max(6).min(18);
+    let ssh_cap = if compact { 3 } else { 8 };
+    let reserved = 14 + grp_limit + snap.gpus.len() + if snap.nodes.is_empty() { 0 } else { 3 + snap.nodes.len().min(ssh_cap) };
+    let proc_rows = rows.saturating_sub(reserved).max(4).min(20);
+    let max_scroll = procs.len().saturating_sub(proc_rows);
+    let scroll = proc_scroll.min(max_scroll);
     let max_cmd = cols.saturating_sub(58).max(16);
-    for p in procs.iter().take(proc_rows) {
+    for p in procs.iter().skip(scroll).take(proc_rows) {
         let cmd: String = p.cmdline.chars().take(max_cmd).collect();
         let gpu_col = if p.gpu_mem_mib > 0 {
             if p.gpu_kind.is_empty() {
@@ -532,7 +587,7 @@ pub fn render_snapshot(snap: &DashboardSnapshot, sort: SortBy, color: bool) -> S
             "{dim}{:<18} {:<8} {:>4} {:>6} {:>13} {:>16}{rst}",
             "ALIAS", "STATUS", "SESS", "CPU%", "MEM", "GPU"
         );
-        for n in snap.nodes.iter().take(8) {
+        for n in snap.nodes.iter().take(ssh_cap) {
             let gpu_summary = if let Some(g) = n.gpus.first() {
                 format!("{}% {}/{}M", g.util_pct, g.mem_used_mib, g.mem_total_mib)
             } else {
@@ -552,6 +607,13 @@ pub fn render_snapshot(snap: &DashboardSnapshot, sort: SortBy, color: bool) -> S
                 n.cpu_pct,
                 mem_summary,
                 gpu_summary
+            );
+        }
+        if snap.nodes.len() > ssh_cap {
+            let _ = writeln!(
+                out,
+                "{dim}  ... +{} more SSH nodes (run `ncue ssh` to list all){rst}",
+                snap.nodes.len() - ssh_cap
             );
         }
     }
@@ -617,7 +679,11 @@ pub fn render_top_cli(snap: &DashboardSnapshot, limit: usize) -> String {
 pub fn render_gpu_cli(snap: &DashboardSnapshot) -> String {
     let mut out = String::with_capacity(2048);
     if snap.gpus.is_empty() {
-        let _ = writeln!(out, "ncue gpu | {}: no NVIDIA GPU detected", snap.local.hostname);
+        let _ = writeln!(
+            out,
+            "ncue gpu | {}: no GPU detected (nvidia-smi / DXGI)",
+            snap.local.hostname
+        );
         return out;
     }
     let _ = writeln!(out, "ncue gpu | {} ({} GPU)", snap.local.hostname, snap.gpus.len());
@@ -862,7 +928,51 @@ pub fn render_ssh_cli(snap: &DashboardSnapshot, target: Option<&str>) -> String 
     out
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TuiKey {
+    Char(u8),
+    Esc,
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    #[cfg(any(unix, test))]
+    Ignored,
+}
+
+#[cfg(any(unix, test))]
+fn parse_tui_key(buf: &[u8]) -> Option<TuiKey> {
+    if buf.is_empty() {
+        return None;
+    }
+    if buf[0] == 0x1b {
+        if buf.len() == 1 {
+            return Some(TuiKey::Esc);
+        }
+        if buf.starts_with(b"\x1b[A") || buf.starts_with(b"\x1bOA") {
+            return Some(TuiKey::Up);
+        }
+        if buf.starts_with(b"\x1b[B") || buf.starts_with(b"\x1bOB") {
+            return Some(TuiKey::Down);
+        }
+        if buf.starts_with(b"\x1b[5~") {
+            return Some(TuiKey::PageUp);
+        }
+        if buf.starts_with(b"\x1b[6~") {
+            return Some(TuiKey::PageDown);
+        }
+        return Some(TuiKey::Ignored);
+    }
+    Some(TuiKey::Char(buf[0]))
+}
+
 pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
+    let guard = RawTermGuard::enter();
+    if !guard.active {
+        eprintln!("ncue tui: requires an interactive terminal (use `ncue once`, `ncue top`, or `ncue json`)");
+        std::process::exit(2);
+    }
+
     let mut proc = ProcCollector::new();
     let mut gpu = GpuCollector::new();
     proc.prime();
@@ -873,14 +983,14 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
     }
     thread::sleep(Duration::from_millis(120));
 
-    let _guard = RawTermGuard::enter();
     let mut sort = SortBy::Mem;
+    let mut proc_scroll: usize = 0;
     #[cfg(unix)]
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut last_draw = Instant::now() - Duration::from_secs(10);
     #[cfg(unix)]
-    let mut key_buf = [0u8; 4];
+    let mut key_buf = [0u8; 8];
 
     loop {
         if last_draw.elapsed() >= Duration::from_millis(interval_ms) {
@@ -895,17 +1005,17 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
                 gpus,
                 nodes: ssh_mgr.snapshot_list(),
             };
-            let frame = render_snapshot(&snap, sort, true);
+            let frame = render_snapshot_ext(&snap, sort, true, true, proc_scroll);
             let _ = write!(stdout, "\x1b[H\x1b[2J{frame}");
             let _ = stdout.flush();
             last_draw = Instant::now();
         }
 
-        let key_opt: Option<u8> = {
+        let key_opt: Option<TuiKey> = {
             #[cfg(unix)]
             {
                 match stdin.read(&mut key_buf) {
-                    Ok(n) if n > 0 => Some(key_buf[0]),
+                    Ok(n) if n > 0 => parse_tui_key(&key_buf[..n]),
                     _ => None,
                 }
             }
@@ -921,28 +1031,65 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
 
         if let Some(k) = key_opt {
             match k {
-                b'q' | b'Q' | 3 | 27 => break,
-                b'm' | b'M' => {
+                TuiKey::Esc | TuiKey::Char(b'q') | TuiKey::Char(b'Q') | TuiKey::Char(3) => break,
+                TuiKey::Up => {
+                    proc_scroll = proc_scroll.saturating_sub(1);
+                    last_draw = Instant::now() - Duration::from_secs(10);
+                }
+                TuiKey::Down => {
+                    proc_scroll = proc_scroll.saturating_add(1);
+                    last_draw = Instant::now() - Duration::from_secs(10);
+                }
+                TuiKey::PageUp => {
+                    proc_scroll = proc_scroll.saturating_sub(8);
+                    last_draw = Instant::now() - Duration::from_secs(10);
+                }
+                TuiKey::PageDown => {
+                    proc_scroll = proc_scroll.saturating_add(8);
+                    last_draw = Instant::now() - Duration::from_secs(10);
+                }
+                TuiKey::Char(b'm') | TuiKey::Char(b'M') => {
                     sort = SortBy::Mem;
+                    proc_scroll = 0;
                     last_draw = Instant::now() - Duration::from_secs(10);
                 }
-                b'c' | b'C' => {
+                TuiKey::Char(b'c') | TuiKey::Char(b'C') => {
                     sort = SortBy::Cpu;
+                    proc_scroll = 0;
                     last_draw = Instant::now() - Duration::from_secs(10);
                 }
-                b'g' | b'G' => {
+                TuiKey::Char(b'g') | TuiKey::Char(b'G') => {
                     sort = SortBy::Gpu;
+                    proc_scroll = 0;
                     last_draw = Instant::now() - Duration::from_secs(10);
                 }
-                b'p' | b'P' => {
+                TuiKey::Char(b'p') | TuiKey::Char(b'P') => {
                     ssh_mgr.probe_all_async();
                     last_draw = Instant::now() - Duration::from_secs(10);
                 }
-                b'r' | b'R' => {
+                TuiKey::Char(b'r') | TuiKey::Char(b'R') => {
                     last_draw = Instant::now() - Duration::from_secs(10);
                 }
-                _ => {}
+                #[cfg(any(unix, test))]
+                TuiKey::Ignored => {}
+                TuiKey::Char(_) => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tui_key_parser_distinguishes_arrows_from_bare_esc() {
+        assert_eq!(parse_tui_key(&[0x1b]), Some(TuiKey::Esc));
+        assert_eq!(parse_tui_key(b"\x1b[A"), Some(TuiKey::Up));
+        assert_eq!(parse_tui_key(b"\x1b[B"), Some(TuiKey::Down));
+        assert_eq!(parse_tui_key(b"\x1b[5~"), Some(TuiKey::PageUp));
+        assert_eq!(parse_tui_key(b"\x1b[6~"), Some(TuiKey::PageDown));
+        assert_eq!(parse_tui_key(b"\x1b[<64;10;10M"), Some(TuiKey::Ignored));
+        assert_eq!(parse_tui_key(b"q"), Some(TuiKey::Char(b'q')));
     }
 }

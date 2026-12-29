@@ -3,13 +3,52 @@ use std::process::{Command, Stdio};
 #[cfg(unix)]
 use std::env;
 
-/// Checks if a graphical desktop display is available.
+/// Checks if a graphical X11 display is actually available for the native X11 GUI.
+/// Never returns `true` for pure Wayland sessions without XWayland (`DISPLAY`).
 #[cfg(unix)]
-pub fn has_display() -> bool {
-    if env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some() {
+pub fn has_x11_display() -> bool {
+    if env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()) {
         return true;
     }
-    if env::var_os("SSH_CONNECTION").is_some() {
+    if env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
+        // Pure Wayland session without XWayland DISPLAY cannot open X11 windows.
+        return false;
+    }
+    if env::var_os("SSH_CONNECTION").is_some() || env::var_os("SSH_TTY").is_some() {
+        return false;
+    }
+    if let Ok(out) = Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    if matches!(k, "DISPLAY" | "XAUTHORITY") && !v.is_empty() {
+                        env::set_var(k, v);
+                    }
+                }
+            }
+        }
+    }
+    env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+}
+
+#[cfg(windows)]
+pub fn has_x11_display() -> bool {
+    true
+}
+
+/// Checks if any graphical desktop display (X11 or Wayland) is available (e.g., for opening a browser).
+#[cfg(unix)]
+pub fn has_display() -> bool {
+    if env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    {
+        return true;
+    }
+    if env::var_os("SSH_CONNECTION").is_some() || env::var_os("SSH_TTY").is_some() {
         return false;
     }
     if let Ok(out) = Command::new("systemctl")
@@ -27,7 +66,8 @@ pub fn has_display() -> bool {
             }
         }
     }
-    env::var_os("DISPLAY").is_some() || env::var_os("WAYLAND_DISPLAY").is_some()
+    env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
 }
 
 #[cfg(windows)]
@@ -35,51 +75,7 @@ pub fn has_display() -> bool {
     true
 }
 
-/// Launches a standalone frameless desktop GUI window (Chrome/Chromium `--app` mode).
-#[cfg(unix)]
-pub fn open_gui_window(url: &str) -> Result<String, String> {
-    if !has_display() {
-        return Err("no DISPLAY/WAYLAND_DISPLAY available".to_string());
-    }
-
-    const APP_BROWSERS: &[&str] = &[
-        "google-chrome",
-        "google-chrome-stable",
-        "chromium",
-        "chromium-browser",
-        "brave-browser",
-        "microsoft-edge",
-    ];
-
-    let app_arg = format!("--app={url}");
-    for &bin in APP_BROWSERS {
-        if command_exists(bin) {
-            let res = Command::new(bin)
-                .args([
-                    &app_arg,
-                    "--window-size=1420,900",
-                    "--class=ncue",
-                    "--new-window",
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
-            if res.is_ok() {
-                return Ok(bin.to_string());
-            }
-        }
-    }
-
-    open_in_browser(url)
-}
-
-#[cfg(windows)]
-pub fn open_gui_window(url: &str) -> Result<String, String> {
-    open_in_browser(url)
-}
-
-/// Opens the URL in the user's normal web browser (`--web` mode).
+/// Opens the URL in the user's normal web browser (`web` mode).
 #[cfg(unix)]
 pub fn open_in_browser(url: &str) -> Result<String, String> {
     if !has_display() {

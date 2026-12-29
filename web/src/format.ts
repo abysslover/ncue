@@ -57,6 +57,7 @@ export function filterAndSortProcs(
     return (
       p.comm.toLowerCase().includes(q) ||
       p.cmdline.toLowerCase().includes(q) ||
+      p.cwd.toLowerCase().includes(q) ||
       p.user.toLowerCase().includes(q) ||
       String(p.pid).includes(q)
     );

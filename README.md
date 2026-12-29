@@ -40,9 +40,47 @@ ncue once | json      # One-shot full terminal or JSON snapshot
 ncue help             # Full CLI options
 ```
 
+## Installation (Prebuilt Releases)
+
+Download `ncue-linux-x86_64` or `ncue-windows-x86_64.exe` plus `SHA256SUMS.txt` from GitHub Releases:
+
+```sh
+# Linux x86_64
+sha256sum -c SHA256SUMS.txt --ignore-missing
+install -m 0755 ncue-linux-x86_64 ~/.local/bin/ncue
+```
+
+```powershell
+# Windows x86_64 (PowerShell)
+Get-FileHash .\ncue-windows-x86_64.exe -Algorithm SHA256
+Copy-Item .\ncue-windows-x86_64.exe "$env:USERPROFILE\bin\ncue.exe"
+```
+
+## Keyboard Shortcuts (Native GUI & Web UI)
+
+| Key | Action |
+|---|---|
+| `/` | Inline search across PID, command, cmdline, and `cwd` |
+| `?` / `h` | Toggle shortcut reference overlay |
+| `1` / `2` | Switch between LOCAL dashboard and SSH overview (GUI) |
+| `m` / `c` / `g` / `p` | Sort by MEM / CPU / GPU / PID (GUI) |
+| `t` / `e` | Toggle TREE vs FLAT / Expand or collapse all |
+| `s` | Discover and re-probe all SSH nodes (GUI) |
+| `Space` | Pause / resume live telemetry |
+| `w` | Open embedded TypeScript Web dashboard (GUI) |
+| `Backspace` | Clear filter/search or return from ProxyJump node (GUI) |
+| `Up` / `Down` / Wheel | Scroll hovered panel (Groups, Slurm Nodes/Jobs, Process Tree, TUI) |
+| `Esc` / `q` | Close help/search modal, or close window / quit TUI |
+
+## SSH & Slurm Notes
+
+- Remote probes run read-only over OpenSSH with `BatchMode=yes` and `ConnectTimeout=2` (configure passwordless SSH keys in `~/.ssh/config`).
+- Wayland-only sessions without XWayland (`DISPLAY` unset) safely guide you to `ncue web` or `ncue tui` instead of spawning a failed X11 process.
+
 ## Build, Cross-Release & Verify
 
 ```sh
+bun run typecheck      # Strict TypeScript type checking
 bun run build          # Bundle & gzip TypeScript web dashboard
 bun run test           # TypeScript unit tests
 cargo test             # Rust unit & integration tests

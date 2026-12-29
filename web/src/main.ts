@@ -64,22 +64,42 @@ function redraw(): void {
 }
 
 async function probeNode(alias: string): Promise<void> {
-  await fetch(`/api/probe?host=${encodeURIComponent(alias)}`, { method: "POST" });
+  try {
+    await fetch(`/api/probe?host=${encodeURIComponent(alias)}`, { method: "POST" });
+  } catch {
+    // ignore transient offline/network errors
+  }
 }
 
 async function probeAll(): Promise<void> {
-  await fetch("/api/probe-all", { method: "POST" });
+  try {
+    await fetch("/api/probe-all", { method: "POST" });
+  } catch {
+    // ignore transient offline/network errors
+  }
+}
+
+function setLiveIndicator(mode: "live" | "paused" | "err"): void {
+  const dot = document.getElementById("liveDot");
+  const txt = document.getElementById("liveStateText");
+  if (dot) dot.className = mode === "live" ? "dot" : `dot ${mode}`;
+  if (txt) {
+    txt.textContent = mode === "live" ? "LIVE" : mode === "paused" ? "PAUSED" : "RECONNECT";
+    txt.className = `badge mono ${mode === "live" ? "ok" : mode === "paused" ? "warn-badge" : "err-badge"}`;
+  }
 }
 
 function connectSse(): void {
-  const dot = document.getElementById("liveDot");
   if (es) es.close();
   es = new EventSource("/events");
   es.onopen = () => {
-    if (dot && !state.paused) dot.className = "dot";
+    if (!state.paused) setLiveIndicator("live");
   };
   es.onmessage = (ev) => {
     if (state.paused) return;
+    // Preserve active text selection so 1s updates never wipe PID/cmd copy drags
+    const sel = window.getSelection?.();
+    if (sel && sel.toString().length > 0) return;
     try {
       latest = JSON.parse(ev.data) as DashboardSnapshot;
       redraw();
@@ -88,7 +108,7 @@ function connectSse(): void {
     }
   };
   es.onerror = () => {
-    if (dot) dot.className = "dot err";
+    setLiveIndicator("err");
   };
 }
 
@@ -263,12 +283,66 @@ function wireEvents(): void {
 
   // Pause / Resume
   const pauseBtn = document.getElementById("pauseBtn");
-  const dot = document.getElementById("liveDot");
   pauseBtn?.addEventListener("click", () => {
     state.paused = !state.paused;
     pauseBtn.textContent = state.paused ? "Resume" : "Pause";
     pauseBtn.classList.toggle("active", state.paused);
-    if (dot) dot.className = state.paused ? "dot paused" : "dot";
+    setLiveIndicator(state.paused ? "paused" : "live");
+  });
+
+  // Help modal toggle
+  const helpModal = document.getElementById("helpModal");
+  const toggleHelp = (force?: boolean) => {
+    if (!helpModal) return;
+    helpModal.hidden = force !== undefined ? !force : !helpModal.hidden;
+  };
+  document.getElementById("helpBtn")?.addEventListener("click", () => toggleHelp());
+  document.getElementById("closeHelpBtn")?.addEventListener("click", () => toggleHelp(false));
+
+  // Keyboard shortcuts & keyboard activation for accessible rows
+  document.addEventListener("keydown", (e) => {
+    const active = document.activeElement as HTMLElement | null;
+    const inInput = active?.tagName === "INPUT" || active?.tagName === "TEXTAREA";
+
+    if (e.key === "Escape") {
+      if (helpModal && !helpModal.hidden) {
+        toggleHelp(false);
+        return;
+      }
+      if (inInput) {
+        active.blur();
+      }
+      if (state.query || state.groupFilter) {
+        state.query = "";
+        state.groupFilter = null;
+        if (searchInput) searchInput.value = "";
+        redraw();
+      }
+      return;
+    }
+
+    if ((e.key === "Enter" || e.key === " ") && !inInput && active?.matches("[data-group], [data-tree-pid], [data-jump-head]")) {
+      e.preventDefault();
+      active.click();
+      return;
+    }
+
+    if (inInput) return;
+
+    if (e.key === "/") {
+      e.preventDefault();
+      searchInput?.focus();
+    } else if (e.key === "?" || e.key === "h") {
+      e.preventDefault();
+      toggleHelp();
+    } else if (e.key === " ") {
+      e.preventDefault();
+      pauseBtn?.click();
+    } else if (e.key === "t") {
+      treeBtn?.click();
+    } else if (e.key === "e") {
+      expBtn?.click();
+    }
   });
 }
 

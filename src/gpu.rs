@@ -1,5 +1,8 @@
 use std::collections::HashMap;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::json::Json;
 use crate::procfs::{load_uid_map, lookup_pid_meta};
@@ -121,41 +124,90 @@ impl GpuInfo {
 /// Queries `nvidia-smi` as a short-lived child instead of `dlopen("libnvidia-ml.so.1")`
 /// in-process because NVML maps `libcuda.so` + ~25 MiB of driver memory into the caller's
 /// address space, which would violate `ncue`'s <= 5 MiB resident RSS budget.
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Output> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout_pipe = child.stdout.take()?;
+    let stdout_handle = thread::Builder::new()
+        .name("ncue-gpu-out".into())
+        .stack_size(128 * 1024)
+        .spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_pipe.read_to_end(&mut buf);
+            buf
+        })
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                return None;
+            }
+        }
+    };
+    let stdout = stdout_handle.join().unwrap_or_default();
+    Some(Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
 pub struct GpuCollector {
-    nvidia_available: bool,
+    nvidia_backoff_until: Option<Instant>,
     uid_map: HashMap<u32, String>,
 }
 
 impl GpuCollector {
     pub fn new() -> Self {
         Self {
-            nvidia_available: true,
+            nvidia_backoff_until: None,
             uid_map: load_uid_map(),
         }
     }
 
     pub fn sample(&mut self) -> (Vec<GpuInfo>, HashMap<u32, GpuPidUsage>) {
-        if self.nvidia_available {
+        let can_try_nvidia = self
+            .nvidia_backoff_until
+            .map(|until| Instant::now() >= until)
+            .unwrap_or(true);
+        if can_try_nvidia {
             let mut cmd = Command::new("nvidia-smi");
             hide_console(&mut cmd);
-            let out = cmd
-                .args([
-                    "--query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,uuid",
-                    "--format=csv,noheader,nounits",
-                ])
-                .output();
+            cmd.args([
+                "--query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed,uuid",
+                "--format=csv,noheader,nounits",
+            ]);
+            let out = run_with_timeout(cmd, Duration::from_secs(2));
 
-            if let Ok(gpu_out) = out {
+            if let Some(gpu_out) = out {
                 if gpu_out.status.success() {
                     let (mut gpus, uuid_to_idx) =
                         parse_gpu_csv(&String::from_utf8_lossy(&gpu_out.stdout));
                     if !gpus.is_empty() {
+                        self.nvidia_backoff_until = None;
                         let mut pid_usage: HashMap<u32, GpuPidUsage> = HashMap::new();
                         let mut pmon_ok = false;
 
                         let mut pmon_cmd = Command::new("nvidia-smi");
                         hide_console(&mut pmon_cmd);
-                        if let Ok(pmon_out) = pmon_cmd.args(["pmon", "-c", "1", "-s", "m"]).output()
+                        pmon_cmd.args(["pmon", "-c", "1", "-s", "m"]);
+                        if let Some(pmon_out) = run_with_timeout(pmon_cmd, Duration::from_secs(2))
                         {
                             if pmon_out.status.success() {
                                 pmon_ok = true;
@@ -184,12 +236,11 @@ impl GpuCollector {
                         if !pmon_ok {
                             let mut apps_cmd = Command::new("nvidia-smi");
                             hide_console(&mut apps_cmd);
-                            if let Ok(apps) = apps_cmd
-                                .args([
-                                    "--query-compute-apps=pid,gpu_uuid,used_memory",
-                                    "--format=csv,noheader,nounits",
-                                ])
-                                .output()
+                            apps_cmd.args([
+                                "--query-compute-apps=pid,gpu_uuid,used_memory",
+                                "--format=csv,noheader,nounits",
+                            ]);
+                            if let Some(apps) = run_with_timeout(apps_cmd, Duration::from_secs(2))
                             {
                                 if apps.status.success() {
                                     for line in String::from_utf8_lossy(&apps.stdout).lines() {
@@ -231,7 +282,8 @@ impl GpuCollector {
                     }
                 }
             }
-            self.nvidia_available = false;
+            // Retry nvidia-smi after 15s cooldown instead of disabling permanently
+            self.nvidia_backoff_until = Some(Instant::now() + Duration::from_secs(15));
         }
 
         #[cfg(windows)]
@@ -315,11 +367,23 @@ fn sample_dxgi_gpus() -> Vec<GpuInfo> {
         d4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
     };
 
+    struct DllGuard(*mut c_void);
+    impl Drop for DllGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = FreeLibrary(self.0);
+                }
+            }
+        }
+    }
+
     unsafe {
         let dll = LoadLibraryA(b"dxgi.dll\0".as_ptr());
         if dll.is_null() {
             return Vec::new();
         }
+        let _dll_guard = DllGuard(dll);
         let proc = GetProcAddress(dll, b"CreateDXGIFactory1\0".as_ptr());
         if proc.is_null() {
             return Vec::new();
@@ -409,7 +473,6 @@ fn sample_dxgi_gpus() -> Vec<GpuInfo> {
             idx += 1;
         }
         f_release(factory);
-        FreeLibrary(dll);
         gpus
     }
 }

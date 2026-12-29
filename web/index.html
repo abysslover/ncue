@@ -9,8 +9,9 @@
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="dot" id="liveDot"></span>
+      <span class="dot" id="liveDot" aria-hidden="true"></span>
       <h1>ncue</h1>
+      <span class="badge ok mono" id="liveStateText" role="status">LIVE</span>
       <span class="badge" id="hostBadge">--</span>
       <span class="badge muted" id="uptimeBadge">up --</span>
       <span class="badge ok" id="selfRssBadge" title="Live RSS of the ncue Rust process">ncue --</span>
@@ -24,6 +25,7 @@
       </div>
       <button id="probeAllBtn" class="btn">Probe SSH</button>
       <button id="pauseBtn" class="btn">Pause</button>
+      <button id="helpBtn" class="btn" title="Keyboard shortcuts (?)">?</button>
     </div>
   </header>
 
@@ -121,6 +123,22 @@
 
   <main id="clusterView" class="layout" hidden></main>
   <div id="hoverTip" class="hover-tip" hidden></div>
+  <div id="helpModal" class="help-modal" role="dialog" aria-label="Keyboard shortcuts" hidden>
+    <div class="help-card">
+      <div class="panel-head">
+        <span>Keyboard Shortcuts &amp; Tips</span>
+        <button id="closeHelpBtn" class="btn small">Close</button>
+      </div>
+      <ul class="help-list mono">
+        <li><strong>/</strong> Focus process/cwd search box</li>
+        <li><strong>Space</strong> Pause or resume live SSE stream</li>
+        <li><strong>t / e</strong> Toggle Tree vs Flat / Expand or Collapse all</li>
+        <li><strong>Esc</strong> Close help modal or clear search/group filter</li>
+        <li><strong>? / h</strong> Toggle this shortcut reference</li>
+        <li><strong>Click</strong> Command group = filter | Slurm node/job = ProxyJump</li>
+      </ul>
+    </div>
+  </div>
 
   <script type="module" src="/app.js"></script>
 </body>

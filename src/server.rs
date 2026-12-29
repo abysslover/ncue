@@ -19,10 +19,13 @@ pub struct ServerState {
     pub version: AtomicU64,
     pub interval_ms: AtomicU64,
     pub active_sse: AtomicUsize,
+    pub active_conns: AtomicUsize,
     pub ever_connected: AtomicBool,
     pub shutdown: AtomicBool,
     pub ssh: Arc<SshManager>,
 }
+
+const MAX_ACTIVE_CONNS: usize = 64;
 
 pub struct ServerHandle {
     pub addr: String,
@@ -72,6 +75,7 @@ pub fn start_server(
         version: AtomicU64::new(1),
         interval_ms: AtomicU64::new(interval_ms.clamp(250, 10_000)),
         active_sse: AtomicUsize::new(0),
+        active_conns: AtomicUsize::new(0),
         ever_connected: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
         ssh: Arc::clone(&ssh_mgr),
@@ -141,13 +145,31 @@ pub fn start_server(
         .spawn(move || {
             while !accept_state.shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
+                    Ok((mut stream, _)) => {
                         let _ = stream.set_nonblocking(false);
+                        let prev = accept_state.active_conns.fetch_add(1, Ordering::AcqRel);
+                        if prev >= MAX_ACTIVE_CONNS {
+                            accept_state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                            send_json(
+                                &mut stream,
+                                "503 Service Unavailable",
+                                "{\"error\":\"too many connections\"}",
+                            );
+                            continue;
+                        }
                         let st = Arc::clone(&accept_state);
-                        let _ = thread::Builder::new()
+                        if thread::Builder::new()
                             .name("ncue-conn".into())
                             .stack_size(256 * 1024)
-                            .spawn(move || handle_client(stream, st));
+                            .spawn(move || {
+                                handle_client(stream, Arc::clone(&st));
+                                st.active_conns.fetch_sub(1, Ordering::AcqRel);
+                            })
+                            .is_err()
+                        {
+                            accept_state.active_conns.fetch_sub(1, Ordering::AcqRel);
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(25));
@@ -172,8 +194,33 @@ pub fn start_server(
     })
 }
 
+fn is_same_origin_post(origin: Option<&str>, sec_fetch_site: Option<&str>, host: Option<&str>) -> bool {
+    if let Some(site) = sec_fetch_site {
+        if site.eq_ignore_ascii_case("cross-site") {
+            return false;
+        }
+    }
+    if let Some(orig) = origin {
+        let stripped = orig
+            .strip_prefix("http://")
+            .or_else(|| orig.strip_prefix("https://"))
+            .unwrap_or(orig)
+            .trim_end_matches('/');
+        if let Some(h) = host {
+            if !stripped.eq_ignore_ascii_case(h.trim()) {
+                return false;
+            }
+        } else if !stripped.starts_with("127.0.0.1") && !stripped.starts_with("localhost") {
+            return false;
+        }
+    }
+    true
+}
+
 fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -183,12 +230,28 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
         return;
     }
-    // Drain headers
+    let mut host_hdr: Option<String> = None;
+    let mut origin_hdr: Option<String> = None;
+    let mut fetch_site_hdr: Option<String> = None;
     let mut hdr = String::new();
     for _ in 0..64 {
+        if Instant::now() >= deadline {
+            return;
+        }
         hdr.clear();
         if reader.read_line(&mut hdr).unwrap_or(0) == 0 || hdr == "\r\n" || hdr == "\n" {
             break;
+        }
+        if let Some((k, v)) = hdr.split_once(':') {
+            let kl = k.trim();
+            let val = v.trim();
+            if kl.eq_ignore_ascii_case("host") {
+                host_hdr = Some(val.to_string());
+            } else if kl.eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(val.to_string());
+            } else if kl.eq_ignore_ascii_case("sec-fetch-site") {
+                fetch_site_hdr = Some(val.to_string());
+            }
         }
     }
 
@@ -196,6 +259,21 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("/");
     let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+
+    if method == "POST"
+        && !is_same_origin_post(
+            origin_hdr.as_deref(),
+            fetch_site_hdr.as_deref(),
+            host_hdr.as_deref(),
+        )
+    {
+        send_json(
+            &mut stream,
+            "403 Forbidden",
+            "{\"error\":\"cross-origin POST rejected\"}",
+        );
+        return;
+    }
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -228,7 +306,19 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         }
         ("POST", "/api/probe") => {
             if let Some(host) = query_param(query, "host") {
+                if !crate::ssh::is_valid_probe_target(&host) {
+                    send_json(&mut stream, "400 Bad Request", "{\"error\":\"invalid host\"}");
+                    return;
+                }
                 state.ssh.refresh_discovery();
+                if !state.ssh.is_allowed_web_probe(&host) {
+                    send_json(
+                        &mut stream,
+                        "403 Forbidden",
+                        "{\"error\":\"host not in discovered SSH or Slurm nodes\"}",
+                    );
+                    return;
+                }
                 state.ssh.probe_one_async(&host);
                 send_json(&mut stream, "202 Accepted", "{\"ok\":true}");
             } else {

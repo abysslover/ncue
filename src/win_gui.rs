@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::gpu::{GpuCollector, GpuInfo};
 use crate::procfs::{self_rss_kib, LocalSnapshot, ProcCollector};
 use crate::ssh::{first_slurm_node, RemoteNodeSnapshot, SlurmClusterInfo, SshManager};
-use crate::tree::{build_process_tree, TreeSort};
+use crate::tree::{build_process_tree_filtered, process_matches_query, TreeSort};
 use crate::DashboardSnapshot;
 
 type Hwnd = *mut c_void;
@@ -276,6 +276,8 @@ enum HitAction {
     FocusLocal,
     FocusRemote(String),
     FocusJump(String, String),
+    ToggleHelp,
+    StartSearch,
 }
 
 struct HitRect {
@@ -299,17 +301,40 @@ struct HoverZone {
     cmdline: String,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ScrollRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+impl ScrollRect {
+    fn contains(self, px: i32, py: i32) -> bool {
+        self.w > 0 && self.h > 0 && px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
+    }
+}
+
 struct UiState {
     tab: ViewTab,
     active_remote: Option<String>,
     sort: SortBy,
     paused: bool,
     group_filter: Option<String>,
+    search_active: bool,
+    search_query: String,
+    show_help: bool,
     tree_mode: bool,
     expand_all: bool,
     expanded_pids: HashSet<u32>,
     proc_scroll: usize,
+    group_scroll: usize,
+    slurm_node_scroll: usize,
+    slurm_job_scroll: usize,
     node_scroll: usize,
+    group_rect: ScrollRect,
+    slurm_node_rect: ScrollRect,
+    slurm_job_rect: ScrollRect,
     mouse_x: i32,
     mouse_y: i32,
     hovered_id: Option<u64>,
@@ -470,15 +495,35 @@ impl Canvas {
     fn panel(&self, x: i32, y: i32, w: i32, h: i32, title: &str, right_label: &str) {
         self.fill(x, y, w, h, PANEL);
         self.stroke(x, y, w, h, BORDER);
-        self.text(x + 12, y + 20, title, MUTED, self.font_bold);
-        if !right_label.is_empty() {
-            let rw = (right_label.len() as i32) * 8;
-            self.text(x + w - rw - 12, y + 20, right_label, MUTED, self.font_reg);
+        let rw = if right_label.is_empty() {
+            0
+        } else {
+            (right_label.len() as i32) * 8 + 16
+        };
+        let title_max = (w - rw - 20).max(24);
+        self.text_trunc(x + 12, y + 20, title, title_max, 8, MUTED, self.font_bold);
+        if !right_label.is_empty() && w > rw + 48 {
+            let rx = x + w - (right_label.len() as i32) * 8 - 12;
+            self.text(rx, y + 20, right_label, MUTED, self.font_reg);
         }
+    }
+
+    fn scrollbar(&self, x: i32, y: i32, h: i32, scroll: usize, visible: usize, total: usize) {
+        if h <= 16 || total <= visible || visible == 0 {
+            return;
+        }
+        self.fill(x, y, 4, h, TRACK);
+        let thumb_h = ((visible as f64 / total as f64) * h as f64)
+            .round()
+            .clamp(14.0, h as f64) as i32;
+        let max_scroll = total.saturating_sub(visible).max(1);
+        let ratio = (scroll.min(max_scroll) as f64) / (max_scroll as f64);
+        let thumb_y = y + ((h - thumb_h) as f64 * ratio).round() as i32;
+        self.fill(x, thumb_y, 4, thumb_h, ACCENT);
     }
 }
 
-pub fn run_native_win_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<(), String> {
+pub fn run_native_win_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) -> Result<(), String> {
     unsafe {
         let _ = SetProcessDPIAware();
     }
@@ -486,7 +531,11 @@ pub fn run_native_win_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
     let mut proc = ProcCollector::new();
     let mut gpu = GpuCollector::new();
     proc.prime();
-    ssh_mgr.probe_all_async();
+    if probe_ssh {
+        ssh_mgr.probe_all_async();
+    } else {
+        ssh_mgr.probe_active_async();
+    }
     thread::sleep(Duration::from_millis(90));
     let (init_gpus, init_gpu_pids) = gpu.sample();
     let init_local = proc.sample(&init_gpu_pids);
@@ -573,11 +622,20 @@ pub fn run_native_win_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
             sort: SortBy::Mem,
             paused: false,
             group_filter: None,
+            search_active: false,
+            search_query: String::new(),
+            show_help: false,
             tree_mode: true,
             expand_all: false,
             expanded_pids: HashSet::new(),
             proc_scroll: 0,
+            group_scroll: 0,
+            slurm_node_scroll: 0,
+            slurm_job_scroll: 0,
             node_scroll: 0,
+            group_rect: ScrollRect::default(),
+            slurm_node_rect: ScrollRect::default(),
+            slurm_job_rect: ScrollRect::default(),
             mouse_x: -1,
             mouse_y: -1,
             hovered_id: None,
@@ -611,6 +669,11 @@ pub fn run_native_win_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
 
     if unsafe { RegisterClassExW(&wc) } == 0 {
         stop_flag.store(true, Ordering::Relaxed);
+        unsafe {
+            DeleteObject(ctx.font_reg);
+            DeleteObject(ctx.font_bold);
+            DeleteObject(ctx.font_big);
+        }
         let _ = sampler_handle.join();
         return Err("RegisterClassExW failed".to_string());
     }
@@ -634,6 +697,11 @@ pub fn run_native_win_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
 
     if hwnd.is_null() {
         stop_flag.store(true, Ordering::Relaxed);
+        unsafe {
+            DeleteObject(ctx.font_reg);
+            DeleteObject(ctx.font_bold);
+            DeleteObject(ctx.font_big);
+        }
         let _ = sampler_handle.join();
         return Err("CreateWindowExW failed".to_string());
     }
@@ -749,15 +817,33 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp >> 16) as u16) as i16;
+            let mx = ctx.ui.mouse_x;
+            let my = ctx.ui.mouse_y;
             if delta > 0 {
                 if ctx.ui.tab == ViewTab::Local {
-                    ctx.ui.proc_scroll = ctx.ui.proc_scroll.saturating_sub(3);
+                    if ctx.ui.group_rect.contains(mx, my) {
+                        ctx.ui.group_scroll = ctx.ui.group_scroll.saturating_sub(2);
+                    } else if ctx.ui.slurm_node_rect.contains(mx, my) {
+                        ctx.ui.slurm_node_scroll = ctx.ui.slurm_node_scroll.saturating_sub(2);
+                    } else if ctx.ui.slurm_job_rect.contains(mx, my) {
+                        ctx.ui.slurm_job_scroll = ctx.ui.slurm_job_scroll.saturating_sub(2);
+                    } else {
+                        ctx.ui.proc_scroll = ctx.ui.proc_scroll.saturating_sub(3);
+                    }
                 } else {
                     ctx.ui.node_scroll = ctx.ui.node_scroll.saturating_sub(2);
                 }
             } else if delta < 0 {
                 if ctx.ui.tab == ViewTab::Local {
-                    ctx.ui.proc_scroll = ctx.ui.proc_scroll.saturating_add(3);
+                    if ctx.ui.group_rect.contains(mx, my) {
+                        ctx.ui.group_scroll = ctx.ui.group_scroll.saturating_add(2);
+                    } else if ctx.ui.slurm_node_rect.contains(mx, my) {
+                        ctx.ui.slurm_node_scroll = ctx.ui.slurm_node_scroll.saturating_add(2);
+                    } else if ctx.ui.slurm_job_rect.contains(mx, my) {
+                        ctx.ui.slurm_job_scroll = ctx.ui.slurm_job_scroll.saturating_add(2);
+                    } else {
+                        ctx.ui.proc_scroll = ctx.ui.proc_scroll.saturating_add(3);
+                    }
                 } else {
                     ctx.ui.node_scroll = ctx.ui.node_scroll.saturating_add(2);
                 }
@@ -768,8 +854,44 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYDOWN => {
             match wp {
                 VK_ESCAPE => {
+                    if ctx.ui.search_active {
+                        ctx.ui.search_active = false;
+                        ctx.ui.search_query.clear();
+                        ctx.ui.proc_scroll = 0;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        return 0;
+                    }
+                    if ctx.ui.show_help {
+                        ctx.ui.show_help = false;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        return 0;
+                    }
                     DestroyWindow(hwnd);
                     return 0;
+                }
+                0x08 => {
+                    // VK_BACK
+                    if ctx.ui.search_active {
+                        ctx.ui.search_query.pop();
+                        ctx.ui.proc_scroll = 0;
+                    } else if ctx.ui.group_filter.take().is_some() || !ctx.ui.search_query.is_empty() {
+                        ctx.ui.search_query.clear();
+                        ctx.ui.proc_scroll = 0;
+                    } else if let Some(cur) = ctx.ui.active_remote.clone() {
+                        if let Some((head, _)) = cur.split_once('/') {
+                            apply_action(ctx, HitAction::FocusRemote(head.to_string()));
+                        } else {
+                            apply_action(ctx, HitAction::FocusLocal);
+                        }
+                    }
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                0x0D => {
+                    // VK_RETURN
+                    if ctx.ui.search_active {
+                        ctx.ui.search_active = false;
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                 }
                 VK_UP => {
                     if ctx.ui.tab == ViewTab::Local {
@@ -801,10 +923,24 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_CHAR => {
             let ch = (wp as u32) as u8 as char;
+            if ctx.ui.search_active {
+                if (0x20..=0x7e).contains(&(ch as u8)) && ctx.ui.search_query.len() < 48 {
+                    ctx.ui.search_query.push(ch);
+                    ctx.ui.proc_scroll = 0;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                }
+                return 0;
+            }
             match ch {
                 'q' | 'Q' => {
                     DestroyWindow(hwnd);
                     return 0;
+                }
+                '?' | 'h' | 'H' => apply_action(ctx, HitAction::ToggleHelp),
+                '/' => {
+                    ctx.ui.show_help = false;
+                    ctx.ui.search_active = true;
+                    ctx.ui.tab = ViewTab::Local;
                 }
                 '1' => apply_action(ctx, HitAction::FocusLocal),
                 '2' => apply_action(ctx, HitAction::Tab(ViewTab::Ssh)),
@@ -845,7 +981,9 @@ unsafe extern "system" fn wnd_proc(
                 hovers: Vec::with_capacity(96),
             };
             render_frame(&mut canvas, w, h, &snap, &mut ctx.ui);
-            if let Some(hid) = ctx.ui.hovered_id {
+            if ctx.ui.show_help {
+                draw_help_overlay(&mut canvas, w, h);
+            } else if let Some(hid) = ctx.ui.hovered_id {
                 if let Some(zone) = canvas.hovers.iter().find(|z| z.id == hid).cloned() {
                     draw_tooltip(&canvas, w, h, &zone, ctx.ui.mouse_x, ctx.ui.mouse_y);
                 }
@@ -931,7 +1069,16 @@ fn apply_action(ctx: &mut AppContext, action: HitAction) {
         }
         HitAction::ClearFilter => {
             ctx.ui.group_filter = None;
+            ctx.ui.search_query.clear();
+            ctx.ui.search_active = false;
             ctx.ui.proc_scroll = 0;
+        }
+        HitAction::ToggleHelp => {
+            ctx.ui.show_help = !ctx.ui.show_help;
+        }
+        HitAction::StartSearch => {
+            ctx.ui.show_help = false;
+            ctx.ui.search_active = !ctx.ui.search_active;
         }
         HitAction::ToggleTreeNode(pid) => {
             if ctx.ui.expand_all {
@@ -1041,21 +1188,13 @@ fn render_frame(c: &mut Canvas, w: i32, h: i32, snap: &DashboardSnapshot, ui: &m
         let l = &snap.local;
         format!("{} ({})  up {}", l.hostname, l.kernel, fmt_uptime(l.uptime_sec))
     };
-    c.text_trunc(
-        76,
-        27,
-        &host_info,
-        w - 600,
-        8,
-        if active_remote_node.is_some() { ACCENT } else { MUTED },
-        if active_remote_node.is_some() { c.font_bold } else { c.font_reg },
-    );
-
     let rss_lbl = format!("ncue {:.2}M", snap.self_rss_kib as f64 / 1024.0);
     let rss_w = (rss_lbl.len() as i32) * 8 + 14;
     let mut rx = w - 12;
 
-    rx -= 58;
+    rx -= 28;
+    c.button(rx, 10, 28, 24, "?", ui.show_help, HitAction::ToggleHelp);
+    rx -= 64;
     c.button(rx, 10, 58, 24, "WEB", false, HitAction::OpenWeb);
     rx -= 72;
     c.button(
@@ -1113,11 +1252,24 @@ fn render_frame(c: &mut Canvas, w: i32, h: i32, snap: &DashboardSnapshot, ui: &m
     );
 
     let pill_x = rx - rss_w - 10;
-    if pill_x > 380 {
+    let host_right_bound = if pill_x > 340 {
         c.fill(pill_x, 11, rss_w, 22, OK_BG);
         c.stroke(pill_x, 11, rss_w, 22, rgb(0x1e4d32));
         c.text(pill_x + 7, 26, &rss_lbl, rgb(0x86efac), c.font_reg);
-    }
+        pill_x - 10
+    } else {
+        rx - 10
+    };
+
+    c.text_trunc(
+        76,
+        27,
+        &host_info,
+        (host_right_bound - 76).max(0),
+        8,
+        if active_remote_node.is_some() { ACCENT } else { MUTED },
+        if active_remote_node.is_some() { c.font_bold } else { c.font_reg },
+    );
 
     match ui.tab {
         ViewTab::Local => {
@@ -1154,22 +1306,33 @@ fn render_host_dashboard(
     let gpu_w = inner_w - mem_w - cpu_w;
 
     // -- MEMORY Card --
+    let remote_online = remote_meta.map(|r| r.status == "online").unwrap_or(true);
     let mx = pad;
     let mem_pct = if l.mem.total_kib > 0 {
         (l.mem.used_kib as f64 / l.mem.total_kib as f64) * 100.0
     } else {
         0.0
     };
-    let avail_lbl = format!("avail {}", fmt_kib(l.mem.available_kib));
-    c.panel(mx, kpi_y, mem_w, kpi_h, "MEMORY (RAM / SWAP)", &avail_lbl);
-    c.text(
-        mx + 12,
-        kpi_y + 54,
-        &format!("{mem_pct:4.1}%"),
-        pct_color(mem_pct),
-        c.font_big,
-    );
-    let abs_lbl = format!("{} / {}", fmt_kib(l.mem.used_kib), fmt_kib(l.mem.total_kib));
+    let avail_lbl = if remote_online {
+        format!("avail {}", fmt_kib(l.mem.available_kib))
+    } else {
+        remote_meta.map(|r| r.status.clone()).unwrap_or_default()
+    };
+    c.panel(mx, kpi_y, mem_w, kpi_h, "MEMORY (RAM / COMMIT)", &avail_lbl);
+    let (mem_big, mem_big_clr) = if remote_online {
+        (format!("{mem_pct:4.1}%"), pct_color(mem_pct))
+    } else {
+        (
+            "  --%".to_string(),
+            remote_meta.map(|r| status_color(&r.status)).unwrap_or(WARN),
+        )
+    };
+    c.text(mx + 12, kpi_y + 54, &mem_big, mem_big_clr, c.font_big);
+    let abs_lbl = if remote_online {
+        format!("{} / {}", fmt_kib(l.mem.used_kib), fmt_kib(l.mem.total_kib))
+    } else {
+        "-- / --".to_string()
+    };
     c.text(
         mx + mem_w - (abs_lbl.len() as i32) * 8 - 12,
         kpi_y + 52,
@@ -1180,22 +1343,24 @@ fn render_host_dashboard(
 
     let bar_w = mem_w - 24;
     c.fill(mx + 12, kpi_y + 66, bar_w, 12, TRACK);
-    let used_px = ((mem_pct.clamp(0.0, 100.0) / 100.0) * bar_w as f64).round() as i32;
-    let cache_pct = if l.mem.total_kib > 0 {
-        ((l.mem.cached_kib + l.mem.buffers_kib) as f64 / l.mem.total_kib as f64) * 100.0
-    } else {
-        0.0
-    };
-    let cache_px = ((cache_pct.clamp(0.0, 100.0) / 100.0) * bar_w as f64)
-        .round()
-        .min((bar_w - used_px).max(0) as f64) as i32;
-    c.fill(mx + 12, kpi_y + 66, used_px, 12, pct_color(mem_pct));
-    if cache_px > 0 {
-        c.fill(mx + 12 + used_px, kpi_y + 66, cache_px, 12, CACHED);
+    if remote_online {
+        let used_px = ((mem_pct.clamp(0.0, 100.0) / 100.0) * bar_w as f64).round() as i32;
+        let cache_pct = if l.mem.total_kib > 0 {
+            ((l.mem.cached_kib + l.mem.buffers_kib) as f64 / l.mem.total_kib as f64) * 100.0
+        } else {
+            0.0
+        };
+        let cache_px = ((cache_pct.clamp(0.0, 100.0) / 100.0) * bar_w as f64)
+            .round()
+            .min((bar_w - used_px).max(0) as f64) as i32;
+        c.fill(mx + 12, kpi_y + 66, used_px, 12, pct_color(mem_pct));
+        if cache_px > 0 {
+            c.fill(mx + 12 + used_px, kpi_y + 66, cache_px, 12, CACHED);
+        }
     }
 
     let swap_lbl = format!(
-        "Page/Swap: {} / {}",
+        "Commit: {} / {}",
         fmt_kib(l.mem.swap_used_kib),
         fmt_kib(l.mem.swap_total_kib)
     );
@@ -1212,16 +1377,26 @@ fn render_host_dashboard(
 
     // -- CPU Card --
     let cx = mx + mem_w + gap;
-    let cores_lbl = format!("{} cores", l.cpu_cores_pct.len());
+    let core_cnt = remote_meta
+        .map(|r| r.cpu_count as usize)
+        .unwrap_or_else(|| l.cpu_cores_pct.len())
+        .max(1);
+    let cores_lbl = format!("{core_cnt} cores");
     c.panel(cx, kpi_y, cpu_w, kpi_h, "CPU (TOP)", &cores_lbl);
-    c.text(
-        cx + 12,
-        kpi_y + 54,
-        &format!("{:4.1}%", l.cpu_total_pct),
-        pct_color(l.cpu_total_pct),
-        c.font_big,
-    );
-    let task_lbl = format!("{} tasks ({} run)", l.proc_total, l.proc_running);
+    let (cpu_big, cpu_big_clr) = if remote_online {
+        (format!("{:4.1}%", l.cpu_total_pct), pct_color(l.cpu_total_pct))
+    } else {
+        (
+            "  --%".to_string(),
+            remote_meta.map(|r| status_color(&r.status)).unwrap_or(WARN),
+        )
+    };
+    c.text(cx + 12, kpi_y + 54, &cpu_big, cpu_big_clr, c.font_big);
+    let task_lbl = if remote_online {
+        format!("{} tasks ({} run)", l.proc_total, l.proc_running)
+    } else {
+        "waiting...".to_string()
+    };
     c.text(
         cx + cpu_w - (task_lbl.len() as i32) * 8 - 12,
         kpi_y + 52,
@@ -1230,23 +1405,46 @@ fn render_host_dashboard(
         c.font_reg,
     );
 
-    let n_cores = l.cpu_cores_pct.len().max(1);
     let chart_x = cx + 12;
     let chart_y = kpi_y + 66;
     let chart_w = cpu_w - 24;
     let chart_h = 54;
     c.fill(chart_x, chart_y, chart_w, chart_h, BG);
     c.stroke(chart_x, chart_y, chart_w, chart_h, rgb(0x1b2432));
-    let slot = ((chart_w - 4) / n_cores as i32).max(3);
-    let bw = (slot - 2).max(2);
-    for (i, &pct) in l.cpu_cores_pct.iter().enumerate() {
-        let bx = chart_x + 2 + (i as i32) * slot;
-        if bx + bw > chart_x + chart_w - 2 {
-            break;
+    if !l.cpu_cores_pct.is_empty() {
+        let n_cores = l.cpu_cores_pct.len().max(1);
+        let slot = ((chart_w - 4) / n_cores as i32).max(3);
+        let bw = (slot - 2).max(2);
+        for (i, &pct) in l.cpu_cores_pct.iter().enumerate() {
+            let bx = chart_x + 2 + (i as i32) * slot;
+            if bx + bw > chart_x + chart_w - 2 {
+                break;
+            }
+            let bh =
+                (((pct.clamp(0.0, 100.0) / 100.0) * (chart_h - 6) as f64).round() as i32).max(2);
+            c.fill(bx, chart_y + chart_h - 3 - bh, bw, bh, pct_color(pct));
         }
-        let bh =
-            (((pct.clamp(0.0, 100.0) / 100.0) * (chart_h - 6) as f64).round() as i32).max(2);
-        c.fill(bx, chart_y + chart_h - 3 - bh, bw, bh, pct_color(pct));
+    } else if remote_online {
+        c.bar(chart_x + 8, chart_y + 14, chart_w - 16, 12, l.cpu_total_pct, pct_color(l.cpu_total_pct));
+        c.text_trunc(
+            chart_x + 8,
+            chart_y + 42,
+            &format!("Remote host total ({core_cnt} vCPU)"),
+            chart_w - 16,
+            8,
+            MUTED,
+            c.font_reg,
+        );
+    } else {
+        c.text_trunc(
+            chart_x + 8,
+            chart_y + 32,
+            "No live telemetry (host offline/probing)",
+            chart_w - 16,
+            8,
+            MUTED,
+            c.font_reg,
+        );
     }
 
     // -- GPU Card --
@@ -1256,7 +1454,12 @@ fn render_host_dashboard(
     } else {
         let used: u64 = gpus.iter().map(|g| g.mem_used_mib).sum();
         let tot: u64 = gpus.iter().map(|g| g.mem_total_mib).sum();
-        format!("{} GPU | {}/{}", gpus.len(), fmt_mib(used), fmt_mib(tot))
+        let extra = if gpus.len() > 8 {
+            format!(" (+{})", gpus.len() - 8)
+        } else {
+            String::new()
+        };
+        format!("{} GPU{} | {}/{}", gpus.len(), extra, fmt_mib(used), fmt_mib(tot))
     };
     let gpu_title = if remote_meta.and_then(|rn| rn.slurm.as_ref()).is_some() && !gpus.is_empty() {
         "SLURM GPU (LIVE)"
@@ -1266,14 +1469,14 @@ fn render_host_dashboard(
     c.panel(gx, kpi_y, gpu_w, kpi_h, gpu_title, &gpu_hdr);
     if gpus.is_empty() {
         if let Some(rn) = remote_meta {
-            if let Some(ref err) = rn.error {
+            if rn.status != "online" {
                 c.text_trunc(
                     gx + 12,
                     kpi_y + 58,
-                    &format!("SSH err: {err}"),
+                    &format!("Host is {}", rn.status),
                     gpu_w - 24,
                     8,
-                    rgb(0xfca5a5),
+                    status_color(&rn.status),
                     c.font_reg,
                 );
             } else {
@@ -1283,32 +1486,25 @@ fn render_host_dashboard(
             c.text(gx + 12, kpi_y + 58, "No GPU detected", MUTED, c.font_reg);
         }
     } else if gpus.len() <= 2 {
-        let mut gy = kpi_y + 38;
+        let compact_two = gpus.len() == 2;
+        let mut gy = kpi_y + 37;
         for g in gpus {
             let vram_pct = if g.mem_total_mib > 0 {
                 (g.mem_used_mib as f64 / g.mem_total_mib as f64) * 100.0
             } else {
                 0.0
             };
-            let title = format!("GPU{} {}", g.index, g.name);
-            c.text_trunc(gx + 12, gy, &title, gpu_w - 190, 8, TEXT, c.font_bold);
             let right = if g.temp_c > 0 || g.power_limit_w > 0.0 {
-                format!(
-                    "{}%  {}C  {:.0}/{:.0}W",
-                    g.util_pct, g.temp_c, g.power_w, g.power_limit_w
-                )
+                format!("{}% {}C {:.0}/{:.0}W", g.util_pct, g.temp_c, g.power_w, g.power_limit_w)
             } else {
                 format!("VRAM {:.0}%", vram_pct)
             };
-            c.text(
-                gx + gpu_w - (right.len() as i32) * 8 - 12,
-                gy,
-                &right,
-                GPU_TEXT,
-                c.font_bold,
-            );
+            let rw = (right.len() as i32) * 8;
+            let title = format!("GPU{} {}", g.index, g.name);
+            c.text_trunc(gx + 12, gy, &title, (gpu_w - rw - 28).max(32), 8, TEXT, c.font_bold);
+            c.text(gx + gpu_w - rw - 12, gy, &right, GPU_TEXT, c.font_bold);
 
-            c.bar(gx + 12, gy + 8, gpu_w - 24, 10, vram_pct, GPU_CLR);
+            c.bar(gx + 12, gy + 5, gpu_w - 24, if compact_two { 7 } else { 10 }, vram_pct, GPU_CLR);
             let vram_lbl = format!(
                 "VRAM {}/{} MiB ({:.0}%){}",
                 g.mem_used_mib,
@@ -1316,7 +1512,7 @@ fn render_host_dashboard(
                 vram_pct,
                 g.fan_pct.map(|f| format!("  FAN {f}%")).unwrap_or_default()
             );
-            c.text(gx + 12, gy + 32, &vram_lbl, MUTED, c.font_reg);
+            c.text_trunc(gx + 12, gy + if compact_two { 24 } else { 31 }, &vram_lbl, gpu_w - 24, 8, MUTED, c.font_reg);
 
             if !g.processes.is_empty() {
                 let mut plist = String::new();
@@ -1326,9 +1522,9 @@ fn render_host_dashboard(
                     }
                     plist.push_str(&format!("{}:{}({}M)", p.pid, p.comm, p.mem_mib));
                 }
-                c.text_trunc(gx + 12, gy + 49, &plist, gpu_w - 24, 8, GPU_TEXT, c.font_reg);
+                c.text_trunc(gx + 12, gy + if compact_two { 38 } else { 48 }, &plist, gpu_w - 24, 8, GPU_TEXT, c.font_reg);
             }
-            gy += 58;
+            gy += if compact_two { 46 } else { 58 };
         }
     } else {
         let cols = 2;
@@ -1365,26 +1561,64 @@ fn render_host_dashboard(
         }
     }
 
-    // 1.5) Optional Slurm Cluster Section
+    // 1.4) Optional Status / Error Banner for offline or probing remote nodes
     let footer_h = 46;
+    let mut next_y = kpi_y + kpi_h + gap;
+    if let Some(rn) = remote_meta {
+        if rn.status != "online" {
+            let bh = 28;
+            let (bg_c, brd_c, txt_c, msg) = if rn.status == "probing" {
+                (
+                    ACCENT_BG,
+                    ACCENT,
+                    TEXT,
+                    format!("Probing SSH host `{}`... (auto-refreshing)", rn.alias),
+                )
+            } else {
+                (
+                    rgb(0x2c1215),
+                    HOT,
+                    rgb(0xfecaca),
+                    format!(
+                        "SSH offline ({}) : {}  |  Check ssh key / BatchMode=yes or press RE-PROBE",
+                        rn.alias,
+                        rn.error.as_deref().unwrap_or("unreachable")
+                    ),
+                )
+            };
+            c.fill(pad, next_y, w - pad * 2, bh, bg_c);
+            c.stroke(pad, next_y, w - pad * 2, bh, brd_c);
+            c.text_trunc(pad + 12, next_y + 18, &msg, w - pad * 2 - 24, 8, txt_c, c.font_bold);
+            next_y += bh + gap;
+        }
+    }
+
+    // 1.5) Optional Slurm Cluster Section
+    ui.slurm_node_rect = ScrollRect::default();
+    ui.slurm_job_rect = ScrollRect::default();
     let split_y = if let Some((rn, slurm)) =
         remote_meta.and_then(|rn| rn.slurm.as_ref().map(|s| (rn, s)))
     {
-        let slurm_y = kpi_y + kpi_h + gap;
-        let slurm_h = (h / 4).clamp(132, 194);
-        render_slurm_band(c, pad, slurm_y, w - pad * 2, slurm_h, gap, &rn.alias, slurm, ui);
-        slurm_y + slurm_h + gap
+        let avail_for_slurm = h - next_y - footer_h - pad - gap * 2 - 140;
+        if avail_for_slurm >= 88 {
+            let slurm_h = (h / 4).clamp(96, 194).min(avail_for_slurm);
+            render_slurm_band(c, pad, next_y, w - pad * 2, slurm_h, gap, &rn.alias, slurm, ui);
+            next_y + slurm_h + gap
+        } else {
+            next_y
+        }
     } else {
-        kpi_y + kpi_h + gap
+        next_y
     };
 
     // 2) Main Split Area
-    let split_h = (h - split_y - footer_h - pad - gap).max(140);
+    let split_h = (h - split_y - footer_h - pad - gap).max(110);
     let left_w = ((w - pad * 2 - gap) * 35) / 100;
     let right_w = w - pad * 2 - gap - left_w;
 
     // -- Left Panel: TOP MEMORY (HOST | GPU) --
     let lx = pad;
+    ui.group_rect = ScrollRect { x: lx, y: split_y, w: left_w, h: split_h };
     let grp_hint = match &ui.group_filter {
         Some(f) => format!("filter: {f} [click]"),
         None => "C=Comp G=Gfx | click".to_string(),
@@ -1407,16 +1641,22 @@ fn render_host_dashboard(
         .max(1);
     let row_h = 38;
     let max_grp_rows = ((split_h - 36) / row_h).max(1) as usize;
+    let max_grp_scroll = l.command_groups.len().saturating_sub(max_grp_rows);
+    if ui.group_scroll > max_grp_scroll {
+        ui.group_scroll = max_grp_scroll;
+    }
     let mut ry = split_y + 30;
-    for g in l.command_groups.iter().take(max_grp_rows) {
+    for g in l.command_groups.iter().skip(ui.group_scroll).take(max_grp_rows) {
         let is_sel = ui.group_filter.as_deref() == Some(g.name.as_str());
-        c.fill(lx + 8, ry, left_w - 16, row_h - 4, if is_sel { ACCENT_BG } else { BG });
+        let g_hov_id = 0x1000_0000_u64 | (g.top_pid as u64);
+        let is_hov = ui.hovered_id == Some(g_hov_id);
+        c.fill(lx + 8, ry, left_w - 20, row_h - 4, if is_sel || is_hov { ACCENT_BG } else { BG });
         c.stroke(
             lx + 8,
             ry,
-            left_w - 16,
+            left_w - 20,
             row_h - 4,
-            if is_sel { ACCENT } else { rgb(0x1b2432) },
+            if is_sel || is_hov { ACCENT } else { rgb(0x1b2432) },
         );
 
         let name_lbl = format!("{} (x{})", g.name, g.count);
@@ -1485,15 +1725,20 @@ fn render_host_dashboard(
         });
         ry += row_h;
     }
+    c.scrollbar(lx + left_w - 8, split_y + 30, split_h - 36, ui.group_scroll, max_grp_rows, l.command_groups.len());
 
     // -- Right Panel: PROCESS TREE or FLAT --
     let rx = lx + left_w + gap;
-    let right_title = if ui.tree_mode {
-        "PROCESS TREE (click [+] to expand)"
+    let right_title = if ui.search_active {
+        format!("SEARCH: /{}|", ui.search_query)
+    } else if !ui.search_query.is_empty() {
+        format!("FILTER: /{}", ui.search_query)
+    } else if ui.tree_mode {
+        "PROCESS TREE ([+] expand)".to_string()
     } else {
-        "PROCESSES (FLAT TOP + GPUSTAT)"
+        "PROCESSES (FLAT)".to_string()
     };
-    c.panel(rx, split_y, right_w, split_h, right_title, "");
+    c.panel(rx, split_y, right_w, split_h, "", "");
 
     let mut bx = rx + right_w - 10;
     for (s, lbl) in [
@@ -1527,10 +1772,21 @@ fn render_host_dashboard(
             HitAction::ToggleExpandAll,
         );
     }
-    if ui.group_filter.is_some() {
+    bx -= 34;
+    c.button(bx, split_y + 5, 28, 20, "/", ui.search_active || !ui.search_query.is_empty(), HitAction::StartSearch);
+    if ui.group_filter.is_some() || !ui.search_query.is_empty() {
         bx -= 58;
         c.button(bx, split_y + 5, 54, 20, "CLEAR", false, HitAction::ClearFilter);
     }
+    c.text_trunc(
+        rx + 12,
+        split_y + 20,
+        &right_title,
+        (bx - (rx + 18)).max(0),
+        8,
+        if ui.search_active || !ui.search_query.is_empty() { ACCENT } else { MUTED },
+        c.font_bold,
+    );
 
     let hdr_y = split_y + 44;
     let p_row_h = 21;
@@ -1543,17 +1799,20 @@ fn render_host_dashboard(
             SortBy::Gpu => TreeSort::Gpu,
             SortBy::Pid => TreeSort::Pid,
         };
-        let tree_rows = build_process_tree(
+        let tree_rows = build_process_tree_filtered(
             &l.processes,
             tsort,
             &ui.expanded_pids,
             ui.expand_all,
             ui.group_filter.as_deref(),
+            &ui.search_query,
         );
-        c.text(
+        c.text_trunc(
             rx + 12,
             hdr_y,
-            "    PID USER       HOST   GPU(TYPE)   CPU% TREE (hover for cwd & cmd)",
+            "    PID USER       HOST   GPU(TYPE)   CPU% TREE (hover: cwd & cmd | / search)",
+            right_w - 24,
+            8,
             MUTED,
             c.font_bold,
         );
@@ -1563,6 +1822,7 @@ fn render_host_dashboard(
         if ui.proc_scroll > max_scroll {
             ui.proc_scroll = max_scroll;
         }
+        c.scrollbar(rx + right_w - 8, hdr_y + 10, split_h - 60, ui.proc_scroll, visible_rows, tree_rows.len());
 
         let mut py = hdr_y + 22;
         for (idx, row) in tree_rows
@@ -1602,12 +1862,17 @@ fn render_host_dashboard(
                 gpu_s,
                 row.display_cpu_pct,
             );
-            let row_clr = if row.display_gpu_mib > 0 {
-                GPU_TEXT
-            } else if row.display_rss_kib >= 1024 * 1024 || row.display_cpu_pct >= 80.0 {
+            let mem_pct_tree = if l.mem.total_kib > 0 {
+                (row.display_rss_kib as f64 / l.mem.total_kib as f64) * 100.0
+            } else {
+                0.0
+            };
+            let row_clr = if mem_pct_tree >= 15.0 || row.display_cpu_pct >= 80.0 {
                 rgb(0xfca5a5)
-            } else if row.display_rss_kib >= 256 * 1024 || row.display_cpu_pct >= 25.0 {
+            } else if mem_pct_tree >= 5.0 || row.display_cpu_pct >= 25.0 {
                 rgb(0xfcd34d)
+            } else if row.display_gpu_mib > 0 {
+                GPU_TEXT
             } else {
                 TEXT
             };
@@ -1690,6 +1955,7 @@ fn render_host_dashboard(
             py += p_row_h;
         }
     } else {
+        let q_lower = ui.search_query.trim().to_ascii_lowercase();
         let mut procs: Vec<_> = l
             .processes
             .iter()
@@ -1698,6 +1964,7 @@ fn render_host_dashboard(
                     .as_deref()
                     .map(|f| p.comm == f)
                     .unwrap_or(true)
+                    && process_matches_query(p, &q_lower)
             })
             .collect();
         match ui.sort {
@@ -1732,6 +1999,7 @@ fn render_host_dashboard(
         if ui.proc_scroll > max_scroll {
             ui.proc_scroll = max_scroll;
         }
+        c.scrollbar(rx + right_w - 8, hdr_y + 10, split_h - 60, ui.proc_scroll, visible_rows, procs.len());
 
         let mut py = hdr_y + 22;
         for (idx, p) in procs.iter().skip(ui.proc_scroll).take(visible_rows).enumerate() {
@@ -1772,12 +2040,12 @@ fn render_host_dashboard(
                 gpu_s,
                 p.threads.min(999)
             );
-            let row_clr = if p.gpu_mem_mib > 0 {
-                GPU_TEXT
-            } else if p.mem_pct >= 10.0 || p.cpu_pct >= 80.0 {
+            let row_clr = if p.mem_pct >= 15.0 || p.cpu_pct >= 80.0 {
                 rgb(0xfca5a5)
-            } else if p.mem_pct >= 4.0 || p.cpu_pct >= 25.0 {
+            } else if p.mem_pct >= 5.0 || p.cpu_pct >= 25.0 {
                 rgb(0xfcd34d)
+            } else if p.gpu_mem_mib > 0 {
+                GPU_TEXT
             } else {
                 TEXT
             };
@@ -1834,9 +2102,18 @@ fn render_host_dashboard(
     nx += local_pill_w + 8;
 
     if nodes.is_empty() {
-        c.text(nx, fy + 28, "no SSH hosts (~/.ssh/config or --nodes)", MUTED, c.font_reg);
+        c.text_trunc(
+            nx,
+            fy + 28,
+            "No SSH hosts - add ~/.ssh/config or run `ncue --nodes user@host`",
+            w - pad - nx - 12,
+            8,
+            MUTED,
+            c.font_reg,
+        );
     } else {
-        for n in nodes {
+        let mut shown = 0usize;
+        for (idx, n) in nodes.iter().enumerate() {
             let dot_clr = status_color(&n.status);
             let is_sel = ui.active_remote.as_deref() == Some(n.alias.as_str());
             let txt = if n.status == "online" {
@@ -1858,7 +2135,9 @@ fn render_host_dashboard(
                 format!("{} ({})", n.alias, n.status)
             };
             let pw = (txt.len() as i32) * 8 + 26;
-            if nx + pw > w - pad - 12 {
+            let remaining_after = nodes.len().saturating_sub(idx + 1);
+            let reserve = if remaining_after > 0 { 88 } else { 12 };
+            if nx + pw > w - pad - reserve {
                 break;
             }
             c.fill(nx, fy + 9, pw, 28, if is_sel { ACCENT_BG } else { PANEL2 });
@@ -1891,6 +2170,13 @@ fn render_host_dashboard(
                 action: HitAction::FocusRemote(n.alias.clone()),
             });
             nx += pw + 8;
+            shown += 1;
+        }
+        if shown < nodes.len() {
+            let more_lbl = format!("+{} SSH", nodes.len() - shown);
+            let mw = (more_lbl.len() as i32) * 8 + 16;
+            let mx_pos = (w - pad - mw - 10).max(nx);
+            c.button(mx_pos, fy + 10, mw, 26, &more_lbl, false, HitAction::Tab(ViewTab::Ssh));
         }
     }
 }
@@ -1918,10 +2204,12 @@ fn render_slurm_band(
     gap: i32,
     head_alias: &str,
     slurm: &SlurmClusterInfo,
-    ui: &UiState,
+    ui: &mut UiState,
 ) {
     let left_w = ((w - gap) * 52) / 100;
     let right_w = w - gap - left_w;
+    ui.slurm_node_rect = ScrollRect { x, y, w: left_w, h };
+    ui.slurm_job_rect = ScrollRect { x: x + left_w + gap, y, w: right_w, h };
 
     let sum_lbl = format!(
         "CPU {}/{} | MEM {:.0}/{:.0}G | GPU {}/{}",
@@ -1933,10 +2221,12 @@ fn render_slurm_band(
         slurm.total_gpus,
     );
     c.panel(x, y, left_w, h, "SLURM NODES (click -> ProxyJump)", &sum_lbl);
-    c.text(
+    c.text_trunc(
         x + 12,
         y + 39,
         "NODE      PART      STATE     CPU       MEM           GPU",
+        left_w - 24,
+        8,
         MUTED,
         c.font_bold,
     );
@@ -1944,8 +2234,13 @@ fn render_slurm_band(
 
     let row_h = 22;
     let max_nodes = ((h - 54) / row_h).max(1) as usize;
+    let max_n_scroll = slurm.nodes.len().saturating_sub(max_nodes);
+    if ui.slurm_node_scroll > max_n_scroll {
+        ui.slurm_node_scroll = max_n_scroll;
+    }
+    c.scrollbar(x + left_w - 8, y + 48, h - 54, ui.slurm_node_scroll, max_nodes, slurm.nodes.len());
     let mut ny = y + 48;
-    for (idx, sn) in slurm.nodes.iter().take(max_nodes).enumerate() {
+    for (idx, sn) in slurm.nodes.iter().skip(ui.slurm_node_scroll).take(max_nodes).enumerate() {
         let hover_id = 0x3000_0000_u64 | (idx as u64);
         let is_hov = ui.hovered_id == Some(hover_id);
         if is_hov || idx % 2 == 1 {
@@ -2058,8 +2353,13 @@ fn render_slurm_band(
 
     let j_row_h = 20;
     let max_jobs = ((h - 54) / j_row_h).max(1) as usize;
+    let max_j_scroll = slurm.jobs.len().saturating_sub(max_jobs);
+    if ui.slurm_job_scroll > max_j_scroll {
+        ui.slurm_job_scroll = max_j_scroll;
+    }
+    c.scrollbar(rx + right_w - 8, y + 48, h - 54, ui.slurm_job_scroll, max_jobs, slurm.jobs.len());
     let mut jy = y + 48;
-    for (idx, job) in slurm.jobs.iter().take(max_jobs).enumerate() {
+    for (idx, job) in slurm.jobs.iter().skip(ui.slurm_job_scroll).take(max_jobs).enumerate() {
         let hover_id = 0x4000_0000_u64 | (idx as u64);
         let is_hov = ui.hovered_id == Some(hover_id);
         if is_hov || idx % 2 == 1 {
@@ -2133,6 +2433,40 @@ fn render_slurm_band(
             },
         });
         jy += j_row_h;
+    }
+}
+
+fn draw_help_overlay(c: &mut Canvas, w: i32, h: i32) {
+    let bw = 540.min(w - 40);
+    let bh = 310.min(h - 40);
+    let bx = (w - bw) / 2;
+    let by = (h - bh) / 2;
+    c.fill(bx, by, bw, bh, rgb(0x0d1520));
+    c.stroke(bx, by, bw, bh, ACCENT);
+    c.text(bx + 16, by + 26, "ncue Keyboard & Mouse Shortcuts", ACCENT, c.font_bold);
+    c.button(bx + bw - 68, by + 8, 56, 22, "CLOSE", false, HitAction::ToggleHelp);
+    c.hline(bx + 12, bx + bw - 12, by + 36, BORDER);
+    let lines = [
+        "/           Inline search (PID / comm / cmdline / cwd)",
+        "1 / 2       Switch between LOCAL dashboard and SSH overview",
+        "m / c / g / p  Sort by MEM / CPU / GPU / PID",
+        "t / e       Toggle TREE vs FLAT / Expand or Collapse all",
+        "s           Discover & re-probe all SSH nodes",
+        "Space       Pause / Resume live sampling",
+        "w           Open embedded TypeScript Web dashboard",
+        "Backspace   Clear filter/search or return from ProxyJump",
+        "Up/Dn/Wheel Scroll hovered panel (Groups / Slurm / Tree)",
+        "? / h       Toggle this shortcut guide",
+        "Esc / q     Close help/search, or quit ncue window",
+        "Click       Command group = filter | Slurm node = ProxyJump",
+    ];
+    let mut ly = by + 58;
+    for line in lines {
+        if ly > by + bh - 14 {
+            break;
+        }
+        c.text_trunc(bx + 16, ly, line, bw - 32, 8, TEXT, c.font_reg);
+        ly += 20;
     }
 }
 

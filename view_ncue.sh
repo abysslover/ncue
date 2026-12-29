@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # ncue (Node + CUE) — ultra-light real-time top + gpustat + SSH multi-node dashboard
-#   ./view_ncue.sh                 Open standalone GUI window (default)
-#   ./view_ncue.sh --web           Serve web dashboard & open in browser (--port N, --no-open)
-#   ./view_ncue.sh --tui           Live terminal top + gpustat + SSH view
-#   ./view_ncue.sh --once          One-shot terminal snapshot
-#   ./view_ncue.sh --json          One-shot JSON snapshot
+#   ./view_ncue.sh                 Open standalone native GUI window (default)
+#   ./view_ncue.sh web             Serve web dashboard & open in browser (--port N, --no-open)
+#   ./view_ncue.sh tui             Live terminal top + gpustat + SSH view
+#   ./view_ncue.sh once            One-shot terminal snapshot
+#   ./view_ncue.sh json            One-shot JSON snapshot
 #   ./view_ncue.sh --probe-ssh     Also probe configured ~/.ssh/config nodes at startup
-#   ./view_ncue.sh --help          Show all CLI flags
+#   ./view_ncue.sh help            Show all CLI flags
 set -euo pipefail
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
-# Recover GUI display variables when invoked from a daemon/session terminal (e.g. Lico)
-if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}${SSH_CONNECTION:-}" ]; then
+# Recover GUI display variables when invoked from a daemon/session terminal
+if [ -z "${DISPLAY:-}${WAYLAND_DISPLAY:-}${SSH_CONNECTION:-}${SSH_TTY:-}" ]; then
     while IFS='=' read -r name value; do
         export "$name=$value"
     done < <(systemctl --user show-environment 2>/dev/null | grep -E '^(DISPLAY|WAYLAND_DISPLAY|XAUTHORITY)=' || true)

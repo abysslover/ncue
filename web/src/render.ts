@@ -65,7 +65,6 @@ export function renderNodeStrip(
 }
 
 export function remoteAsLocal(node: RemoteNodeSnapshot): LocalSnapshot {
-  const cores = Math.max(1, Math.min(64, node.cpu_count || 1));
   return {
     hostname: node.hostname ? `${node.alias} (${node.hostname})` : node.alias,
     kernel: node.kernel || `SSH · ${node.status}${node.latency_ms ? ` · ${node.latency_ms}ms` : ""}`,
@@ -74,7 +73,7 @@ export function remoteAsLocal(node: RemoteNodeSnapshot): LocalSnapshot {
     load_5: node.load_5 ?? node.load_1,
     load_15: node.load_15 ?? node.load_1,
     cpu_total_pct: node.cpu_pct,
-    cpu_cores_pct: Array.from({ length: cores }, () => node.cpu_pct),
+    cpu_cores_pct: [],
     mem: {
       total_kib: node.mem_total_kib,
       used_kib: node.mem_used_kib,
@@ -98,10 +97,12 @@ export function renderLocalDashboard(
 ): void {
   const l = overrideHost ? overrideHost.local : snap.local;
   const gpus = overrideHost ? overrideHost.gpus : snap.gpus;
+  const remoteOnline = overrideHost?.remote ? overrideHost.remote.status === "online" : true;
+  const remoteCores = overrideHost?.remote ? Math.max(1, overrideHost.remote.cpu_count || 1) : l.cpu_cores_pct.length;
 
   // Header badges
   setText("hostBadge", `${l.hostname} · ${l.kernel}`);
-  setText("uptimeBadge", `up ${fmtUptime(l.uptime_sec)}`);
+  setText("uptimeBadge", remoteOnline ? `up ${fmtUptime(l.uptime_sec)}` : `${overrideHost?.remote?.status || "offline"}`);
   setText("selfRssBadge", `ncue ${(snap.self_rss_kib / 1024).toFixed(2)} MiB`);
 
   // Memory KPI
@@ -109,36 +110,47 @@ export function renderLocalDashboard(
   const cachePct = l.mem.total_kib > 0
     ? Math.min(100 - memPct, ((l.mem.cached_kib + l.mem.buffers_kib) / l.mem.total_kib) * 100)
     : 0;
-  setText("memPct", `${memPct.toFixed(1)}%`);
-  setText("memAbs", `${fmtKib(l.mem.used_kib)} / ${fmtKib(l.mem.total_kib)}`);
-  setText("memMeta", `avail ${fmtKib(l.mem.available_kib)}`);
+  setText("memPct", remoteOnline ? `${memPct.toFixed(1)}%` : "--%");
+  setText("memAbs", remoteOnline ? `${fmtKib(l.mem.used_kib)} / ${fmtKib(l.mem.total_kib)}` : "-- / --");
+  setText("memMeta", remoteOnline ? `avail ${fmtKib(l.mem.available_kib)}` : (overrideHost?.remote?.status || "offline"));
   setText("memSwap", `Swap ${fmtKib(l.mem.swap_used_kib)} / ${fmtKib(l.mem.swap_total_kib)}`);
   const topGroup = l.command_groups[0];
   setText("memTopHog", topGroup ? `Top: ${topGroup.name} (${fmtKib(topGroup.rss_kib)})` : "Top: --");
 
   const usedBar = document.getElementById("memUsedBar");
   if (usedBar) {
-    usedBar.style.width = `${Math.min(100, memPct).toFixed(1)}%`;
+    usedBar.style.width = remoteOnline ? `${Math.min(100, memPct).toFixed(1)}%` : "0%";
     const lvl = pctLevel(memPct);
     usedBar.className = `bar-fill used ${lvl === "ok" ? "" : lvl}`;
   }
   const cachedBar = document.getElementById("memCachedBar");
-  if (cachedBar) cachedBar.style.width = `${Math.max(0, cachePct).toFixed(1)}%`;
+  if (cachedBar) cachedBar.style.width = remoteOnline ? `${Math.max(0, cachePct).toFixed(1)}%` : "0%";
 
   // CPU KPI
-  setText("cpuPct", `${l.cpu_total_pct.toFixed(1)}%`);
-  setText("cpuLoad", `load ${l.load_1.toFixed(2)} ${l.load_5.toFixed(2)} ${l.load_15.toFixed(2)}`);
-  setText("cpuTasks", `${l.proc_total} tasks (${l.proc_running} run)`);
+  setText("cpuPct", remoteOnline ? `${l.cpu_total_pct.toFixed(1)}%` : "--%");
+  setText("cpuLoad", remoteOnline ? `load ${l.load_1.toFixed(2)} ${l.load_5.toFixed(2)} ${l.load_15.toFixed(2)}` : "load --");
+  setText("cpuTasks", remoteOnline ? `${l.proc_total} tasks (${l.proc_running} run)` : "waiting...");
   const coreGrid = document.getElementById("coreGrid");
   if (coreGrid) {
-    coreGrid.innerHTML = l.cpu_cores_pct
-      .map((pct, i) => {
-        const h = Math.max(4, Math.min(100, pct));
-        return `<div class="core-cell mono" title="CPU ${i}: ${pct.toFixed(1)}%">` +
-          `<div class="core-fill" style="height:${h}%;background:${heatColor(pct)}"></div>` +
-          `<span>${Math.round(pct)}</span></div>`;
-      })
-      .join("");
+    if (l.cpu_cores_pct.length > 0) {
+      coreGrid.innerHTML = l.cpu_cores_pct
+        .map((pct, i) => {
+          const h = Math.max(4, Math.min(100, pct));
+          return `<div class="core-cell mono" title="CPU ${i}: ${pct.toFixed(1)}%">` +
+            `<div class="core-fill" style="height:${h}%;background:${heatColor(pct)}"></div>` +
+            `<span>${Math.round(pct)}</span></div>`;
+        })
+        .join("");
+    } else if (remoteOnline) {
+      const pct = Math.min(100, Math.max(0, l.cpu_total_pct));
+      coreGrid.innerHTML =
+        `<div class="remote-cpu-wrap">` +
+        `<div class="bar-track"><div class="bar-fill" style="width:${pct.toFixed(1)}%;background:${heatColor(pct)}"></div></div>` +
+        `<div class="muted mono" style="font-size:11px;margin-top:4px">Remote host total (${remoteCores} vCPU)</div>` +
+        `</div>`;
+    } else {
+      coreGrid.innerHTML = `<div class="muted mono" style="font-size:11px">No live telemetry (host ${escHtml(overrideHost?.remote?.status || "offline")})</div>`;
+    }
   }
 
   // GPU KPI
@@ -194,7 +206,7 @@ export function renderLocalDashboard(
         const gpuBadge = g.gpu_mem_mib > 0
           ? `<span class="gpu-val">G:${fmtMib(g.gpu_mem_mib)}${g.gpu_kind ? ` <span class="kind-pill">${escHtml(g.gpu_kind)}${g.gpu_devs ? ` ${escHtml(g.gpu_devs)}` : ""}</span>` : ""}</span>`
           : `<span class="muted">G:-</span>`;
-        return `<div class="group-row ${sel}" data-group="${escHtml(g.name)}" data-tip-title="${escHtml(`${g.name} (×${g.count}, top PID ${g.top_pid})`)}" data-tip-stats="${escHtml(`HOST ${fmtKib(g.rss_kib)} (${g.mem_pct.toFixed(1)}%) | GPU ${g.gpu_mem_mib > 0 ? `${fmtMib(g.gpu_mem_mib)} ${g.gpu_kind}` : "-"} | CPU ${g.cpu_pct.toFixed(1)}%`)}" data-tip-cwd="${escHtml(g.sample_cwd)}" data-tip-cmd="${escHtml(g.sample_cmd)}">` +
+        return `<div class="group-row ${sel}" role="button" tabindex="0" data-group="${escHtml(g.name)}" data-tip-title="${escHtml(`${g.name} (×${g.count}, top PID ${g.top_pid})`)}" data-tip-stats="${escHtml(`HOST ${fmtKib(g.rss_kib)} (${g.mem_pct.toFixed(1)}%) | GPU ${g.gpu_mem_mib > 0 ? `${fmtMib(g.gpu_mem_mib)} ${g.gpu_kind}` : "-"} | CPU ${g.cpu_pct.toFixed(1)}%`)}" data-tip-cwd="${escHtml(g.sample_cwd)}" data-tip-cmd="${escHtml(g.sample_cmd)}">` +
           `<div class="group-top">` +
           `<span class="group-name mono">${escHtml(g.name)} <span class="muted">×${g.count}</span></span>` +
           `<span class="group-meta mono"><strong class="host-val">H:${fmtKib(g.rss_kib)}</strong> <span class="muted">|</span> ${gpuBadge}</span>` +
@@ -242,7 +254,7 @@ export function renderLocalDashboard(
           const cnt = r.hasChildren && !r.isExpanded ? `<span class="tree-cnt">+${r.descendants}</span>` : "";
           const tipTitle = `PID ${p.pid} (PPID ${p.ppid}) · ${p.comm} · ${p.user}`;
           const tipStats = `HOST ${fmtKib(p.rss_kib)} (tree ${fmtKib(r.displayRssKib)}) | GPU ${gpuCell.replace(/<[^>]+>/g, "")} | CPU ${p.cpu_pct.toFixed(1)}%`;
-          return `<tr class="${r.hasChildren ? "tree-row" : ""}" ${r.hasChildren ? `data-tree-pid="${p.pid}"` : ""} data-tip-title="${escHtml(tipTitle)}" data-tip-stats="${escHtml(tipStats)}" data-tip-cwd="${escHtml(p.cwd)}" data-tip-cmd="${escHtml(p.cmdline)}">` +
+          return `<tr class="${r.hasChildren ? "tree-row" : ""}" ${r.hasChildren ? `tabindex="0" aria-expanded="${r.isExpanded}" data-tree-pid="${p.pid}"` : ""} data-tip-title="${escHtml(tipTitle)}" data-tip-stats="${escHtml(tipStats)}" data-tip-cwd="${escHtml(p.cwd)}" data-tip-cmd="${escHtml(p.cmdline)}">` +
             `<td class="num mono muted">${p.pid}</td>` +
             `<td class="mono muted">${escHtml(p.user)}</td>` +
             `<td class="cmd-cell"><div class="cmd-main mono" style="padding-left:${indent}px"><span class="tree-toggle">${glyph}</span>${escHtml(p.comm)}${cnt}</div></td>` +
@@ -398,8 +410,8 @@ export function renderRemoteBanner(container: HTMLElement, node: RemoteNodeSnaps
 }
 
 export function renderClusterView(container: HTMLElement, snap: DashboardSnapshot): void {
-  const localGpu = snap.gpus[0]
-    ? `${snap.gpus[0].util_pct}% · ${snap.gpus[0].mem_used_mib}/${snap.gpus[0].mem_total_mib}M`
+  const localGpu = snap.gpus.length > 0
+    ? `${snap.gpus.length}× ${fmtMib(snap.gpus.reduce((s, g) => s + g.mem_used_mib, 0))}/${fmtMib(snap.gpus.reduce((s, g) => s + g.mem_total_mib, 0))}`
     : "-";
   const localTop = snap.local.command_groups[0]
     ? `${snap.local.command_groups[0].name} (${fmtKib(snap.local.command_groups[0].rss_kib)})`
@@ -420,8 +432,10 @@ export function renderClusterView(container: HTMLElement, snap: DashboardSnapsho
   );
 
   for (const n of snap.nodes) {
-    const gpuStr = n.gpus[0]
-      ? `${n.gpus[0].util_pct}% · ${n.gpus[0].mem_used_mib}/${n.gpus[0].mem_total_mib}M`
+    const gpuStr = n.gpus.length > 0
+      ? `${n.gpus.length}× ${fmtMib(n.gpus.reduce((s, g) => s + g.mem_used_mib, 0))}/${fmtMib(n.gpus.reduce((s, g) => s + g.mem_total_mib, 0))}`
+      : n.slurm
+      ? `SLURM ${n.slurm.nodes.length}N (${n.slurm.running_jobs}R/${n.slurm.pending_jobs}PD)`
       : "-";
     const topStr = n.top_procs[0]
       ? `${n.top_procs[0].comm} (${fmtKib(n.top_procs[0].rss_kib)})`
