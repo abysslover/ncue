@@ -832,8 +832,7 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>) -> Result<
                             ui.proc_scroll = 0;
                         }
                         XK_ESCAPE => {
-                            ui.group_filter = None;
-                            ui.proc_scroll = 0;
+                            running = false;
                         }
                         XK_UP => match ui.tab {
                             ViewTab::Local => ui.proc_scroll = ui.proc_scroll.saturating_sub(1),
@@ -1357,7 +1356,7 @@ fn render_host_dashboard(
     // -- Left Panel: TOP MEMORY COMMANDS (HOST | GPU split) --
     let lx = pad;
     let grp_hint = match &ui.group_filter {
-        Some(f) => format!("filter: {f} [Esc]"),
+        Some(f) => format!("filter: {f} [click]"),
         None => "C=Comp G=Gfx | click".to_string(),
     };
     c.panel(lx, split_y, left_w, split_h, "TOP MEMORY (HOST | GPU)", &grp_hint);

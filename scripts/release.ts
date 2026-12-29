@@ -23,20 +23,32 @@ function sha256(path: string): string {
   return hasher.digest("hex");
 }
 
-function resolveRustToolchain(): { rustupHome: string; cargoHome: string; rustLld: string } {
+function resolveRustToolchain(): {
+  rustupHome: string;
+  cargoHome: string;
+  useNightlyBuildStd: boolean;
+  rustLld: string;
+} {
   const realHome = existsSync("/home/vincent/.rustup") ? "/home/vincent" : process.env.HOME || "";
   const rustupHome = process.env.RUSTUP_HOME || resolve(realHome, ".rustup");
   const cargoHome = process.env.CARGO_HOME || resolve(realHome, ".cargo");
+  const nightlyToolchain = resolve(rustupHome, "toolchains/nightly-x86_64-unknown-linux-gnu");
+  const nightlyStdSrc = resolve(nightlyToolchain, "lib/rustlib/src/rust/library/std");
+  const useNightlyBuildStd =
+    process.env.NCUE_STABLE_ONLY !== "1" && existsSync(nightlyStdSrc);
+  const activeToolchain = useNightlyBuildStd
+    ? nightlyToolchain
+    : resolve(rustupHome, "toolchains/stable-x86_64-unknown-linux-gnu");
   const rustLld = resolve(
-    rustupHome,
-    "toolchains/stable-x86_64-unknown-linux-gnu/lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld",
+    activeToolchain,
+    "lib/rustlib/x86_64-unknown-linux-gnu/bin/rust-lld",
   );
-  return { rustupHome, cargoHome, rustLld };
+  return { rustupHome, cargoHome, useNightlyBuildStd, rustLld };
 }
 
 mkdirSync(distDir, { recursive: true });
 
-const { rustupHome, cargoHome, rustLld } = resolveRustToolchain();
+const { rustupHome, cargoHome, useNightlyBuildStd, rustLld } = resolveRustToolchain();
 const baseEnv = {
   RUSTUP_HOME: rustupHome,
   CARGO_HOME: cargoHome,
@@ -47,41 +59,119 @@ const baseEnv = {
 console.log("==> Building embedded TypeScript web UI");
 run(["bun", "run", "build"], baseEnv);
 
+const linuxTarget = "x86_64-unknown-linux-gnu";
+const winTarget = "x86_64-pc-windows-gnu";
+
+const nightlyCommonFlags = [
+  "-Z",
+  "unstable-options",
+  "-C",
+  "panic=immediate-abort",
+  "-Z",
+  "location-detail=none",
+  "-Z",
+  "fmt-debug=none",
+];
+
 // 2) Build Linux x86_64 release binary
-console.log("==> Building Linux x86_64 release");
-run(["cargo", "build", "--release"], baseEnv);
-const linuxSrc = resolve(root, "target/release/ncue");
+console.log(
+  `==> Building Linux x86_64 release (${useNightlyBuildStd ? "nightly build-std + immediate-abort" : "stable"})`,
+);
+let linuxSrc: string;
+if (useNightlyBuildStd) {
+  const linuxRustflags = [
+    ...nightlyCommonFlags,
+    "-C",
+    "force-unwind-tables=no",
+    "-C",
+    "link-arg=-Wl,--gc-sections,--as-needed",
+  ].join(" ");
+  run(
+    [
+      "cargo",
+      "+nightly",
+      "build",
+      "--release",
+      "--target",
+      linuxTarget,
+      "-Z",
+      "build-std=std,panic_abort",
+      "-Z",
+      "build-std-features=optimize_for_size",
+    ],
+    {
+      ...baseEnv,
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: linuxRustflags,
+    },
+  );
+  linuxSrc = resolve(root, `target/${linuxTarget}/release/ncue`);
+  // Also copy to target/release/ncue so budget.ts and scripts work seamlessly
+  mkdirSync(resolve(root, "target/release"), { recursive: true });
+  copyFileSync(linuxSrc, resolve(root, "target/release/ncue"));
+} else {
+  run(["cargo", "build", "--release"], baseEnv);
+  linuxSrc = resolve(root, "target/release/ncue");
+}
 const linuxDst = resolve(distDir, "ncue-linux-x86_64");
 copyFileSync(linuxSrc, linuxDst);
 
 // 3) Cross-compile Windows x86_64 release binary
-console.log("==> Building Windows x86_64 release");
+console.log(
+  `==> Building Windows x86_64 release (${useNightlyBuildStd ? "nightly build-std + immediate-abort" : "stable"})`,
+);
 const mingwRoot =
   process.env.NCUE_MINGW_SYSROOT || "/home/vincent/.local/share/ncue-mingw-sysroot/root";
+const mingwBin = resolve(mingwRoot, "usr/bin");
 const mingwLib = resolve(mingwRoot, "usr/x86_64-w64-mingw32/lib");
 const gccLib = resolve(mingwRoot, "usr/lib/gcc/x86_64-w64-mingw32/13-win32");
+const winEnv = {
+  ...baseEnv,
+  PATH: existsSync(mingwBin) ? `${mingwBin}:${baseEnv.PATH}` : baseEnv.PATH,
+};
 
-const winTarget = "x86_64-pc-windows-gnu";
-if (existsSync(rustLld) && existsSync(mingwLib) && existsSync(gccLib)) {
-  const rustflags = [
-    "-C",
-    "linker-flavor=ld.lld",
-    `-C`,
-    `linker=${rustLld}`,
-    "-C",
-    "link-self-contained=yes",
-    "-L",
-    `native=${mingwLib}`,
-    "-L",
-    `native=${gccLib}`,
-  ].join(" ");
-  run(["cargo", "build", "--release", "--target", winTarget], {
-    ...baseEnv,
-    CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS: rustflags,
-  });
+const winLinkerFlags =
+  existsSync(rustLld) && existsSync(mingwLib) && existsSync(gccLib)
+    ? [
+        "-C",
+        "linker-flavor=ld.lld",
+        "-C",
+        `linker=${rustLld}`,
+        "-C",
+        "link-self-contained=yes",
+        "-L",
+        `native=${mingwLib}`,
+        "-L",
+        `native=${gccLib}`,
+      ]
+    : [];
+
+if (useNightlyBuildStd) {
+  const winRustflags = [...nightlyCommonFlags, ...winLinkerFlags].join(" ");
+  run(
+    [
+      "cargo",
+      "+nightly",
+      "build",
+      "--release",
+      "--target",
+      winTarget,
+      "-Z",
+      "build-std=std,panic_abort",
+      "-Z",
+      "build-std-features=optimize_for_size",
+    ],
+    {
+      ...winEnv,
+      CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS: winRustflags,
+    },
+  );
 } else {
-  // Fallback to native system mingw-w64 gcc if installed
-  run(["cargo", "build", "--release", "--target", winTarget], baseEnv);
+  run(["cargo", "build", "--release", "--target", winTarget], {
+    ...winEnv,
+    ...(winLinkerFlags.length > 0
+      ? { CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS: winLinkerFlags.join(" ") }
+      : {}),
+  });
 }
 
 const winSrc = resolve(root, `target/${winTarget}/release/ncue.exe`);

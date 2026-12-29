@@ -805,7 +805,7 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
 
         if let Some(k) = key_opt {
             match k {
-                b'q' | b'Q' | 3 => break,
+                b'q' | b'Q' | 3 | 27 => break,
                 b'm' | b'M' => {
                     sort = SortBy::Mem;
                     last_draw = Instant::now() - Duration::from_secs(10);

@@ -16,24 +16,37 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
             artifact: ncue-linux-x86_64
-            bin: target/release/ncue
+            bin: target/x86_64-unknown-linux-gnu/release/ncue
+            extra_flags: "-C force-unwind-tables=no -C link-arg=-Wl,--gc-sections,--as-needed"
           - os: windows-latest
+            target: x86_64-pc-windows-msvc
             artifact: ncue-windows-x86_64.exe
-            bin: target/release/ncue.exe
+            bin: target/x86_64-pc-windows-msvc/release/ncue.exe
+            extra_flags: ""
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
       - name: Build embedded TypeScript web UI
         run: |
           bun run build
           bun run test
-      - name: Test & build Rust release
+      - name: Run Rust unit & integration tests
+        run: cargo test
+      - name: Build ultra-slim release with build-std + immediate-abort
+        shell: bash
+        env:
+          RUSTFLAGS: "-Z unstable-options -C panic=immediate-abort -Z location-detail=none -Z fmt-debug=none ${{ matrix.extra_flags }}"
         run: |
-          cargo test
-          cargo build --release
+          cargo +nightly build --release \
+            --target "${{ matrix.target }}" \
+            -Z build-std=std,panic_abort \
+            -Z build-std-features=optimize_for_size
       - name: Verify <= 1 MiB binary budget
         shell: bash
         run: |

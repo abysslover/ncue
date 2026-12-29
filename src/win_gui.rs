@@ -767,9 +767,8 @@ unsafe extern "system" fn wnd_proc(
         WM_KEYDOWN => {
             match wp {
                 VK_ESCAPE => {
-                    ctx.ui.group_filter = None;
-                    ctx.ui.proc_scroll = 0;
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    DestroyWindow(hwnd);
+                    return 0;
                 }
                 VK_UP => {
                     if ctx.ui.tab == ViewTab::Local {
@@ -1339,7 +1338,7 @@ fn render_host_dashboard(
     // -- Left Panel: TOP MEMORY (HOST | GPU) --
     let lx = pad;
     let grp_hint = match &ui.group_filter {
-        Some(f) => format!("filter: {f} [Esc]"),
+        Some(f) => format!("filter: {f} [click]"),
         None => "C=Comp G=Gfx | click".to_string(),
     };
     c.panel(lx, split_y, left_w, split_h, "TOP MEMORY (HOST | GPU)", &grp_hint);
