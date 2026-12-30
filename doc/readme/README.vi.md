@@ -1,90 +1,59 @@
-# ncue (`Node + CUE`)
+# ncue
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [हिन्दी](README.hi.md) | [Español](README.es.md) | [العربية](README.ar.md) | [Français](README.fr.md) | [Português](README.pt.md) | [Bahasa Indonesia](README.id.md) | [Русский](README.ru.md) | [Deutsch](README.de.md) | [日本語](README.ja.md) | **Tiếng Việt** | [한국어](README.ko.md)
 
-**Bảng điều khiển thời gian thực `top` + `gpustat` + cụm SSH & Slurm trong một tệp nhị phân <= 1 MiB (<= 5 MiB RSS).**
+**Giám sát `top`, `gpustat` và SSH/Slurm trong một tệp thực thi duy nhất <= 1 MiB.** Cửa sổ native, bảng điều khiển web hoặc TUI — dưới 5 MiB RAM.
 
-Chạy `ncue` để mở cửa sổ gốc (X11 thuần trên Linux, Win32 GDI thuần trên Windows — không Electron, không WebView), `ncue web` cho giao diện web TypeScript tích hợp, hoặc `ncue tui` ngay trong terminal. Không phụ thuộc crate Rust ngoài (chỉ `std` + OS FFI).
+![ncue](../assets/ncue-demo.gif)
 
-![Tổng quan ncue](../assets/ncue-demo.gif)
+## Bắt đầu
 
-## Cài đặt
-
-Tải `ncue-linux-x86_64` hoặc `ncue-windows-x86_64.exe` cùng `SHA256SUMS.txt` từ [GitHub Releases](https://github.com/abysslover/ncue/releases):
+Tải `ncue-linux-x86_64` hoặc `ncue-windows-x86_64.exe` từ [Releases](https://github.com/abysslover/ncue/releases), sau đó chạy:
 
 ```sh
-# Linux x86_64
-sha256sum -c SHA256SUMS.txt --ignore-missing
 install -m 0755 ncue-linux-x86_64 ~/.local/bin/ncue
+ncue
 ```
 
-```powershell
-# Windows x86_64 (PowerShell)
-Get-FileHash .\ncue-windows-x86_64.exe -Algorithm SHA256
-Copy-Item .\ncue-windows-x86_64.exe "$env:USERPROFILE\bin\ncue.exe"
-```
+Chạy `ncue` cho cửa sổ desktop, `ncue web` cho giao diện trình duyệt, hoặc `ncue tui` trong terminal.
 
-## Bắt đầu nhanh
+## Xem đồng thời RAM máy chủ và VRAM GPU
+
+Tiến trình được nhóm theo lệnh với thanh chia **HOST | GPU**, nhãn `C`/`G`/`C+G` và cây tiến trình có thể thu gọn.
+
+![RAM máy chủ và VRAM GPU](../assets/ncue-local.png)
+
+## Kiểm tra ổ đĩa ngay trong cùng giao diện
+
+Nhấn `d` để mở tab **Storage (`df`)** cho các điểm gắn kết cục bộ và từ xa, bao gồm `/dev/shm`.
+
+![Tab Storage](../assets/ncue-storage.png)
+
+## Theo dõi máy chủ SSH và cụm Slurm
+
+`ncue` tự động phát hiện máy chủ `~/.ssh/config` ở chế độ chỉ đọc, thêm bảng **SLURM NODES / JOBS** và mở node tính toán qua ProxyJump chỉ với một cú nhấp.
+
+![Giao diện SSH và Slurm](../assets/ncue-slurm.png)
+
+## Dùng từ terminal hoặc script
 
 ```sh
-ncue                  # Mở GUI gốc chạy nền (Linux X11 / Windows Win32)
-ncue web [--port N]   # Bảng điều khiển web TypeScript tích hợp (:8792)
-ncue tui              # Giao diện terminal tương tác (Linux & Windows VT100)
-ncue top              # Top bộ nhớ chia HOST | GPU theo lệnh (C / G / C+G)
-ncue gpu              # Xem GPU kiểu gpustat và tiến trình Compute/Graphics
-ncue ssh [HOST|H/N]   # Xem nút SSH, cụm Slurm hoặc H/N qua ProxyJump
-ncue once | json      # Chụp nhanh một lần ra terminal hoặc JSON
-ncue help             # Toàn bộ lệnh và tùy chọn CLI
+ncue top            # Các lệnh dùng nhiều Host & GPU nhất
+ncue gpu            # Tóm tắt GPU kiểu gpustat
+ncue ssh [HOST|H/N] # Node từ xa, cụm Slurm hoặc ProxyJump
+ncue json           # Ảnh chụp JSON một lần
 ```
 
-## RAM máy chủ + VRAM GPU & Cây tiến trình thu gọn
+## Xem thêm
 
-Nhóm tiến trình theo lệnh với thanh chia **HOST (xanh lơ) | GPU (tím)**, nhãn `C`/`G`/`C+G`, cây tiến trình `[+]`/`[-]` và chú thích khi di chuột (`PID/PPID`, `cwd`, dòng lệnh đầy đủ). Trên Windows tự động chuyển từ `nvidia-smi` sang **DXGI** cho GPU Intel/AMD.
-
-![RAM cục bộ, CPU, GPU và cây tiến trình](../assets/ncue-local.png)
-
-## Thẻ Lưu trữ (`df`) tích hợp
-
-Chuyển giữa **Tree**, **Flat** và **Storage** (`d`) trên cả Native GUI, Web UI và TUI để theo dõi các phân vùng cục bộ và từ xa (gồm `/dev/shm`) kèm lọc nhanh.
-
-![Thẻ Storage df](../assets/ncue-storage.png)
-
-## Đa nút SSH & Tự động hiển thị cụm Slurm
-
-Tự động phát hiện các phiên `ssh` đang chạy và máy chủ trong `~/.ssh/config` (chỉ đọc, `BatchMode=yes`, `ConnectTimeout=2`). Khi phát hiện Slurm (`scontrol` + `squeue`), `ncue` thêm bảng **SLURM NODES** + **SLURM JOBS**, tổng hợp thông số GPU trực tiếp và hỗ trợ truy cập một chạm qua **ProxyJump** (`ssh -J <head> <compute>`).
-
-![Giao diện SSH và cụm Slurm](../assets/ncue-slurm.png)
-
-## Phím tắt (GUI, TUI & Web UI)
-
-| Phím | Tác dụng |
+| Tôi muốn | Đọc |
 |---|---|
-| `/` | Lọc theo PID, lệnh, cmdline, `cwd`, người dùng hoặc điểm gắn kết |
-| `?` / `h` | Bật / tắt bảng phím tắt |
-| `1` / `2` | Chuyển giữa LOCAL và tổng quan SSH (GUI) |
-| `m` / `c` / `g` / `p` | Sắp xếp theo MEM / CPU / GPU / PID |
-| `t` / `e` | Chuyển Tree / Flat hoặc mở / thu gọn tất cả |
-| `d` | Bật / tắt chế độ Storage (`df`) |
-| `s` / `r` | Quét lại các nút SSH (`r` cũng làm mới TUI ngay) |
-| `Space` | Tạm dừng / tiếp tục cập nhật trực tiếp |
-| `w` | Mở bảng điều khiển web tích hợp từ GUI |
-| `Backspace` | Xóa bộ lọc hoặc quay lại từ nút ProxyJump |
-| `Esc` / `q` | Đóng trợ giúp/tìm kiếm hoặc thoát |
+| kiểm tra tải xuống (Linux & Windows) | [Hướng dẫn — Cài đặt](../guide.md#install) |
+| xem mọi lệnh CLI và phím tắt | [Hướng dẫn — Phím tắt](../guide.md#keyboard-shortcuts) |
+| tự biên dịch từ mã nguồn | [Hướng dẫn — Biên dịch](../guide.md#build-from-source) |
+| xử lý lỗi SSH, cổng hoặc Wayland | [Hướng dẫn — Khắc phục sự cố](../guide.md#troubleshooting) |
+| ủng hộ dự án | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-## Biên dịch từ mã nguồn
+Không dùng crate Rust bên ngoài (chỉ `std` + OS FFI; X11 thuần trên Linux, Win32 GDI thuần trên Windows).
 
-Yêu cầu: [Bun](https://bun.sh/) (`>= 1.1`) và **Rust** (`stable` để phát triển/kiểm thử; `nightly` + `rust-src` cho bản phát hành `< 1 MiB` với `-Z build-std`).
-
-```sh
-bun run typecheck
-bun run build
-bun run test
-cargo clippy --all-targets -- -D warnings
-cargo test
-bun run release
-```
-
-## Hỗ trợ & Giấy phép
-
-- **Tài trợ:** [GitHub Sponsors](https://github.com/sponsors/abysslover)
-- **Giấy phép:** [MIT](../../LICENSE)
+[MIT](../../LICENSE).

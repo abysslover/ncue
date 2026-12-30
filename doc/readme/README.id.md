@@ -1,90 +1,59 @@
-# ncue (`Node + CUE`)
+# ncue
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [हिन्दी](README.hi.md) | [Español](README.es.md) | [العربية](README.ar.md) | [Français](README.fr.md) | [Português](README.pt.md) | **Bahasa Indonesia** | [Русский](README.ru.md) | [Deutsch](README.de.md) | [日本語](README.ja.md) | [Tiếng Việt](README.vi.md) | [한국어](README.ko.md)
 
-**Dasbor real-time `top` + `gpustat` + klaster SSH & Slurm dalam satu biner <= 1 MiB (<= 5 MiB RSS).**
+**Pemantauan `top`, `gpustat`, dan SSH/Slurm dalam satu biner <= 1 MiB.** Jendela desktop native, dasbor web, atau TUI — di bawah 5 MiB RAM.
 
-Jalankan `ncue` untuk membuka jendela desktop native (X11 murni di Linux, Win32 GDI murni di Windows — tanpa Electron, tanpa WebView), `ncue web` untuk dasbor web TypeScript bawaan, atau `ncue tui` di terminal. Nol crate Rust eksternal (hanya `std` + OS FFI).
+![ncue](../assets/ncue-demo.gif)
 
-![Ringkasan ncue](../assets/ncue-demo.gif)
+## Mulai
 
-## Instalasi
-
-Unduh `ncue-linux-x86_64` atau `ncue-windows-x86_64.exe` beserta `SHA256SUMS.txt` dari [GitHub Releases](https://github.com/abysslover/ncue/releases):
+Unduh `ncue-linux-x86_64` atau `ncue-windows-x86_64.exe` dari [Releases](https://github.com/abysslover/ncue/releases), lalu jalankan:
 
 ```sh
-# Linux x86_64
-sha256sum -c SHA256SUMS.txt --ignore-missing
 install -m 0755 ncue-linux-x86_64 ~/.local/bin/ncue
+ncue
 ```
 
-```powershell
-# Windows x86_64 (PowerShell)
-Get-FileHash .\ncue-windows-x86_64.exe -Algorithm SHA256
-Copy-Item .\ncue-windows-x86_64.exe "$env:USERPROFILE\bin\ncue.exe"
-```
+Jalankan `ncue` untuk jendela desktop, `ncue web` untuk tampilan browser, atau `ncue tui` di terminal.
 
-## Mulai Cepat
+## Lihat RAM host dan VRAM GPU bersamaan
+
+Proses dikelompokkan per perintah dengan bilah terpisah **HOST | GPU**, lencana `C`/`G`/`C+G`, dan pohon proses yang dapat dilipat.
+
+![RAM host dan VRAM GPU](../assets/ncue-local.png)
+
+## Cek mount penyimpanan tanpa pindah tampilan
+
+Tekan `d` untuk membuka tab **Storage (`df`)** bagi mount lokal maupun remote, termasuk `/dev/shm`.
+
+![Tab Storage](../assets/ncue-storage.png)
+
+## Pantau host SSH dan klaster Slurm
+
+`ncue` menemukan host `~/.ssh/config` secara baca-saja, menambahkan panel **SLURM NODES / JOBS**, dan membuka node komputasi lewat ProxyJump sekali klik.
+
+![Tampilan SSH dan Slurm](../assets/ncue-slurm.png)
+
+## Gunakan dari terminal atau skrip
 
 ```sh
-ncue                  # GUI native di latar belakang (Linux X11 / Windows Win32)
-ncue web [--port N]   # Dasbor web TypeScript bawaan (:8792)
-ncue tui              # Dasbor terminal interaktif (Linux & Windows VT100)
-ncue top              # Daftar perintah teratas memori HOST | GPU (C / G / C+G)
-ncue gpu              # Ringkasan GPU ala gpustat + proses Compute/Graphics
-ncue ssh [HOST|H/N]   # Pantau node SSH, klaster Slurm, atau H/N lewat ProxyJump
-ncue once | json      # Snapshot sekali jalan di terminal atau JSON
-ncue help             # Semua perintah dan opsi CLI
+ncue top            # Perintah teratas Host & GPU
+ncue gpu            # Ringkasan GPU ala gpustat
+ncue ssh [HOST|H/N] # Node remote, klaster Slurm, atau ProxyJump
+ncue json           # Snapshot JSON sekali jalan
 ```
 
-## RAM Host + VRAM GPU & Pohon Proses
+## Selengkapnya
 
-Mengelompokkan proses berdasarkan perintah dengan bilah **HOST (cyan) | GPU (ungu)**, lencana `C`/`G`/`C+G`, pohon proses `[+]`/`[-]`, serta tooltip (`PID/PPID`, `cwd`, perintah lengkap). Di Windows otomatis beralih dari `nvidia-smi` ke **DXGI** untuk GPU Intel/AMD.
-
-![RAM lokal, CPU, GPU, dan pohon proses](../assets/ncue-local.png)
-
-## Tab Penyimpanan (`df`) Bawaan
-
-Berpindah antara **Tree**, **Flat**, dan **Storage** (`d`) di GUI Native, Web UI, dan TUI untuk memantau mount lokal maupun jarak jauh (termasuk `/dev/shm`) dengan pencarian cepat.
-
-![Tab Storage df](../assets/ncue-storage.png)
-
-## Multi-Node SSH & Tampilan Klaster Slurm Otomatis
-
-Menemukan sesi `ssh` aktif dan host `~/.ssh/config` secara otomatis (hanya-baca, `BatchMode=yes`, `ConnectTimeout=2`). Saat Slurm (`scontrol` + `squeue`) terdeteksi, `ncue` menampilkan **SLURM NODES** + **SLURM JOBS**, menggabungkan telemetri GPU, dan mendukung drill-down sekali klik lewat **ProxyJump** (`ssh -J <head> <compute>`).
-
-![Tampilan SSH dan klaster Slurm](../assets/ncue-slurm.png)
-
-## Pintasan Keyboard (GUI, TUI & Web UI)
-
-| Tombol | Aksi |
+| Saya ingin | Baca |
 |---|---|
-| `/` | Filter berdasarkan PID, perintah, cmdline, `cwd`, pengguna, atau mount |
-| `?` / `h` | Tampilkan / sembunyikan bantuan pintasan |
-| `1` / `2` | Beralih antara dasbor LOCAL dan ringkasan SSH (GUI) |
-| `m` / `c` / `g` / `p` | Urutkan berdasarkan MEM / CPU / GPU / PID |
-| `t` / `e` | Ubah Tree / Flat, atau buka / lipat semua |
-| `d` | Beralih ke tampilan Storage (`df`) |
-| `s` / `r` | Pindai ulang node SSH (`r` juga menyegarkan TUI segera) |
-| `Space` | Jeda / lanjutkan pembaruan langsung |
-| `w` | Buka dasbor web bawaan dari GUI |
-| `Backspace` | Hapus filter atau kembali dari node ProxyJump |
-| `Esc` / `q` | Tutup bantuan/pencarian atau keluar |
+| memverifikasi unduhan (Linux & Windows) | [Panduan — Instalasi](../guide.md#install) |
+| melihat semua perintah dan pintasan | [Panduan — Pintasan](../guide.md#keyboard-shortcuts) |
+| membangun dari sumber | [Panduan — Build](../guide.md#build-from-source) |
+| mengatasi masalah SSH, port, atau Wayland | [Panduan — Pemecahan Masalah](../guide.md#troubleshooting) |
+| mendukung proyek ini | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-## Bangun dari Kode Sumber
+Nol crate Rust eksternal (hanya `std` + OS FFI; X11 murni di Linux, Win32 GDI murni di Windows).
 
-Prasyarat: [Bun](https://bun.sh/) (`>= 1.1`) dan **Rust** (`stable` untuk pengembangan/tes; `nightly` + `rust-src` untuk build rilis `< 1 MiB` dengan `-Z build-std`).
-
-```sh
-bun run typecheck
-bun run build
-bun run test
-cargo clippy --all-targets -- -D warnings
-cargo test
-bun run release
-```
-
-## Dukungan & Lisensi
-
-- **Sponsor:** [GitHub Sponsors](https://github.com/sponsors/abysslover)
-- **Lisensi:** [MIT](../../LICENSE)
+[MIT](../../LICENSE).

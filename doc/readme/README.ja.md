@@ -1,90 +1,59 @@
-# ncue (`Node + CUE`)
+# ncue
 
 [English](../../README.md) | [简体中文](README.zh-CN.md) | [हिन्दी](README.hi.md) | [Español](README.es.md) | [العربية](README.ar.md) | [Français](README.fr.md) | [Português](README.pt.md) | [Bahasa Indonesia](README.id.md) | [Русский](README.ru.md) | [Deutsch](README.de.md) | **日本語** | [Tiếng Việt](README.vi.md) | [한국어](README.ko.md)
 
-**1 MiB 以下の単一バイナリ（RSS 5 MiB 以下）で動作するリアルタイム `top` + `gpustat` + SSH / Slurm クラスターダッシュボード。**
+**`top`、`gpustat`、SSH/Slurm 監視を 1 MiB 以下の単一バイナリに。** ネイティブウィンドウ、Web ダッシュボード、TUI のすべてが 5 MiB 未満のメモリで動作します。
 
-`ncue` を実行するとネイティブデスクトップウィンドウ（Linux は純粋 X11、Windows は純粋 Win32 GDI — Electron / WebView 不使用）が開きます。`ncue web` で組み込み TypeScript Web ダッシュボード、`ncue tui` でターミナルダッシュボードも利用できます。外部 Rust クレートはゼロ（`std` + OS FFI のみ）。
+![ncue](../assets/ncue-demo.gif)
 
-![ncue 概要](../assets/ncue-demo.gif)
+## はじめる
 
-## インストール
-
-[GitHub Releases](https://github.com/abysslover/ncue/releases) から `ncue-linux-x86_64` または `ncue-windows-x86_64.exe` と `SHA256SUMS.txt` をダウンロードします。
+[Releases](https://github.com/abysslover/ncue/releases) から `ncue-linux-x86_64` または `ncue-windows-x86_64.exe` を取得して実行します。
 
 ```sh
-# Linux x86_64
-sha256sum -c SHA256SUMS.txt --ignore-missing
 install -m 0755 ncue-linux-x86_64 ~/.local/bin/ncue
+ncue
 ```
 
-```powershell
-# Windows x86_64 (PowerShell)
-Get-FileHash .\ncue-windows-x86_64.exe -Algorithm SHA256
-Copy-Item .\ncue-windows-x86_64.exe "$env:USERPROFILE\bin\ncue.exe"
-```
+デスクトップ画面は `ncue`、ブラウザ画面は `ncue web`、ターミナル画面は `ncue tui` で開きます。
 
-## クイックスタート
+## ホスト RAM と GPU VRAM をまとめて表示
+
+コマンド単位でプロセスを集約し、**HOST | GPU** 分割バー、`C`/`G`/`C+G` バッジ、折りたたみツリーで表示します。
+
+![ホスト RAM と GPU VRAM](../assets/ncue-local.png)
+
+## 画面を切り替えずにストレージを確認
+
+`d` キーで **Storage (`df`)** タブを開き、`/dev/shm` を含むローカル・リモートマウントを一覧できます。
+
+![ストレージタブ](../assets/ncue-storage.png)
+
+## SSH ホストと Slurm クラスタを監視
+
+`~/.ssh/config` のホストを読み取り専用で自動検出し、**SLURM NODES / JOBS** パネルとワンクリック ProxyJump に対応します。
+
+![SSH と Slurm クラスタ表示](../assets/ncue-slurm.png)
+
+## ターミナルやスクリプトから使う
 
 ```sh
-ncue                  # ネイティブ GUI をバックグラウンド起動 (Linux X11 / Windows Win32)
-ncue web [--port N]   # 組み込み TypeScript Web ダッシュボード (:8792)
-ncue tui              # インタラクティブ TUI ダッシュボード (Linux & Windows VT100)
-ncue top              # HOST | GPU 分割メモリ上位コマンド (C / G / C+G)
-ncue gpu              # gpustat 風 GPU + Compute/Graphics プロセス一覧
-ncue ssh [HOST|H/N]   # SSH ノード・Slurm クラスター・ProxyJump (H/N) を確認
-ncue once | json      # ワンショットのターミナル / JSON スナップショット出力
-ncue help             # すべての CLI コマンドとオプション
+ncue top            # Host・GPU 上位コマンド
+ncue gpu            # gpustat 形式の GPU サマリー
+ncue ssh [HOST|H/N] # リモートノード、Slurm、ProxyJump
+ncue json           # ワンショット JSON スナップショット
 ```
 
-## ホスト RAM + GPU VRAM と折りたたみ可能なプロセスツリー
+## 詳細
 
-コマンド別にプロセスを集約し、**HOST（シアン）| GPU（パープル）** の分割バー、`C` / `G` / `C+G` バッジ、`[+]`/`[-]` 折りたたみツリー、`PID/PPID`・`cwd`・フル `cmd` ホバーツールチップを表示します。Windows では `nvidia-smi` がない場合に Intel/AMD GPU 向け **DXGI** へ自動フォールバックします。
-
-![ローカル RAM・CPU・GPU・プロセスツリー](../assets/ncue-local.png)
-
-## 組み込みストレージ（`df`）タブ
-
-ネイティブ GUI・Web UI・TUI のすべてで `d` キーにより **Tree** / **Flat** / **Storage** を切り替え、ローカルおよびリモートマウント（`/dev/shm` を含む）をインライン検索付きで確認できます。
-
-![ストレージ df タブ](../assets/ncue-storage.png)
-
-## SSH マルチノードと Slurm クラスター自動検出
-
-アクティブな `ssh` セッションと `~/.ssh/config` のホストを自動検出します（読み取り専用、`BatchMode=yes`、`ConnectTimeout=2`）。リモートノードを選択するとローカルと同じ完全ダッシュボードを表示し、Slurm（`scontrol` + `squeue`）を検出した場合は **SLURM NODES** + **SLURM JOBS** パネルと GPU ノード集計テレメトリを追加、ワンクリックの **ProxyJump**（`ssh -J <head> <compute>`）ドリルダウンにも対応します。
-
-![SSH および Slurm クラスター画面](../assets/ncue-slurm.png)
-
-## キーボードショートカット (GUI / TUI / Web UI)
-
-| キー | 動作 |
+| やりたいこと | 参照 |
 |---|---|
-| `/` | PID・コマンド・cmdline・`cwd`・ユーザー・マウントで絞り込み |
-| `?` / `h` | ショートカット一覧の表示切り替え |
-| `1` / `2` | LOCAL ダッシュボードと SSH 概要の切り替え (GUI) |
-| `m` / `c` / `g` / `p` | MEM / CPU / GPU / PID で並び替え |
-| `t` / `e` | Tree / Flat 切り替え、全展開 / 全折りたたみ |
-| `d` | Storage（`df`）表示の切り替え |
-| `s` / `r` | SSH ノードを再プローブ（`r` は TUI の即時更新も実行） |
-| `Space` | ライブ更新の一時停止 / 再開 |
-| `w` | GUI から組み込み Web ダッシュボードを開く |
-| `Backspace` | フィルター解除または ProxyJump ノードから戻る |
-| `Esc` / `q` | ヘルプ・検索を閉じる、またはウィンドウ終了 / TUI 終了 |
+| ダウンロード検証（Linux・Windows） | [ガイド — インストール](../guide.md#install) |
+| 全 CLI コマンドとショートカット | [ガイド — ショートカット](../guide.md#keyboard-shortcuts) |
+| ソースからビルドする | [ガイド — ビルド](../guide.md#build-from-source) |
+| SSH・ポート・Wayland のトラブル対応 | [ガイド — トラブルシューティング](../guide.md#troubleshooting) |
+| プロジェクトを支援する | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-## ソースからビルド
+外部 Rust クレートゼロ（`std` + OS FFI のみ、Linux 純粋 X11、Windows 純粋 Win32 GDI）。
 
-必要なツール: 組み込み Web UI バンドル用の [Bun](https://bun.sh/) (`>= 1.1`)、**Rust**（開発・テストは `stable`、`< 1 MiB` `-Z build-std` リリースビルドは `nightly` + `rust-src`）。
-
-```sh
-bun run typecheck
-bun run build          # cargo build の前に Web UI をバンドル
-bun run test
-cargo clippy --all-targets -- -D warnings
-cargo test
-bun run release        # Linux + Windows x86_64 ビルド & <= 1 MiB 検証
-```
-
-## サポート & ライセンス
-
-- **スポンサー:** [GitHub Sponsors](https://github.com/sponsors/abysslover)
-- **ライセンス:** [MIT](../../LICENSE)
+[MIT](../../LICENSE).
