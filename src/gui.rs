@@ -4994,7 +4994,7 @@ pub mod common {
             "d           Storage (df) tab",
             "s           Discover & re-probe all SSH nodes",
             "Space       Pause / Resume live sampling",
-            "w           Open embedded TypeScript Web dashboard",
+            "w           Open pure Rust HTTP/SSE web dashboard",
             "Backspace   Clear filter/search or return from ProxyJump",
             "Up/Dn/Wheel Scroll hovered panel (Groups / Slurm / Tree / Disk)",
             "? / h       Toggle this shortcut guide",

@@ -3,7 +3,7 @@ name = "ncue"
 version = "0.0.5"
 edition = "2021"
 license = "MIT"
-description = "Node + CUE: ultra-lightweight Rust + TypeScript real-time top + gpustat + SSH multi-node dashboard"
+description = "Node + CUE: 100% pure Rust ultra-lightweight top + gpustat + storage + SSH/Slurm dashboard"
 repository = "https://github.com/abysslover/ncue"
 
 [lib]

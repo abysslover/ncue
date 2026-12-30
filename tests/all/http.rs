@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ncue::server::start_server;
+use ncue::server::{start_server, start_server_with_security, ServerSecurity};
 use ncue::ssh::SshManager;
 
 #[test]
@@ -13,19 +13,30 @@ fn http_server_serves_assets_and_enforces_security() {
     let ssh = Arc::new(SshManager::new(None, vec![]));
     let srv = start_server("127.0.0.1", 0, 500, ssh, false).expect("server starts");
 
-    // GET /
+    // GET / (Zero-JS Pure Rust SSR HTML)
     let root = http_get(srv.port, "/");
     assert!(
         root.starts_with("HTTP/1.1 200 OK"),
         "root status: {}",
         &root[..root.len().min(60)]
     );
-    assert!(root.contains("Content-Encoding: gzip"));
+    assert!(root.contains("text/html; charset=utf-8"));
+    assert!(root.contains("Content-Security-Policy: default-src 'none'"));
+    assert!(root.contains("X-Frame-Options: DENY"));
+    assert!(root.contains("X-Content-Type-Options: nosniff"));
+    assert!(root.contains("PURE RUST"));
+    assert!(root.contains("MEMORY (RAM / SWAP)"));
+
+    // GET /?view=storage
+    let stor = http_get(srv.port, "/?view=storage&refresh=0");
+    assert!(stor.starts_with("HTTP/1.1 200 OK"));
+    assert!(stor.contains("STORAGE (DF)"));
 
     // GET /api/health + real self_rss_kib assertion
     let health = http_get(srv.port, "/api/health");
     assert!(health.starts_with("HTTP/1.1 200 OK"));
     assert!(health.contains("\"ok\":true"));
+    assert!(health.contains("\"pure_rust\":true"));
     let health_body = health.split("\r\n\r\n").nth(1).unwrap_or("");
     let rss_kib = extract_u64_field(health_body, "\"self_rss_kib\":").expect("self_rss_kib present");
     assert!(rss_kib > 0, "self_rss_kib should be > 0, got {rss_kib}");
@@ -155,12 +166,14 @@ fn http_server_serves_static_assets_404_and_clamps_config() {
     let css = http_get(srv.port, "/styles.css");
     assert!(css.starts_with("HTTP/1.1 200 OK"), "css: {}", &css[..css.len().min(80)]);
     assert!(css.contains("text/css"));
-    assert!(css.contains("Content-Encoding: gzip"));
 
+    // Zero-JS pure Rust server does not expose /app.js
     let js = http_get(srv.port, "/app.js");
-    assert!(js.starts_with("HTTP/1.1 200 OK"), "js: {}", &js[..js.len().min(80)]);
-    assert!(js.contains("application/javascript"));
-    assert!(js.contains("Content-Encoding: gzip"));
+    assert!(
+        js.starts_with("HTTP/1.1 404 Not Found"),
+        "expected 404 for /app.js, got: {}",
+        &js[..js.len().min(80)]
+    );
 
     let missing = http_get(srv.port, "/does-not-exist");
     assert!(
@@ -217,6 +230,73 @@ fn http_server_enforces_connection_cap_503() {
     );
 
     drop(held);
+    srv.state.shutdown.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn http_server_enforces_token_auth_and_read_only_mode() {
+    let ssh = Arc::new(SshManager::new(None, vec![]));
+    let sec = ServerSecurity::for_bind("127.0.0.1", true, Some("top-secret-42".into()));
+    let srv = start_server_with_security("127.0.0.1", 0, 1000, ssh, false, sec)
+        .expect("secured server starts");
+
+    // 1. Unauthenticated requests rejected with 401 + WWW-Authenticate
+    let no_auth_snap = http_get(srv.port, "/api/snapshot");
+    assert!(
+        no_auth_snap.starts_with("HTTP/1.1 401 Unauthorized"),
+        "expected 401, got: {no_auth_snap}"
+    );
+    assert!(no_auth_snap.contains("WWW-Authenticate: Bearer"));
+
+    let bad_auth = http_raw(
+        srv.port,
+        &format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n",
+            srv.port
+        ),
+    );
+    assert!(bad_auth.starts_with("HTTP/1.1 401 Unauthorized"));
+
+    // 2. Valid Bearer header, X-NCUE-Token header, and ?token query all succeed on GET
+    let ok_bearer = http_raw(
+        srv.port,
+        &format!(
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer top-secret-42\r\nConnection: close\r\n\r\n",
+            srv.port
+        ),
+    );
+    assert!(ok_bearer.starts_with("HTTP/1.1 200 OK"), "ok_bearer: {ok_bearer}");
+    assert!(ok_bearer.contains("\"read_only\":true"));
+    assert!(ok_bearer.contains("\"auth\":true"));
+
+    let ok_x_hdr = http_raw(
+        srv.port,
+        &format!(
+            "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-NCUE-Token: top-secret-42\r\nConnection: close\r\n\r\n",
+            srv.port
+        ),
+    );
+    assert!(ok_x_hdr.starts_with("HTTP/1.1 200 OK"));
+
+    let ok_qs = http_get(srv.port, "/?token=top-secret-42");
+    assert!(ok_qs.starts_with("HTTP/1.1 200 OK"));
+    assert!(ok_qs.contains("READ-ONLY"));
+    assert!(ok_qs.contains("AUTH"));
+
+    // 3. Even authenticated POST is rejected in read-only mode (403)
+    let ro_post = http_post(
+        srv.port,
+        "/api/config?interval=500",
+        &format!(
+            "Authorization: Bearer top-secret-42\r\nOrigin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\n",
+            srv.port
+        ),
+    );
+    assert!(
+        ro_post.starts_with("HTTP/1.1 403 Forbidden") && ro_post.contains("read-only"),
+        "expected read-only 403, got: {ro_post}"
+    );
+
     srv.state.shutdown.store(true, Ordering::Relaxed);
 }
 

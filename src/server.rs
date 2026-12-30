@@ -8,20 +8,68 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::gpu::GpuCollector;
 use crate::procfs::{self_rss_kib, ProcCollector};
 use crate::ssh::SshManager;
+use crate::web_ssr::{render_dashboard_html, PageQuery, STYLES_CSS};
 use crate::DashboardSnapshot;
 
-const INDEX_HTML_GZ: &[u8] = include_bytes!("../web/dist/index.html.gz");
-const STYLES_CSS_GZ: &[u8] = include_bytes!("../web/dist/styles.css.gz");
-const APP_JS_GZ: &[u8] = include_bytes!("../web/dist/app.js.gz");
+const SEC_HEADERS: &str = concat!(
+    "X-Content-Type-Options: nosniff\r\n",
+    "X-Frame-Options: DENY\r\n",
+    "Referrer-Policy: no-referrer\r\n",
+);
+
+const HTML_CSP_HEADER: &str =
+    "Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'\r\n";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerSecurity {
+    pub read_only: bool,
+    pub auto_read_only: bool,
+    pub auth_token: Option<String>,
+}
+
+impl ServerSecurity {
+    /// Resolves effective HTTP server security posture for `bind_host`.
+    ///
+    /// External (non-loopback) binds automatically enforce `read_only = true` unless an
+    /// explicit `--token` / `NCUE_TOKEN` is configured, preventing unauthenticated remote
+    /// callers from triggering SSH probes or altering sampling intervals.
+    pub fn for_bind(bind_host: &str, explicit_read_only: bool, auth_token: Option<String>) -> Self {
+        let token = auth_token.and_then(|t| {
+            let trimmed = t.trim().to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        });
+        let external = !is_loopback_bind(bind_host);
+        let auto_read_only = external && token.is_none() && !explicit_read_only;
+        Self {
+            read_only: explicit_read_only || auto_read_only,
+            auto_read_only,
+            auth_token: token,
+        }
+    }
+}
+
+pub fn is_loopback_bind(bind_host: &str) -> bool {
+    let b = bind_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    b.eq_ignore_ascii_case("localhost") || b == "127.0.0.1" || b == "::1"
+}
 
 pub struct ServerState {
     pub latest_json: Mutex<String>,
+    pub latest_snapshot: Mutex<Arc<DashboardSnapshot>>,
     pub version: AtomicU64,
     pub interval_ms: AtomicU64,
     pub active_sse: AtomicUsize,
     pub active_conns: AtomicUsize,
     pub shutdown: AtomicBool,
     pub bind_host: String,
+    pub security: ServerSecurity,
     pub ssh: Arc<SshManager>,
 }
 
@@ -39,6 +87,25 @@ pub fn start_server(
     interval_ms: u64,
     ssh_mgr: Arc<SshManager>,
     probe_ssh_on_start: bool,
+) -> Result<ServerHandle, String> {
+    let security = ServerSecurity::for_bind(bind_host, false, None);
+    start_server_with_security(
+        bind_host,
+        port,
+        interval_ms,
+        ssh_mgr,
+        probe_ssh_on_start,
+        security,
+    )
+}
+
+pub fn start_server_with_security(
+    bind_host: &str,
+    port: u16,
+    interval_ms: u64,
+    ssh_mgr: Arc<SshManager>,
+    probe_ssh_on_start: bool,
+    security: ServerSecurity,
 ) -> Result<ServerHandle, String> {
     let listener = TcpListener::bind((bind_host, port))
         .map_err(|e| format!("failed to bind {bind_host}:{port}: {e}"))?;
@@ -60,23 +127,25 @@ pub fn start_server(
 
     let (gpus, gpu_pid_mem) = gpu.sample();
     let local = proc.sample(&gpu_pid_mem);
-    let init_snap = DashboardSnapshot {
+    let init_snap = Arc::new(DashboardSnapshot {
         timestamp_ms: now_ms(),
         interval_ms,
         self_rss_kib: self_rss_kib(),
         local,
         gpus,
         nodes: ssh_mgr.snapshot_list(),
-    };
+    });
 
     let state = Arc::new(ServerState {
         latest_json: Mutex::new(init_snap.to_json()),
+        latest_snapshot: Mutex::new(Arc::clone(&init_snap)),
         version: AtomicU64::new(1),
         interval_ms: AtomicU64::new(interval_ms.clamp(250, 10_000)),
         active_sse: AtomicUsize::new(0),
         active_conns: AtomicUsize::new(0),
         shutdown: AtomicBool::new(false),
         bind_host: bind_host.trim().to_ascii_lowercase(),
+        security,
         ssh: Arc::clone(&ssh_mgr),
     });
 
@@ -104,18 +173,22 @@ pub fn start_server(
 
                 let (gpus, gpu_pid_mem) = gpu.sample();
                 let local = proc.sample(&gpu_pid_mem);
-                let snap = DashboardSnapshot {
+                let snap = Arc::new(DashboardSnapshot {
                     timestamp_ms: now_ms(),
                     interval_ms: sleep_ms,
                     self_rss_kib: self_rss_kib(),
                     local,
                     gpus,
                     nodes: sampler_state.ssh.snapshot_list(),
-                };
+                });
                 let json = snap.to_json();
                 {
-                    let mut guard = sampler_state.latest_json.lock().unwrap();
-                    *guard = json;
+                    let mut jguard = sampler_state.latest_json.lock().unwrap();
+                    *jguard = json;
+                }
+                {
+                    let mut sguard = sampler_state.latest_snapshot.lock().unwrap();
+                    *sguard = snap;
                 }
                 sampler_state.version.fetch_add(1, Ordering::Release);
             }
@@ -180,9 +253,63 @@ pub fn start_server(
     })
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn extract_bearer_token(auth_hdr: Option<&str>) -> Option<&str> {
+    let raw = auth_hdr?.trim();
+    let (scheme, val) = raw.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let t = val.trim();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    None
+}
+
+fn verify_request_auth(
+    expected: Option<&str>,
+    auth_hdr: Option<&str>,
+    x_token_hdr: Option<&str>,
+    query_token: Option<&str>,
+) -> bool {
+    let Some(secret) = expected else {
+        return true;
+    };
+    if let Some(tok) = extract_bearer_token(auth_hdr) {
+        if ct_eq(tok.as_bytes(), secret.as_bytes()) {
+            return true;
+        }
+    }
+    if let Some(tok) = x_token_hdr.map(str::trim).filter(|s| !s.is_empty()) {
+        if ct_eq(tok.as_bytes(), secret.as_bytes()) {
+            return true;
+        }
+    }
+    if let Some(tok) = query_token.map(str::trim).filter(|s| !s.is_empty()) {
+        if ct_eq(tok.as_bytes(), secret.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
 fn extract_authority_host(authority: &str) -> Option<&str> {
     let s = authority.trim();
-    if s.is_empty() || s.contains('/') || s.contains('@') || s.bytes().any(|b| b.is_ascii_whitespace()) {
+    if s.is_empty()
+        || s.contains('/')
+        || s.contains('@')
+        || s.bytes().any(|b| b.is_ascii_whitespace())
+    {
         return None;
     }
     if let Some(rest) = s.strip_prefix('[') {
@@ -210,7 +337,7 @@ fn is_loopback_host(host: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
 }
 
-fn is_allowed_host_header(host_hdr: Option<&str>, bind_host: &str) -> bool {
+fn is_allowed_host_header(host_hdr: Option<&str>, bind_host: &str, authenticated: bool) -> bool {
     let Some(raw) = host_hdr else {
         return true;
     };
@@ -222,6 +349,10 @@ fn is_allowed_host_header(host_hdr: Option<&str>, bind_host: &str) -> bool {
     }
     let trimmed_bind = bind_host.trim();
     if trimmed_bind == "0.0.0.0" || trimmed_bind == "::" {
+        if authenticated {
+            // Authenticated external clients behind reverse proxies / LAN DNS are allowed.
+            return true;
+        }
         let bare = host
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
@@ -240,6 +371,7 @@ fn is_same_origin_post(
     sec_fetch_site: Option<&str>,
     host: Option<&str>,
     bind_host: &str,
+    authenticated: bool,
 ) -> bool {
     if let Some(site) = sec_fetch_site {
         let s = site.trim();
@@ -247,7 +379,7 @@ fn is_same_origin_post(
             return false;
         }
     }
-    if !is_allowed_host_header(host, bind_host) {
+    if !is_allowed_host_header(host, bind_host, authenticated) {
         return false;
     }
     if let Some(orig) = origin {
@@ -289,6 +421,8 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     let mut host_hdr: Option<String> = None;
     let mut origin_hdr: Option<String> = None;
     let mut fetch_site_hdr: Option<String> = None;
+    let mut auth_hdr: Option<String> = None;
+    let mut x_token_hdr: Option<String> = None;
     let mut hdr = String::new();
     for _ in 0..64 {
         if Instant::now() >= deadline {
@@ -307,6 +441,10 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
                 origin_hdr = Some(val.to_string());
             } else if kl.eq_ignore_ascii_case("sec-fetch-site") {
                 fetch_site_hdr = Some(val.to_string());
+            } else if kl.eq_ignore_ascii_case("authorization") {
+                auth_hdr = Some(val.to_string());
+            } else if kl.eq_ignore_ascii_case("x-ncue-token") {
+                x_token_hdr = Some(val.to_string());
             }
         }
     }
@@ -315,8 +453,22 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("/");
     let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    let query_tok = query_param(query, "token");
 
-    if !is_allowed_host_header(host_hdr.as_deref(), &state.bind_host) {
+    let auth_required = state.security.auth_token.is_some();
+    let auth_ok = verify_request_auth(
+        state.security.auth_token.as_deref(),
+        auth_hdr.as_deref(),
+        x_token_hdr.as_deref(),
+        query_tok.as_deref(),
+    );
+    if !auth_ok {
+        send_unauthorized(&mut stream);
+        return;
+    }
+
+    let authenticated = auth_required && auth_ok;
+    if !is_allowed_host_header(host_hdr.as_deref(), &state.bind_host, authenticated) {
         send_json(
             &mut stream,
             "403 Forbidden",
@@ -325,35 +477,40 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
-    if method == "POST"
-        && !is_same_origin_post(
+    if method == "POST" {
+        if state.security.read_only {
+            send_json(
+                &mut stream,
+                "403 Forbidden",
+                "{\"error\":\"server is in read-only mode\"}",
+            );
+            return;
+        }
+        if !is_same_origin_post(
             origin_hdr.as_deref(),
             fetch_site_hdr.as_deref(),
             host_hdr.as_deref(),
             &state.bind_host,
-        )
-    {
-        send_json(
-            &mut stream,
-            "403 Forbidden",
-            "{\"error\":\"cross-origin POST rejected\"}",
-        );
-        return;
+            authenticated,
+        ) {
+            send_json(
+                &mut stream,
+                "403 Forbidden",
+                "{\"error\":\"cross-origin POST rejected\"}",
+            );
+            return;
+        }
     }
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
-            send_gz(&mut stream, "text/html; charset=utf-8", INDEX_HTML_GZ);
+            let snap = Arc::clone(&state.latest_snapshot.lock().unwrap());
+            let pq = PageQuery::from_query(query, if auth_required { query_tok } else { None });
+            let html = render_dashboard_html(&snap, &pq, state.security.read_only, auth_required);
+            send_html(&mut stream, &html);
         }
         ("GET", "/styles.css") => {
-            send_gz(&mut stream, "text/css; charset=utf-8", STYLES_CSS_GZ);
-        }
-        ("GET", "/app.js") => {
-            send_gz(
-                &mut stream,
-                "application/javascript; charset=utf-8",
-                APP_JS_GZ,
-            );
+            send_text(&mut stream, "text/css; charset=utf-8", STYLES_CSS);
         }
         ("GET", "/api/snapshot") => {
             let body = state.latest_json.lock().unwrap().clone();
@@ -361,7 +518,9 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
         }
         ("GET", "/api/health") => {
             let body = format!(
-                "{{\"ok\":true,\"self_rss_kib\":{},\"sse_clients\":{}}}",
+                "{{\"ok\":true,\"pure_rust\":true,\"read_only\":{},\"auth\":{},\"self_rss_kib\":{},\"sse_clients\":{}}}",
+                state.security.read_only,
+                auth_required,
                 self_rss_kib(),
                 state.active_sse.load(Ordering::Relaxed)
             );
@@ -416,21 +575,18 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
             );
         }
         _ => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+            let resp = format!(
+                "HTTP/1.1 404 Not Found\r\n{SEC_HEADERS}Content-Length: 9\r\nConnection: close\r\n\r\nnot found"
             );
+            let _ = stream.write_all(resp.as_bytes());
         }
     }
 }
 
 fn serve_sse(mut stream: TcpStream, state: Arc<ServerState>) {
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let hdr = concat!(
-        "HTTP/1.1 200 OK\r\n",
-        "Content-Type: text/event-stream\r\n",
-        "Cache-Control: no-cache\r\n",
-        "Connection: keep-alive\r\n",
-        "X-Accel-Buffering: no\r\n\r\n"
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\n{SEC_HEADERS}Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n"
     );
     if stream.write_all(hdr.as_bytes()).is_err() {
         return;
@@ -462,18 +618,37 @@ fn serve_sse(mut stream: TcpStream, state: Arc<ServerState>) {
     state.active_sse.fetch_sub(1, Ordering::Relaxed);
 }
 
-fn send_gz(stream: &mut TcpStream, content_type: &str, gz: &[u8]) {
+fn send_html(stream: &mut TcpStream, body: &str) {
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Encoding: gzip\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        gz.len()
+        "HTTP/1.1 200 OK\r\n{SEC_HEADERS}{HTML_CSP_HEADER}Content-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
     );
     let _ = stream.write_all(header.as_bytes());
-    let _ = stream.write_all(gz);
+    let _ = stream.write_all(body.as_bytes());
+}
+
+fn send_text(stream: &mut TcpStream, content_type: &str, body: &str) {
+    let header = format!(
+        "HTTP/1.1 200 OK\r\n{SEC_HEADERS}Content-Type: {content_type}\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
 }
 
 fn send_json(stream: &mut TcpStream, status: &str, body: &str) {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-cache\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\n{SEC_HEADERS}Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+}
+
+fn send_unauthorized(stream: &mut TcpStream) {
+    let body = "{\"error\":\"unauthorized: valid Bearer token required\"}";
+    let header = format!(
+        "HTTP/1.1 401 Unauthorized\r\n{SEC_HEADERS}WWW-Authenticate: Bearer realm=\"ncue\"\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     let _ = stream.write_all(header.as_bytes());
@@ -535,40 +710,81 @@ mod tests {
 
     #[test]
     fn validates_host_and_same_origin_post_strictly() {
-        // Loopback & exact bound host
-        assert!(is_allowed_host_header(Some("127.0.0.1:8792"), "127.0.0.1"));
-        assert!(is_allowed_host_header(Some("localhost:8792"), "127.0.0.1"));
-        assert!(is_allowed_host_header(Some("[::1]:8792"), "127.0.0.1"));
-        assert!(!is_allowed_host_header(Some("evil.example:8792"), "127.0.0.1"));
-        assert!(!is_allowed_host_header(Some("127.0.0.1.evil.com:8792"), "127.0.0.1"));
-        assert!(is_allowed_host_header(Some("192.168.1.50:8792"), "0.0.0.0"));
-        assert!(!is_allowed_host_header(Some("evil.example:8792"), "0.0.0.0"));
+        assert!(is_allowed_host_header(Some("127.0.0.1:8792"), "127.0.0.1", false));
+        assert!(is_allowed_host_header(Some("localhost:8792"), "127.0.0.1", false));
+        assert!(is_allowed_host_header(Some("[::1]:8792"), "127.0.0.1", false));
+        assert!(!is_allowed_host_header(Some("evil.example:8792"), "127.0.0.1", false));
+        assert!(!is_allowed_host_header(
+            Some("127.0.0.1.evil.com:8792"),
+            "127.0.0.1",
+            false
+        ));
+        assert!(is_allowed_host_header(Some("192.168.1.50:8792"), "0.0.0.0", false));
+        assert!(!is_allowed_host_header(Some("evil.example:8792"), "0.0.0.0", false));
+        // Authenticated external reverse proxy / DNS host allowed on 0.0.0.0
+        assert!(is_allowed_host_header(Some("metrics.lan:8792"), "0.0.0.0", true));
 
-        // Sec-Fetch-Site must be same-origin or none
         assert!(is_same_origin_post(
             Some("http://127.0.0.1:8792"),
             Some("same-origin"),
             Some("127.0.0.1:8792"),
-            "127.0.0.1"
+            "127.0.0.1",
+            false
         ));
-        assert!(is_same_origin_post(None, Some("none"), Some("127.0.0.1:8792"), "127.0.0.1"));
+        assert!(is_same_origin_post(
+            None,
+            Some("none"),
+            Some("127.0.0.1:8792"),
+            "127.0.0.1",
+            false
+        ));
         assert!(!is_same_origin_post(
             Some("http://127.0.0.1:8792"),
             Some("same-site"),
             Some("127.0.0.1:8792"),
-            "127.0.0.1"
+            "127.0.0.1",
+            false
         ));
         assert!(!is_same_origin_post(
             Some("http://127.0.0.1.evil.com"),
             None,
             None,
-            "127.0.0.1"
+            "127.0.0.1",
+            false
         ));
         assert!(is_same_origin_post(
             Some("http://[::1]:8792"),
             None,
             None,
-            "127.0.0.1"
+            "127.0.0.1",
+            false
         ));
+    }
+
+    #[test]
+    fn resolves_external_bind_security_and_token_auth() {
+        // Loopback without flags -> writable, no auth
+        let s_local = ServerSecurity::for_bind("127.0.0.1", false, None);
+        assert!(!s_local.read_only && !s_local.auto_read_only && s_local.auth_token.is_none());
+
+        // External 0.0.0.0 without token -> auto read-only!
+        let s_ext = ServerSecurity::for_bind("0.0.0.0", false, None);
+        assert!(s_ext.read_only && s_ext.auto_read_only && s_ext.auth_token.is_none());
+
+        // External 0.0.0.0 with token -> writable unless explicit --read-only
+        let s_tok = ServerSecurity::for_bind("0.0.0.0", false, Some("s3cr3t".into()));
+        assert!(!s_tok.read_only && !s_tok.auto_read_only && s_tok.auth_token.as_deref() == Some("s3cr3t"));
+
+        // Explicit --read-only always enforces read-only even with token
+        let s_both = ServerSecurity::for_bind("0.0.0.0", true, Some("s3cr3t".into()));
+        assert!(s_both.read_only && !s_both.auto_read_only);
+
+        // Constant-time token verification across Bearer, X-NCUE-Token, and query
+        assert!(verify_request_auth(Some("abc123"), Some("Bearer abc123"), None, None));
+        assert!(verify_request_auth(Some("abc123"), Some("bearer abc123"), None, None));
+        assert!(verify_request_auth(Some("abc123"), None, Some("abc123"), None));
+        assert!(verify_request_auth(Some("abc123"), None, None, Some("abc123")));
+        assert!(!verify_request_auth(Some("abc123"), Some("Bearer wrong"), None, None));
+        assert!(!verify_request_auth(Some("abc123"), None, None, None));
     }
 }

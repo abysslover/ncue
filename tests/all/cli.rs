@@ -146,6 +146,8 @@ fn cli_parser_defaults_and_probe_ssh_matrix() {
 
     let cases: &[(&[&str], Mode, bool)] = &[
         (&["web"], Mode::Web, true),
+        (&["serve"], Mode::Web, true),
+        (&["--serve", "--no-probe-ssh"], Mode::Web, false),
         (&["--web", "--no-probe-ssh"], Mode::Web, false),
         (&["ssh"], Mode::Ssh(None), true),
         (&["ssh", "gpu1/node02"], Mode::Ssh(Some("gpu1/node02".into())), false),
@@ -183,6 +185,9 @@ fn cli_parser_options_clamping_and_nodes_csv() {
         "--web",
         "--gui-fg",
         "--no-open",
+        "--read-only",
+        "--token",
+        "my-secret",
         "--bind",
         "0.0.0.0",
         "--port",
@@ -200,6 +205,8 @@ fn cli_parser_options_clamping_and_nodes_csv() {
     assert_eq!(low.mode, Mode::Web);
     assert!(low.fg);
     assert!(low.no_open);
+    assert!(low.read_only);
+    assert_eq!(low.token.as_deref(), Some("my-secret"));
     assert_eq!(low.bind, "0.0.0.0");
     assert_eq!(low.port, 9001);
     assert_eq!(low.interval_ms, 250);
@@ -227,6 +234,8 @@ fn cli_parser_help_version_and_error_cases() {
         (&["top", "gpu"], "conflicting mode"),
         (&["--port"], "--port requires a value"),
         (&["--port", "not-a-port"], "invalid --port"),
+        (&["--token"], "--token requires a value"),
+        (&["--token", "   "], "--token cannot be empty"),
         (&["--bind"], "--bind requires a value"),
         (&["--interval"], "--interval requires a value"),
         (&["--interval", "abc"], "invalid --interval"),

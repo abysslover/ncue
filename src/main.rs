@@ -15,7 +15,7 @@ use ncue::cli::{native_gui_label, parse_cli_args, print_help, CliAction, Mode};
 use ncue::gpu::GpuCollector;
 use ncue::gui;
 use ncue::procfs::{self_rss_kib, ProcCollector};
-use ncue::server::start_server;
+use ncue::server::{start_server_with_security, ServerSecurity};
 use ncue::ssh::SshManager;
 use ncue::tui::{self, SortBy};
 #[cfg(windows)]
@@ -59,7 +59,7 @@ fn spawn_detached(extra_args: &[&str], passthrough: &[String]) -> Result<Child, 
     cmd.spawn().map_err(|e| format!("spawn failed: {e}"))
 }
 
-fn probe_existing_ncue_web(host: &str, port: u16) -> bool {
+fn probe_existing_ncue_web(host: &str, port: u16, token: Option<&str>) -> bool {
     if port == 0 {
         return false;
     }
@@ -69,9 +69,13 @@ fn probe_existing_ncue_web(host: &str, port: u16) -> bool {
     };
     let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
     let _ = s.set_write_timeout(Some(Duration::from_millis(300)));
-    if s.write_all(b"GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .is_err()
-    {
+    let req = match token {
+        Some(t) => format!(
+            "GET /api/health HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {t}\r\nConnection: close\r\n\r\n"
+        ),
+        None => "GET /api/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_string(),
+    };
+    if s.write_all(req.as_bytes()).is_err() {
         return false;
     }
     let mut buf = [0u8; 256];
@@ -186,6 +190,13 @@ fn main() {
         return;
     }
 
+    let resolved_token = cli.token.clone().or_else(|| {
+        env::var("NCUE_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    });
+
     if matches!(cli.mode, Mode::Web) && !cli.fg {
         if cli.port == 0 {
             eprintln!(
@@ -198,7 +209,7 @@ fn main() {
         } else {
             &cli.bind
         };
-        if probe_existing_ncue_web(host, cli.port) {
+        if probe_existing_ncue_web(host, cli.port, resolved_token.as_deref()) {
             let url = format!("http://{host}:{}", cli.port);
             println!("ncue: web dashboard already running at {url}");
             if !cli.no_open {
@@ -227,9 +238,26 @@ fn main() {
                         std::process::exit(1);
                     }
                 }
+                let sec = ServerSecurity::for_bind(&cli.bind, cli.read_only, resolved_token);
+                let mut tags = Vec::new();
+                if sec.read_only {
+                    tags.push(if sec.auto_read_only {
+                        "read-only(auto)"
+                    } else {
+                        "read-only"
+                    });
+                }
+                if sec.auth_token.is_some() {
+                    tags.push("auth=bearer");
+                }
+                let sec_note = if tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tags.join(", "))
+                };
                 println!(
-                    "ncue: web dashboard running at http://{host}:{} (pid {pid}). Run 'ncue -h' for CLI commands.",
-                    cli.port
+                    "ncue: HTTP/SSE dashboard running at http://{host}:{}{} (pid {pid}). Run 'ncue -h' for CLI commands.",
+                    cli.port, sec_note
                 );
             }
             Err(e) => {
@@ -290,12 +318,20 @@ fn main() {
             tui::run_tui(cli.interval_ms, ssh_mgr, cli.probe_ssh);
         }
         Mode::Web => {
-            let srv = match start_server(
+            let sec = ServerSecurity::for_bind(&cli.bind, cli.read_only, resolved_token);
+            if sec.auto_read_only {
+                eprintln!(
+                    "ncue: non-loopback bind `{}` without --token/NCUE_TOKEN -> read-only mode enabled automatically",
+                    cli.bind
+                );
+            }
+            let srv = match start_server_with_security(
                 &cli.bind,
                 cli.port,
                 cli.interval_ms,
                 ssh_mgr,
                 cli.probe_ssh,
+                sec.clone(),
             ) {
                 Ok(h) => h,
                 Err(e) => {
@@ -304,8 +340,10 @@ fn main() {
                 }
             };
             println!(
-                "ncue web dashboard listening on {} (self RSS {:.2} MiB)",
+                "ncue HTTP/SSE server listening on {} (read_only={}, auth={}, self RSS {:.2} MiB)",
                 srv.addr,
+                sec.read_only,
+                if sec.auth_token.is_some() { "bearer" } else { "none" },
                 self_rss_kib() as f64 / 1024.0
             );
             if !cli.no_open {

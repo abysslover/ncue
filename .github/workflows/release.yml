@@ -28,16 +28,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: rust-src, clippy
-      - name: Build & verify embedded TypeScript web UI
-        run: |
-          bun run typecheck
-          bun run build
-          bun run test
-      - name: Run Rust clippy & tests
+      - name: Run pure Rust clippy & tests
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo test
@@ -63,7 +57,7 @@ jobs:
         run: |
           mkdir -p target/release
           cp "${{ matrix.bin }}" target/release/ncue
-          DISPLAY="" bun run scripts/budget.ts
+          DISPLAY="" cargo xtask budget --bin target/release/ncue
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}

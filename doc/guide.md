@@ -22,7 +22,7 @@ Copy-Item .\ncue-windows-x86_64.exe "$env:USERPROFILE\bin\ncue.exe"
 
 ```sh
 ncue                  # Detached native GUI (Linux X11 / Windows Win32)
-ncue web [--port N]   # Embedded TypeScript web dashboard (:8792, detached)
+ncue web | serve      # Pure Rust HTTP/SSE API + zero-JS web dashboard (:8792)
 ncue tui              # Interactive terminal dashboard (Linux & Windows VT100)
 ncue top              # HOST | GPU split top memory commands (C / G / C+G)
 ncue gpu              # gpustat-style GPU + Compute/Graphics process breakdown
@@ -51,17 +51,32 @@ Works across Native GUI, TUI, and Web UI:
 | `Backspace` | Clear filter or return from ProxyJump compute node |
 | `Esc` / `q` | Close overlay/search, or close window / quit TUI |
 
-## Build from Source
+## HTTP/SSE API & External Access
 
-Prerequisites: [Bun](https://bun.sh/) (`>= 1.1`) for bundling the embedded web UI (`web/dist/*.gz`), and **Rust** (`stable` for development/tests; `nightly` + `rust-src` for `<= 1 MiB` `-Z build-std` release builds).
+`ncue web` (alias `ncue serve`) exposes a 100% pure Rust HTTP/SSE server (`GET /`, `GET /api/snapshot`, `GET /api/health`, `GET /events`, `POST /api/probe`, `POST /api/probe-all`, `POST /api/config`):
+
+- **Safe-by-default external binds:** Binding to a non-loopback address (e.g. `--bind 0.0.0.0`) automatically enables `--read-only` unless `--token <SECRET>` (or `NCUE_TOKEN`) is set.
+- **Bearer / Header authentication:** Pass `--token <SECRET>` or export `NCUE_TOKEN` to require `Authorization: Bearer <SECRET>` (or `X-NCUE-Token: <SECRET>` / `?token=<SECRET>`) on all routes.
+- **Explicit read-only:** Pass `--read-only` to reject all mutating `POST` requests with `403 Forbidden`, even when authenticated.
 
 ```sh
-bun run typecheck      # Strict TypeScript type checking
-bun run build          # Bundle & gzip web UI (run before cargo build)
-bun run test           # TypeScript unit tests
-cargo clippy --all-targets -- -D warnings
-cargo test             # Rust unit & integration tests
-bun run release        # Cross-build Linux + Windows x86_64 & verify <= 1 MiB budget
+# Local read/write dashboard & API
+ncue serve --no-open
+
+# External LAN exposure with Bearer auth + read-only guard
+NCUE_TOKEN="replace-me" ncue serve --bind 0.0.0.0 --port 8792 --read-only --no-open
+curl -H "Authorization: Bearer replace-me" http://<server>:8792/api/snapshot
+```
+
+## Build from Source
+
+100% pure Rust — **Rust only** (`stable` for development/tests; `nightly` + `rust-src` for `<= 1 MiB` `-Z build-std` release builds). Zero external crates, zero Node/Bun required.
+
+```sh
+cargo xtask gate          # Fast gate: clippy -D warnings + Rust unit & integration tests
+cargo xtask gate --full   # Full gate: clippy + tests + parallel Linux/Win release + <=1 MiB / <=5 MiB RSS budget
+cargo xtask release       # Parallel cross-build Linux + Windows x86_64 & SHA256SUMS.txt
+cargo xtask budget        # Verify <= 1 MiB binary & <= 5 MiB runtime RSS
 ```
 
 ## Troubleshooting

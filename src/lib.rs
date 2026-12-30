@@ -6,6 +6,7 @@ pub mod server;
 pub mod ssh;
 pub mod tree;
 pub mod tui;
+pub mod web_ssr;
 #[cfg(windows)]
 pub mod win_gui;
 #[cfg(windows)]
@@ -80,6 +81,8 @@ pub mod cli {
         pub port: u16,
         pub interval_ms: u64,
         pub no_open: bool,
+        pub read_only: bool,
+        pub token: Option<String>,
         pub probe_ssh: bool,
         pub ssh_config: Option<PathBuf>,
         pub nodes: Vec<String>,
@@ -108,14 +111,14 @@ pub mod cli {
         let gui_lbl = native_gui_label();
         println!(
             "\
-ncue {} — Node + CUE (ultra-light {} + Web + CLI top/gpustat/SSH/Slurm dashboard)
+ncue {} — Node + CUE (100% pure Rust {} + HTTP/SSE API + TUI/CLI dashboard)
 
 COMMANDS:
   ncue                     Launch {} detached & return immediately
   ncue top | mem           Print HOST | GPU split top memory commands & exit
   ncue gpu                 Print gpustat-style GPU + C/G process breakdown & exit
   ncue ssh [HOST|H/N]      Probe & print SSH/Slurm nodes (or H/N via ProxyJump)
-  ncue web | --web         Start TypeScript web dashboard (detached by default)
+  ncue web | serve         Start pure Rust HTTP/SSE API & zero-JS web dashboard
   ncue tui | --tui         Live interactive terminal dashboard
   ncue once | --once       One-shot full terminal snapshot & exit
   ncue json | --json       One-shot JSON snapshot & exit
@@ -123,15 +126,17 @@ COMMANDS:
   ncue help | -h | --help  Show this help
 
 OPTIONS:
-  --fg                     Run GUI or web server in foreground (do not detach)
-  --port <N>               HTTP port for web mode (default: 8792)
-  --bind <ADDR>            Bind address for web mode (default: 127.0.0.1)
+  --fg                     Run GUI or HTTP server in foreground (do not detach)
+  --port <N>               HTTP port for web/serve mode (default: 8792)
+  --bind <ADDR>            Bind address for web/serve mode (default: 127.0.0.1)
+  --read-only              Reject mutating POST endpoints (auto-on for non-loopback without token)
+  --token <SECRET>         Require Bearer / X-NCUE-Token auth (or set NCUE_TOKEN env)
   --interval <MS>          Refresh interval in ms (default: 1000, range: 250..10000)
   --nodes <H1,H2,...>      Extra SSH node aliases to monitor
   --ssh-config <PATH>      Custom SSH config path (default: ~/.ssh/config)
   --probe-ssh              Probe all ~/.ssh/config nodes at startup
   --no-probe-ssh           Skip startup probing of idle ~/.ssh/config nodes
-  --no-open                Do not auto-open browser in web mode
+  --no-open                Do not auto-open browser in web/serve mode
   -V, --version            Show version",
             env!("CARGO_PKG_VERSION"),
             gui_lbl,
@@ -157,6 +162,8 @@ OPTIONS:
         let mut port: u16 = 8792;
         let mut interval_ms: u64 = 1000;
         let mut no_open = false;
+        let mut read_only = false;
+        let mut token: Option<String> = None;
         let mut probe_ssh: Option<bool> = None;
         let mut ssh_config: Option<PathBuf> = None;
         let mut nodes: Vec<String> = Vec::new();
@@ -170,14 +177,23 @@ OPTIONS:
                 "top" | "mem" => set_mode(&mut mode_opt, Mode::Top, arg)?,
                 "gpu" => set_mode(&mut mode_opt, Mode::Gpu, arg)?,
                 "ssh" => set_mode(&mut mode_opt, Mode::Ssh(None), arg)?,
-                "web" | "--web" => set_mode(&mut mode_opt, Mode::Web, arg)?,
+                "web" | "--web" | "serve" | "--serve" => set_mode(&mut mode_opt, Mode::Web, arg)?,
                 "tui" | "--tui" => set_mode(&mut mode_opt, Mode::Tui, arg)?,
                 "once" | "--once" => set_mode(&mut mode_opt, Mode::Once, arg)?,
                 "json" | "--json" => set_mode(&mut mode_opt, Mode::Json, arg)?,
                 "--fg" | "--gui-fg" => fg = true,
                 "--no-open" => no_open = true,
+                "--read-only" => read_only = true,
                 "--probe-ssh" => probe_ssh = Some(true),
                 "--no-probe-ssh" => probe_ssh = Some(false),
+                "--token" => {
+                    i += 1;
+                    let v = raw_args.get(i).ok_or("--token requires a value")?.trim();
+                    if v.is_empty() {
+                        return Err("--token cannot be empty".to_string());
+                    }
+                    token = Some(v.to_string());
+                }
                 "--port" => {
                     i += 1;
                     let v = raw_args.get(i).ok_or("--port requires a value")?;
@@ -236,6 +252,8 @@ OPTIONS:
             port,
             interval_ms: interval_ms.clamp(250, 10_000),
             no_open,
+            read_only,
+            token,
             probe_ssh: resolved_probe,
             ssh_config,
             nodes,
