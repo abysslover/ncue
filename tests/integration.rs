@@ -242,6 +242,65 @@ fn cli_exit_code_contracts() {
         web_err.contains("--fg") && web_err.contains("--port 0"),
         "web --port 0 stderr: {web_err}"
     );
+
+    // 6. `ncue -h` still prints full help including COMMANDS:
+    let help = Command::new(bin)
+        .arg("-h")
+        .output()
+        .expect("run -h");
+    assert_eq!(help.status.code(), Some(0));
+    let help_out = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_out.contains("COMMANDS:") && help_out.contains("OPTIONS:"),
+        "help stdout: {help_out}"
+    );
+
+    // 7. Headless `DISPLAY="" WAYLAND_DISPLAY="" ncue` prints a single concise line mentioning `ncue -h`
+    #[cfg(unix)]
+    {
+        let headless = Command::new(bin)
+            .env("DISPLAY", "")
+            .env("WAYLAND_DISPLAY", "")
+            .env("SSH_TTY", "/dev/pts/0")
+            .output()
+            .expect("run headless ncue");
+        assert_eq!(headless.status.code(), Some(0));
+        let out = String::from_utf8_lossy(&headless.stdout);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected single concise startup line, got {} lines: {out:?}",
+            lines.len()
+        );
+        assert!(
+            lines[0].contains("no X11 DISPLAY found")
+                && lines[0].contains("ncue -h")
+                && !out.contains("COMMANDS:"),
+            "unexpected headless output: {out:?}"
+        );
+
+        let wayland = Command::new(bin)
+            .env("DISPLAY", "")
+            .env("WAYLAND_DISPLAY", "wayland-0")
+            .output()
+            .expect("run wayland-only ncue");
+        assert_eq!(wayland.status.code(), Some(0));
+        let wout = String::from_utf8_lossy(&wayland.stdout);
+        let wlines: Vec<&str> = wout.lines().collect();
+        assert_eq!(
+            wlines.len(),
+            1,
+            "expected single concise wayland line, got {} lines: {wout:?}",
+            wlines.len()
+        );
+        assert!(
+            wlines[0].contains("Wayland-only")
+                && wlines[0].contains("ncue -h")
+                && !wout.contains("COMMANDS:"),
+            "unexpected wayland output: {wout:?}"
+        );
+    }
 }
 
 fn extract_u64_field(json: &str, key: &str) -> Option<u64> {

@@ -64,23 +64,6 @@ fn native_gui_label() -> &'static str {
     }
 }
 
-fn print_quick_cli_summary() {
-    println!(
-        "\
-ncue {} (Node + CUE) — top + gpustat + SSH/Slurm multi-node dashboard
-  ncue                  Launch {} (detached, non-blocking)
-  ncue top              Top memory commands (HOST | GPU split + C/G type)
-  ncue gpu              GPU utilization, VRAM & Compute/Graphics processes
-  ncue ssh [HOST|H/N]   Inspect SSH nodes, Slurm clusters, or H/N via ProxyJump
-  ncue web [--port N]   Start embedded TypeScript web dashboard (:8792)
-  ncue tui              Live interactive terminal dashboard
-  ncue once | json      One-shot full terminal or JSON snapshot
-  ncue help             Full options & flags",
-        env!("CARGO_PKG_VERSION"),
-        native_gui_label()
-    );
-}
-
 fn print_help() {
     let gui_lbl = native_gui_label();
     println!(
@@ -334,16 +317,15 @@ fn main() {
 
     // Non-blocking detached launch for default `ncue` GUI and `ncue web`
     if matches!(cli.mode, Mode::Gui) && !cli.fg {
-        print_quick_cli_summary();
         if !gui::has_x11_display() {
             #[cfg(unix)]
             if env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()) {
                 println!(
-                    "\n(Wayland-only session without X11 DISPLAY; run `ncue web`, `ncue tui`, or `ncue top`)"
+                    "ncue: Wayland-only session without X11 DISPLAY; run 'ncue web', 'ncue tui', or 'ncue -h'."
                 );
                 return;
             }
-            println!("\n(no X11 DISPLAY found; run `ncue tui`, `ncue top`, or `ncue web --no-open`)");
+            println!("ncue: no X11 DISPLAY found; run 'ncue tui', 'ncue web --no-open', or 'ncue -h'.");
             return;
         }
         match spawn_detached(&["--fg"], &cli.raw_args) {
@@ -354,13 +336,16 @@ fn main() {
                 if let Ok(Some(status)) = child.try_wait() {
                     if !status.success() {
                         eprintln!(
-                            "\nncue: {} exited immediately ({status}); run `ncue --fg` for diagnostics or use `ncue tui` / `ncue web`",
+                            "ncue: {} exited immediately ({status}); run `ncue --fg` for diagnostics or use `ncue tui` / `ncue web`",
                             native_gui_label()
                         );
                         std::process::exit(1);
                     }
                 }
-                println!("\n-> {} opened in background (pid {pid})", native_gui_label());
+                println!(
+                    "ncue: {} opened (pid {pid}). Run 'ncue -h' for CLI commands.",
+                    native_gui_label()
+                );
             }
             Err(e) => {
                 eprintln!("ncue: failed to launch GUI: {e}");
@@ -384,7 +369,7 @@ fn main() {
         };
         if probe_existing_ncue_web(host, cli.port) {
             let url = format!("http://{host}:{}", cli.port);
-            println!("ncue web dashboard already running at {url}");
+            println!("ncue: web dashboard already running at {url}");
             if !cli.no_open {
                 let _ = gui::open_in_browser(&url);
             }
@@ -399,7 +384,6 @@ fn main() {
             );
             std::process::exit(1);
         }
-        print_quick_cli_summary();
         match spawn_detached(&["--fg"], &cli.raw_args) {
             Ok(mut child) => {
                 let pid = child.id();
@@ -407,13 +391,13 @@ fn main() {
                 if let Ok(Some(status)) = child.try_wait() {
                     if !status.success() {
                         eprintln!(
-                            "\nncue: web server exited immediately ({status}); run `ncue web --fg` for details"
+                            "ncue: web server exited immediately ({status}); run `ncue web --fg` for details"
                         );
                         std::process::exit(1);
                     }
                 }
                 println!(
-                    "\n-> Web dashboard running in background: http://{host}:{} (pid {pid})",
+                    "ncue: web dashboard running at http://{host}:{} (pid {pid}). Run 'ncue -h' for CLI commands.",
                     cli.port
                 );
             }
