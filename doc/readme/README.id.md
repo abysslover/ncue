@@ -54,6 +54,6 @@ ncue json           # Snapshot JSON sekali jalan
 | mengatasi masalah SSH, port, atau Wayland | [Panduan — Pemecahan Masalah](../guide.md#troubleshooting) |
 | mendukung proyek ini | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-Nol crate Rust eksternal (hanya `std` + OS FFI; X11 murni di Linux, Win32 GDI murni di Windows).
+100% Rust murni dengan nol crate eksternal (hanya `std` + OS FFI; X11 murni di Linux, Win32 GDI murni di Windows, server HTTP/SSE tanpa JS).
 
 [MIT](../../LICENSE).

@@ -54,6 +54,6 @@ ncue json           # वन-शॉट JSON स्नैपशॉट
 | SSH, पोर्ट या Wayland समस्या समाधान | [गाइड — ट्रबलशूटिंग](../guide.md#troubleshooting) |
 | प्रोजेक्ट को सपोर्ट करना | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-शून्य बाहरी Rust क्रेट (केवल `std` + OS FFI; Linux पर शुद्ध X11, Windows पर शुद्ध Win32 GDI)।
+100% शुद्ध Rust और शून्य बाहरी क्रेट (केवल `std` + OS FFI; Linux पर शुद्ध X11, Windows पर शुद्ध Win32 GDI, शून्य-JS HTTP/SSE सर्वर)।
 
 [MIT](../../LICENSE).

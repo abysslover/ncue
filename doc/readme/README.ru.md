@@ -54,6 +54,6 @@ ncue json           # Разовый JSON-снимок
 | решить проблемы с SSH, портом или Wayland | [Руководство — Устранение неполадок](../guide.md#troubleshooting) |
 | поддержать проект | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-Ноль внешних Rust-крейтов (только `std` + FFI ОС; чистый X11 в Linux, чистый Win32 GDI в Windows).
+100% чистый Rust без внешних крейтов (только `std` + FFI ОС; чистый X11 в Linux, чистый Win32 GDI в Windows, HTTP/SSE-сервер без JS).
 
 [MIT](../../LICENSE).

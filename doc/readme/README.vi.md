@@ -54,6 +54,6 @@ ncue json           # Ảnh chụp JSON một lần
 | xử lý lỗi SSH, cổng hoặc Wayland | [Hướng dẫn — Khắc phục sự cố](../guide.md#troubleshooting) |
 | ủng hộ dự án | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-Không dùng crate Rust bên ngoài (chỉ `std` + OS FFI; X11 thuần trên Linux, Win32 GDI thuần trên Windows).
+100% Rust thuần không dùng crate bên ngoài (chỉ `std` + OS FFI; X11 thuần trên Linux, Win32 GDI thuần trên Windows, máy chủ HTTP/SSE không JS).
 
 [MIT](../../LICENSE).

@@ -54,6 +54,6 @@ ncue json           # 1회성 JSON 스냅샷
 | SSH·포트·Wayland 문제 해결 | [가이드 — 문제 해결](../guide.md#troubleshooting) |
 | 프로젝트 후원하기 | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-외부 Rust 크레이트 0개(`std` + OS FFI만 사용; Linux 순수 X11, Windows 순수 Win32 GDI).
+100% 순수 Rust, 외부 Rust 크레이트 0개(`std` + OS FFI만 사용; Linux 순수 X11, Windows 순수 Win32 GDI, 제로-JS HTTP/SSE 서버).
 
 [MIT](../../LICENSE).

@@ -54,6 +54,6 @@ ncue json           # ワンショット JSON スナップショット
 | SSH・ポート・Wayland のトラブル対応 | [ガイド — トラブルシューティング](../guide.md#troubleshooting) |
 | プロジェクトを支援する | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-外部 Rust クレートゼロ（`std` + OS FFI のみ、Linux 純粋 X11、Windows 純粋 Win32 GDI）。
+100% 純粋な Rust・外部 Rust クレートゼロ（`std` + OS FFI のみ、Linux 純粋 X11、Windows 純粋 Win32 GDI、ゼロ JS HTTP/SSE サーバー）。
 
 [MIT](../../LICENSE).

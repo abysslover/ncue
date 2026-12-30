@@ -54,6 +54,6 @@ ncue json           # Instantané JSON ponctuel
 | résoudre un souci SSH, port ou Wayland | [Guide — Dépannage](../guide.md#troubleshooting) |
 | soutenir le projet | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-Zéro crate Rust externe (`std` + FFI système uniquement ; X11 pur sur Linux, Win32 GDI pur sur Windows).
+100% Rust pur avec zéro crate externe (`std` + FFI système uniquement ; X11 pur sur Linux, Win32 GDI pur sur Windows, serveur HTTP/SSE sans JS).
 
 [MIT](../../LICENSE).

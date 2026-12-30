@@ -54,6 +54,6 @@ ncue json           # لقطة JSON فورية
 | أحل مشاكل SSH أو المنفذ أو Wayland | [الدليل — استكشاف الأخطاء](../guide.md#troubleshooting) |
 | أدعم المشروع | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-صفر حزم Rust خارجية (`std` + واجهات النظام فقط؛ X11 خالص على Linux وWin32 GDI خالص على Windows).
+100% Rust خالص بصفر حزم خارجية (`std` + واجهات النظام فقط؛ X11 خالص على Linux وWin32 GDI خالص على Windows وخادم HTTP/SSE دون JavaScript).
 
 [MIT](../../LICENSE).

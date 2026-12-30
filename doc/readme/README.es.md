@@ -54,6 +54,6 @@ ncue json           # Instantánea JSON única
 | resolver problemas de SSH, puerto o Wayland | [Guía — Solución de problemas](../guide.md#troubleshooting) |
 | apoyar el proyecto | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-Cero crates externos de Rust (solo `std` + FFI del SO; X11 puro en Linux, Win32 GDI puro en Windows).
+100% Rust puro con cero crates externos (solo `std` + FFI del SO; X11 puro en Linux, Win32 GDI puro en Windows y servidor HTTP/SSE sin JS).
 
 [MIT](../../LICENSE).

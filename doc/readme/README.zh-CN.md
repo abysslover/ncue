@@ -54,6 +54,6 @@ ncue json           # 单次 JSON 快照
 | 排查 SSH、端口或 Wayland 问题 | [指南 — 故障排查](../guide.md#troubleshooting) |
 | 赞助此项目 | [GitHub Sponsors](https://github.com/sponsors/abysslover) |
 
-零外部 Rust crate（仅 `std` + 系统 FFI；Linux 纯 X11，Windows 纯 Win32 GDI）。
+100% 纯 Rust，零外部 Rust crate（仅 `std` + 系统 FFI；Linux 纯 X11，Windows 纯 Win32 GDI，零 JS HTTP/SSE 服务器）。
 
 [MIT](../../LICENSE).
