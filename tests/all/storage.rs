@@ -35,7 +35,7 @@ fn storage_used_pct_boundary_and_large_tib_values() {
 
 #[test]
 fn storage_unescape_mount_path_octal_and_passthrough() {
-    assert_eq!(unescape_mount_path("/data/plain"), "/data/plain");
+    assert_eq!(unescape_mount_path("/work/plain"), "/work/plain");
     assert_eq!(
         unescape_mount_path(r"/mnt/My\040Drive\011Tab\134Dir"),
         "/mnt/My Drive\tTab\\Dir"
@@ -48,7 +48,7 @@ fn storage_unescape_mount_path_octal_and_passthrough() {
 fn storage_ignored_mount_filter_rules() {
     // Explicitly allowed mounts
     assert!(!is_ignored_storage_mount("/", "/dev/nvme0n1p2", "ext4"));
-    assert!(!is_ignored_storage_mount("/data", "/dev/sda1", "xfs"));
+    assert!(!is_ignored_storage_mount("/mnt/storage", "/dev/sda1", "xfs"));
     assert!(!is_ignored_storage_mount("/dev/shm", "tmpfs", "tmpfs"));
     assert!(!is_ignored_storage_mount("/mnt/cloud", "gdrive:", "fuse.rclone"));
     assert!(!is_ignored_storage_mount("/mnt/nas", "nas:/share", "nfs4"));
@@ -74,7 +74,7 @@ fn storage_finalize_dedups_bind_mounts_drops_zero_and_sorts() {
         mk_mount("/zero", "/dev/loop9", "ext4", 0),
         mk_mount("/mnt/nfs_b", "nas:/b", "nfs4", 5_000_000),
         mk_mount("/mnt/nfs_a", "nas:/a", "nfs4", 1_000_000),
-        mk_mount("/data/bind", "/dev/nvme0n1p2", "ext4", 900_000_000),
+        mk_mount("/mnt/root-bind", "/dev/nvme0n1p2", "ext4", 900_000_000),
         mk_mount("/", "/dev/nvme0n1p2", "ext4", 900_000_000),
         mk_mount("/nvme/sub", "/dev/nvme1n1p1", "ext4", 2_000_000_000),
         mk_mount("/nvme", "/dev/nvme1n1p1", "ext4", 2_000_000_000),

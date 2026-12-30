@@ -11,7 +11,7 @@ fn sample_dashboard() -> DashboardSnapshot {
         user: "alice".to_string(),
         comm: "python3".to_string(),
         cmdline: "python3 \"train\"\t--dir C:\\work".to_string(),
-        cwd: "/data/exp".to_string(),
+        cwd: "/work/exp".to_string(),
         state: 'R',
         threads: 8,
         rss_kib: 1_500_000,
@@ -36,7 +36,7 @@ fn sample_dashboard() -> DashboardSnapshot {
         gpu_devs: "G0".to_string(),
         top_pid: 1010,
         sample_cmd: proc_py.cmdline.clone(),
-        sample_cwd: "/data/exp".to_string(),
+        sample_cwd: "/work/exp".to_string(),
     };
     let local = LocalSnapshot {
         hostname: "dev-box".to_string(),
@@ -62,7 +62,7 @@ fn sample_dashboard() -> DashboardSnapshot {
         command_groups: vec![group_py],
         processes: vec![proc_py],
         storage: vec![StorageMount {
-            mount: "/data".to_string(),
+            mount: "/mnt/storage".to_string(),
             source: "/dev/sda1".to_string(),
             fs_type: "xfs".to_string(),
             total_kib: 15 * 1024 * 1024 * 1024,
@@ -146,7 +146,7 @@ fn dashboard_snapshot_to_json_emits_escaped_fields_and_storage() {
     assert!(json.contains("\"hostname\":\"dev-box\""));
     assert!(json.contains("\"rss_kib\":1500000,\"pss_kib\":1200000"));
     assert!(json.contains(r#"python3 \"train\"\t--dir C:\\work"#));
-    assert!(json.contains("\"storage\":[{\"mount\":\"/data\",\"source\":\"/dev/sda1\",\"fs_type\":\"xfs\""));
+    assert!(json.contains("\"storage\":[{\"mount\":\"/mnt/storage\",\"source\":\"/dev/sda1\",\"fs_type\":\"xfs\""));
     assert!(json.contains("\"name\":\"NVIDIA RTX A6000\""));
     assert!(json.contains("\"alias\":\"gpu-node\""));
 }

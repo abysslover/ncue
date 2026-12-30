@@ -1742,7 +1742,7 @@ Pss_File:            502 kB
             unescape_mount_path("/mnt/a\\011b\\012c\\134d"),
             "/mnt/a\tb\nc\\d"
         );
-        assert_eq!(unescape_mount_path("/data/한글\\040경로"), "/data/한글 경로");
+        assert_eq!(unescape_mount_path("/work/한글\\040경로"), "/work/한글 경로");
         assert_eq!(unescape_mount_path("/plain/path"), "/plain/path");
     }
 
@@ -1793,7 +1793,7 @@ Pss_File:            502 kB
         assert!(!is_ignored_storage_mount("/dev/shm", "tmpfs", "tmpfs"));
         assert!(!is_ignored_storage_mount("/dev/shm", "tmpfs", ""));
         assert!(!is_ignored_storage_mount("/", "/dev/nvme1n1p3", "ext4"));
-        assert!(!is_ignored_storage_mount("/data", "/dev/sda1", "ext4"));
+        assert!(!is_ignored_storage_mount("/mnt/storage", "/dev/sda1", "ext4"));
         assert!(!is_ignored_storage_mount(
             "/home/user/cloud",
             "gdrive:",
@@ -1823,9 +1823,9 @@ Pss_File:            502 kB
         let input = vec![
             mk("/var/snap/firefox/common/host-hunspell", "/dev/nvme1n1p3", "ext4", 1_000_000, 600_000, 350_000),
             mk("/home/u/z-nfs", "nas:/z", "nfs4", 50_000_000, 1_000_000, 49_000_000),
-            mk("/ssd2", "/dev/nvme0n1p1", "ext4", 4_000_000, 2_000_000, 1_800_000),
-            mk("/data", "/dev/sda1", "ext4", 15_000_000, 10_000_000, 4_000_000),
-            mk("/data/bind/sub", "/dev/sda1", "ext4", 15_000_000, 10_000_000, 4_000_000),
+            mk("/mnt/nvme", "/dev/nvme0n1p1", "ext4", 4_000_000, 2_000_000, 1_800_000),
+            mk("/mnt/storage", "/dev/sda1", "ext4", 15_000_000, 10_000_000, 4_000_000),
+            mk("/mnt/storage/bind/sub", "/dev/sda1", "ext4", 15_000_000, 10_000_000, 4_000_000),
             mk("/", "/dev/nvme1n1p3", "ext4", 1_000_000, 600_000, 350_000),
             mk("/home/u/gdrive", "gdrive:", "fuse.rclone", 30_000_000, 100_000, 29_900_000),
             mk("/empty", "/dev/sdb1", "ext4", 0, 0, 0),
@@ -1835,7 +1835,7 @@ Pss_File:            502 kB
         let mounts: Vec<&str> = out.iter().map(|m| m.mount.as_str()).collect();
         assert_eq!(
             mounts,
-            vec!["/", "/data", "/ssd2", "/home/u/gdrive", "/home/u/z-nfs"]
+            vec!["/", "/mnt/storage", "/mnt/nvme", "/home/u/gdrive", "/home/u/z-nfs"]
         );
     }
 

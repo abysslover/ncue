@@ -31,7 +31,7 @@ ncue once | json      # One-shot full terminal or JSON snapshot
 ncue help             # All CLI commands and options
 ```
 
-On Windows, GPU monitoring falls back automatically from `nvidia-smi` to **DXGI** for Intel and AMD GPUs.
+On Linux, multi-process command groups use kernel **PSS** (`/proc/<pid>/smaps_rollup`, cached with automatic `VmRSS` fallback) so shared binaries/libraries are not double-counted across `TOP MEMORY`, `PROCESS TREE`, and `FLAT` views. On Windows, GPU monitoring falls back automatically from `nvidia-smi` to **DXGI** for Intel and AMD GPUs.
 
 ## Keyboard Shortcuts
 

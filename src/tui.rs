@@ -1934,9 +1934,9 @@ mod tests {
     #[test]
     fn search_filters_by_comm_cmdline_cwd_and_pid_and_esc_unwinds() {
         let snap = mk_snap(vec![
-            mk_proc(101, 1, "python", "python train.py --lr 1e-3", "/data/vision_exp", 500_000, 20.0, 2048, "C"),
+            mk_proc(101, 1, "python", "python train.py --lr 1e-3", "/work/vision_exp", 500_000, 20.0, 2048, "C"),
             mk_proc(202, 1, "chrome", "chrome --type=browser", "/home/alice", 800_000, 5.0, 256, "G"),
-            mk_proc(303, 1, "cargo", "cargo build --release", "/data/08_ncue", 200_000, 50.0, 0, ""),
+            mk_proc(303, 1, "cargo", "cargo build --release", "/work/ncue", 200_000, 50.0, 0, ""),
         ]);
         let mut st = TuiState::default();
 
