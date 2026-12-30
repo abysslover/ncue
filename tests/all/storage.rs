@@ -76,8 +76,8 @@ fn storage_finalize_dedups_bind_mounts_drops_zero_and_sorts() {
         mk_mount("/mnt/nfs_a", "nas:/a", "nfs4", 1_000_000),
         mk_mount("/data/bind", "/dev/nvme0n1p2", "ext4", 900_000_000),
         mk_mount("/", "/dev/nvme0n1p2", "ext4", 900_000_000),
-        mk_mount("/ssd2/sub", "/dev/nvme1n1p1", "ext4", 2_000_000_000),
-        mk_mount("/ssd2", "/dev/nvme1n1p1", "ext4", 2_000_000_000),
+        mk_mount("/nvme/sub", "/dev/nvme1n1p1", "ext4", 2_000_000_000),
+        mk_mount("/nvme", "/dev/nvme1n1p1", "ext4", 2_000_000_000),
         mk_mount("/big", "/dev/sda1", "xfs", 15_000_000_000),
         mk_mount("/unkeyed", "", "fuse.custom", 42_000),
     ];
@@ -86,6 +86,6 @@ fn storage_finalize_dedups_bind_mounts_drops_zero_and_sorts() {
     let paths: Vec<&str> = out.iter().map(|m| m.mount.as_str()).collect();
     assert_eq!(
         paths,
-        vec!["/", "/big", "/ssd2", "/mnt/nfs_a", "/mnt/nfs_b", "/unkeyed"]
+        vec!["/", "/big", "/nvme", "/mnt/nfs_a", "/mnt/nfs_b", "/unkeyed"]
     );
 }

@@ -787,6 +787,7 @@ pub(crate) struct ParsedStat {
     utime: u64,
     stime: u64,
     threads: u32,
+    #[cfg_attr(not(unix), allow(dead_code))]
     starttime: u64,
     rss_pages: u64,
 }

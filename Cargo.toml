@@ -1,6 +1,6 @@
 [package]
 name = "ncue"
-version = "0.0.5"
+version = "0.0.6"
 edition = "2021"
 license = "MIT"
 description = "Node + CUE: 100% pure Rust ultra-lightweight top + gpustat + storage + SSH/Slurm dashboard"
