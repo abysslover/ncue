@@ -1,14 +1,46 @@
 import { describe, expect, test } from "bun:test";
-import { buildProcessTree, escHtml, filterAndSortProcs, fmtKib, fmtMib, fmtUptime } from "../../web/src/format.ts";
-import type { ProcessInfo } from "../../web/src/types.ts";
+import { buildProcessTree, escHtml, filterAndSortProcs, filterStorage, fmtKib, fmtMib, fmtUptime, storagePctLevel } from "../../web/src/format.ts";
+import type { ProcessInfo, StorageMount } from "../../web/src/types.ts";
 
 describe("format helpers", () => {
-  test("fmtKib scales K / M / G cleanly", () => {
+  test("fmtKib scales K / M / G / T cleanly", () => {
     expect(fmtKib(0)).toBe("0M");
     expect(fmtKib(512)).toBe("512K");
     expect(fmtKib(24 * 1024)).toBe("24.0M");
+    expect(fmtKib(234 * 1024)).toBe("234M");
     expect(fmtKib(256 * 1024)).toBe("256M");
     expect(fmtKib(2.5 * 1024 * 1024)).toBe("2.5G");
+    expect(fmtKib(917 * 1024 * 1024)).toBe("917G");
+    expect(fmtKib(3.7 * 1024 * 1024 * 1024)).toBe("3.7T");
+    expect(fmtKib(15 * 1024 * 1024 * 1024)).toBe("15.0T");
+    expect(fmtKib(128 * 1024 * 1024 * 1024)).toBe("128T");
+  });
+
+  test("storagePctLevel classifies <70% ok, 70-85% warn, >=85% hot", () => {
+    expect(storagePctLevel(0)).toBe("ok");
+    expect(storagePctLevel(69.9)).toBe("ok");
+    expect(storagePctLevel(70)).toBe("warn");
+    expect(storagePctLevel(84.9)).toBe("warn");
+    expect(storagePctLevel(85)).toBe("hot");
+    expect(storagePctLevel(99.5)).toBe("hot");
+  });
+
+  test("filterStorage matches mount, source, and fs_type case-insensitively", () => {
+    const mounts: StorageMount[] = [
+      { mount: "/", source: "/dev/nvme0n1p2", fs_type: "ext4", total_kib: 917 * 1024 * 1024, used_kib: 400 * 1024 * 1024, avail_kib: 517 * 1024 * 1024, used_pct: 43.6 },
+      { mount: "/data", source: "/dev/sda1", fs_type: "xfs", total_kib: 15 * 1024 * 1024 * 1024, used_kib: 11 * 1024 * 1024 * 1024, avail_kib: 4 * 1024 * 1024 * 1024, used_pct: 73.3 },
+      { mount: "/mnt/cloud", source: "gdrive:", fs_type: "fuse.rclone", total_kib: 100 * 1024 * 1024 * 1024, used_kib: 10 * 1024 * 1024 * 1024, avail_kib: 90 * 1024 * 1024 * 1024, used_pct: 10.0 },
+      { mount: "C:\\", source: "C:", fs_type: "NTFS", total_kib: 1024 * 1024 * 1024, used_kib: 900 * 1024 * 1024, avail_kib: 124 * 1024 * 1024, used_pct: 87.9 },
+    ];
+
+    expect(filterStorage(mounts, "").map((m) => m.mount)).toEqual(["/", "/data", "/mnt/cloud", "C:\\"]);
+    expect(filterStorage(mounts, "  ").length).toBe(4);
+    expect(filterStorage(mounts, "/DATA").map((m) => m.mount)).toEqual(["/data"]);
+    expect(filterStorage(mounts, "nvme0").map((m) => m.mount)).toEqual(["/"]);
+    expect(filterStorage(mounts, "RCLONE").map((m) => m.mount)).toEqual(["/mnt/cloud"]);
+    expect(filterStorage(mounts, "ntfs").map((m) => m.mount)).toEqual(["C:\\"]);
+    expect(filterStorage(mounts, "gdrive").map((m) => m.mount)).toEqual(["/mnt/cloud"]);
+    expect(filterStorage(mounts, "nonexistent")).toEqual([]);
   });
 
   test("fmtMib formats GPU VRAM", () => {

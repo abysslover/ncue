@@ -89,11 +89,18 @@
 
       <article class="panel procs-panel">
         <div class="panel-head">
-          <span id="procPanelTitle">PROCESS TREE</span>
+          <div class="panel-title-wrap">
+            <span id="procPanelTitle">PROCESS TREE</span>
+            <span id="procPanelSub" class="mono muted panel-sub" hidden></span>
+          </div>
           <div class="proc-controls">
             <input id="searchInput" type="search" placeholder="Filter cmd / cwd / pid..." autocomplete="off">
             <button type="button" id="expandAllBtn" class="btn small">+All</button>
-            <button type="button" id="treeModeBtn" class="btn small active">Tree</button>
+            <div class="seg" id="viewModeSeg" role="group" aria-label="Process panel view">
+              <button type="button" id="treeModeBtn" data-mode="tree" class="active" aria-pressed="true">Tree</button>
+              <button type="button" id="flatModeBtn" data-mode="flat" aria-pressed="false">Flat</button>
+              <button type="button" id="storageModeBtn" data-mode="storage" aria-pressed="false">Storage</button>
+            </div>
             <div class="seg" id="sortSeg">
               <button type="button" data-sort="mem" class="active">MEM</button>
               <button type="button" data-sort="cpu">CPU</button>
@@ -103,7 +110,7 @@
             <button type="button" id="clearFilterBtn" class="btn small" hidden>Clear</button>
           </div>
         </div>
-        <div class="table-wrap">
+        <div class="table-wrap" id="procTableWrap">
           <table>
             <thead>
               <tr>
@@ -120,6 +127,7 @@
             <tbody id="procBody"></tbody>
           </table>
         </div>
+        <div class="table-wrap storage-wrap" id="storageView" hidden></div>
       </article>
     </section>
   </main>
@@ -138,6 +146,7 @@
         <li><strong>/</strong> Focus process/cwd search box</li>
         <li><strong>Space</strong> Pause or resume live SSE stream</li>
         <li><strong>t / e</strong> Toggle Tree vs Flat / Expand or Collapse all</li>
+        <li><strong>d</strong> Storage (df) tab</li>
         <li><strong>s</strong> Probe all configured SSH hosts</li>
         <li><strong>Backspace</strong> Clear filter or step back from ProxyJump / remote host</li>
         <li><strong>Esc</strong> Close help/tooltip or clear search/group filter</li>

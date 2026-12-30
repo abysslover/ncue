@@ -10,7 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::gpu::{GpuInfo, GpuPidUsage, GpuProcess};
 use crate::json::Json;
 use crate::procfs::{
-    build_command_groups, resolve_real_home, CommandGroup, LocalSnapshot, MemInfo, ProcessInfo,
+    build_command_groups, compute_storage_used_pct, finalize_storage_mounts,
+    is_ignored_storage_mount, resolve_real_home, CommandGroup, LocalSnapshot, MemInfo,
+    ProcessInfo, StorageMount,
 };
 
 #[cfg(windows)]
@@ -182,6 +184,7 @@ pub struct RemoteNodeSnapshot {
     pub command_groups: Vec<CommandGroup>,
     pub processes: Vec<ProcessInfo>,
     pub top_procs: Vec<RemoteProcInfo>,
+    pub storage: Vec<StorageMount>,
     pub error: Option<String>,
     pub updated_ms: u64,
 }
@@ -218,6 +221,7 @@ impl RemoteNodeSnapshot {
             command_groups: Vec::new(),
             processes: Vec::new(),
             top_procs: Vec::new(),
+            storage: Vec::new(),
             error: None,
             updated_ms: 0,
         }
@@ -254,6 +258,7 @@ impl RemoteNodeSnapshot {
             command_groups: Vec::new(),
             processes: Vec::new(),
             top_procs: Vec::new(),
+            storage: Vec::new(),
             error: None,
             updated_ms: 0,
         }
@@ -292,6 +297,7 @@ impl RemoteNodeSnapshot {
             proc_running: self.proc_running,
             command_groups: self.command_groups.clone(),
             processes: self.processes.clone(),
+            storage: self.storage.clone(),
         }
     }
 
@@ -391,6 +397,12 @@ impl RemoteNodeSnapshot {
         }
         j.arr_end();
 
+        j.field_arr_begin("storage");
+        for m in &self.storage {
+            m.write_json(j);
+        }
+        j.arr_end();
+
         j.field_opt_str("error", self.error.as_deref());
         j.field_u64("updated_ms", self.updated_ms);
         j.obj_end();
@@ -416,6 +428,24 @@ CPU=$(awk -v a1="$a1" -v b1="$b1" -v c1="$c1" -v d1="$d1" -v e1="$e1" -v f1="$f1
           "BEGIN{act1=a1+b1+c1+f1+g1+h1;tot1=act1+d1+e1;act2=a2+b2+c2+f2+g2+h2;tot2=act2+d2+e2;dt=tot2-tot1;printf \"%.1f\", (dt>0?((act2-act1)/dt)*100:0)}")
 MEM=$(awk "/^MemTotal:/{t=\$2} /^MemAvailable:/{a=\$2} /^MemFree:/{f=\$2} /^Buffers:/{b=\$2} /^Cached:/{c=\$2} /^SwapTotal:/{st=\$2} /^SwapFree:/{sf=\$2} END{if(a==0)a=f; printf \"%d|%d|%d|%d|%d|%d\", t-a, t, a, b+c, st-sf, st}" /proc/meminfo 2>/dev/null || echo "0|0|0|0|0|0")
 echo "META2|$H|$K|$U|$L|$CPU|$MEM|$NCPU"
+DF_T=$(df -P -T -k 2>/dev/null)
+if [ -n "$DF_T" ]; then
+  printf "%s\n" "$DF_T" | awk '\''NR>1 && NF>=7 && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ && $5~/^[0-9]+$/ {
+    src=$1; fst=$2; tot=$3; usd=$4; avl=$5; line=$0
+    sub(/^[ \t]+/, "", line)
+    for (i=1; i<=6; i++) sub(/^[^ \t]+[ \t]+/, "", line)
+    gsub(/\037/, " ", src); gsub(/\037/, " ", fst); gsub(/\037/, " ", line)
+    printf "DF\037%s\037%s\037%s\037%s\037%s\037%s\n", src, fst, tot, usd, avl, line
+  }'\''
+else
+  df -P -k 2>/dev/null | awk '\''NR>1 && NF>=6 && $2~/^[0-9]+$/ && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ {
+    src=$1; tot=$2; usd=$3; avl=$4; line=$0
+    sub(/^[ \t]+/, "", line)
+    for (i=1; i<=5; i++) sub(/^[^ \t]+[ \t]+/, "", line)
+    gsub(/\037/, " ", src); gsub(/\037/, " ", line)
+    printf "DF\037%s\037\037%s\037%s\037%s\037%s\n", src, tot, usd, avl, line
+  }'\''
+fi
 HAS_LOCAL_GPU=0
 PMON_PIDS=""
 if command -v nvidia-smi >/dev/null 2>&1; then
@@ -734,11 +764,13 @@ pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Re
     snap.command_groups.clear();
     snap.processes.clear();
     snap.top_procs.clear();
+    snap.storage.clear();
 
     let mut gpu_pid_usage: HashMap<u32, GpuPidUsage> = HashMap::new();
     let mut raw_pmon: Vec<(u32, u32, String, u64)> = Vec::new();
     let mut raw_spmon: Vec<(String, u32, u32, String, u64, String)> = Vec::new();
     let mut raw_procs: Vec<ProcessInfo> = Vec::new();
+    let mut raw_storage: Vec<StorageMount> = Vec::new();
     let mut running_cnt = 0u32;
     let mut slurm_nodes: Vec<SlurmNodeInfo> = Vec::new();
     let mut slurm_jobs: Vec<SlurmJobInfo> = Vec::new();
@@ -1015,12 +1047,35 @@ pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Re
                     });
                 }
             }
+        } else if let Some(rest) = line.strip_prefix("DF\x1f") {
+            let cols: Vec<&str> = rest.splitn(6, '\x1f').collect();
+            if cols.len() == 6 {
+                let source = cols[0].trim();
+                let fs_type = cols[1].trim();
+                let total_kib = cols[2].trim().parse::<u64>().unwrap_or(0);
+                let used_kib = cols[3].trim().parse::<u64>().unwrap_or(0);
+                let avail_kib = cols[4].trim().parse::<u64>().unwrap_or(0);
+                let mount = cols[5].trim_end_matches('\r');
+                if total_kib > 0 && !is_ignored_storage_mount(mount, source, fs_type) {
+                    raw_storage.push(StorageMount {
+                        mount: mount.to_string(),
+                        source: source.to_string(),
+                        fs_type: fs_type.to_string(),
+                        total_kib,
+                        used_kib,
+                        avail_kib,
+                        used_pct: compute_storage_used_pct(used_kib, avail_kib),
+                    });
+                }
+            }
         }
     }
 
     if !got_meta {
         return Err("unexpected probe output".to_string());
     }
+
+    snap.storage = finalize_storage_mounts(raw_storage);
 
     // Merge GPU PMON usage into processes and GPU cards
     let mut pid_meta: HashMap<u32, (String, String)> = HashMap::with_capacity(raw_procs.len());
@@ -1895,5 +1950,48 @@ SLURM_NODE|inval-node|gpu|INVAL|0|16|0.0|0|64000|64000|0|2|gpu:2
         assert_eq!(slurm.avail_cpus, 24);
         assert_eq!(slurm.avail_mem_mib, 96_000);
         assert_eq!(slurm.avail_gpus, 3);
+    }
+
+    #[test]
+    fn parses_remote_df_storage_filters_dedups_and_passes_through_local_view() {
+        let cfg = SshHostConfig {
+            alias: "storage-node".into(),
+            hostname: None,
+            user: None,
+            port: None,
+            source: "config".into(),
+        };
+        let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 1);
+        let payload = concat!(
+            "META2|storage-01|6.8.0|10000|0.10|0.10|0.10|2.0|1000000|64000000|63000000|0|0|0|16\n",
+            "DF\x1ftmpfs\x1ftmpfs\x1f6573856\x1f5220\x1f6568636\x1f/run\n",
+            "DF\x1fdemo.AppImage\x1ffuse.demo.AppImage\x1f343808\x1f343808\x1f0\x1f/tmp/.mount_demo-abc\n",
+            "DF\x1f/dev/loop0\x1fsquashfs\x1f100000\x1f100000\x1f0\x1f/snap/core22/1\n",
+            "DF\x1f/dev/nvme0n1p2\x1fext4\x1f500000000\x1f200000000\x1f275000000\x1f/var/snap/host-bind\n",
+            "DF\x1f/dev/nvme0n1p2\x1fext4\x1f500000000\x1f200000000\x1f275000000\x1f/\n",
+            "DF\x1f/dev/sda1\x1fxfs\x1f8000000000\x1f4000000000\x1f4000000000\x1f/data\n",
+            "DF\x1f10.0.0.5:/shared\x1fnfs4\x1f20000000000\x1f5000000000\x1f15000000000\x1f/mnt/team share\n",
+            "DF\x1f/dev/sdb1\x1fext4\x1f0\x1f0\x1f0\x1f/mnt/empty\n",
+        );
+        parse_remote_probe_output(payload, &mut snap).expect("ok");
+
+        let mounts: Vec<&str> = snap.storage.iter().map(|m| m.mount.as_str()).collect();
+        assert_eq!(mounts, vec!["/", "/data", "/mnt/team share"]);
+        assert_eq!(snap.storage[0].fs_type, "ext4");
+        assert!((snap.storage[0].used_pct - (200_000_000.0 * 100.0 / 475_000_000.0) as f32).abs() < 1e-3);
+        assert_eq!(snap.storage[1].total_kib, 8_000_000_000);
+        assert_eq!(snap.storage[1].used_pct, 50.0);
+        assert_eq!(snap.storage[2].mount, "/mnt/team share");
+        assert_eq!(snap.storage[2].source, "10.0.0.5:/shared");
+
+        let local_view = snap.as_local_view();
+        assert_eq!(local_view.storage.len(), 3);
+        assert_eq!(local_view.storage[2].mount, "/mnt/team share");
+
+        let mut j = Json::with_capacity(512);
+        snap.write_json(&mut j);
+        let json = j.finish();
+        assert!(json.contains("\"storage\":[{"), "json: {json}");
+        assert!(json.contains("\"mount\":\"/mnt/team share\""), "json: {json}");
     }
 }

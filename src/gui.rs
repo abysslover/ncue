@@ -132,7 +132,7 @@ pub mod common {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::gpu::GpuInfo;
-    use crate::procfs::LocalSnapshot;
+    use crate::procfs::{LocalSnapshot, StorageMount};
     use crate::ssh::{first_slurm_node, RemoteNodeSnapshot, SlurmClusterInfo, SshManager};
     use crate::tree::{build_process_tree_filtered, process_matches_query, TreeSort};
     use crate::DashboardSnapshot;
@@ -314,13 +314,40 @@ pub mod common {
     }
 
     pub fn fmt_kib(kib: u64) -> String {
-        if kib >= 1024 * 1024 {
-            format!("{:.1}G", kib as f64 / (1024.0 * 1024.0))
+        const KIB_PER_TIB: u64 = 1024 * 1024 * 1024;
+        const KIB_PER_GIB: u64 = 1024 * 1024;
+        if kib >= KIB_PER_TIB {
+            format!("{:.1}T", kib as f64 / KIB_PER_TIB as f64)
+        } else if kib >= KIB_PER_GIB {
+            format!("{:.1}G", kib as f64 / KIB_PER_GIB as f64)
         } else if kib >= 1024 {
             format!("{:.0}M", kib as f64 / 1024.0)
         } else {
             format!("{kib}K")
         }
+    }
+
+    fn storage_pct_color(pct: f64) -> u32 {
+        if pct >= 85.0 {
+            HOT
+        } else if pct >= 70.0 {
+            WARN
+        } else {
+            OK
+        }
+    }
+
+    fn is_local_storage_mount(m: &StorageMount) -> bool {
+        let fs = m.fs_type.to_ascii_lowercase();
+        if fs.starts_with("fuse.")
+            || matches!(
+                fs.as_str(),
+                "nfs" | "nfs4" | "cifs" | "smb" | "smb3" | "sshfs" | "davfs" | "rclone" | "9p"
+            )
+        {
+            return false;
+        }
+        !m.source.starts_with("//") && !m.source.contains(":/")
     }
 
     pub fn fmt_uptime(sec: u64) -> String {
@@ -409,6 +436,7 @@ pub mod common {
     pub enum ProcMode {
         Tree,
         Flat,
+        Storage,
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -442,6 +470,7 @@ pub mod common {
         ClearFilter,
         ToggleTreeNode(u32),
         ToggleTreeMode,
+        SetProcMode(ProcMode),
         ToggleExpandAll,
         FocusLocal,
         FocusRemote(String),
@@ -748,8 +777,12 @@ pub mod common {
                 HitAction::ToggleTreeMode => {
                     self.proc_mode = match self.proc_mode {
                         ProcMode::Tree => ProcMode::Flat,
-                        ProcMode::Flat => ProcMode::Tree,
+                        ProcMode::Flat | ProcMode::Storage => ProcMode::Tree,
                     };
+                    self.proc_scroll = 0;
+                }
+                HitAction::SetProcMode(mode) => {
+                    self.proc_mode = *mode;
                     self.proc_scroll = 0;
                 }
                 HitAction::ToggleExpandAll => {
@@ -862,6 +895,14 @@ pub mod common {
                 ' ' => self.apply_hit_action(&HitAction::TogglePause, ssh),
                 'w' | 'W' => self.apply_hit_action(&HitAction::OpenWeb, ssh),
                 't' | 'T' => self.apply_hit_action(&HitAction::ToggleTreeMode, ssh),
+                'd' | 'D' => {
+                    let next = if self.proc_mode == ProcMode::Storage {
+                        ProcMode::Tree
+                    } else {
+                        ProcMode::Storage
+                    };
+                    self.apply_hit_action(&HitAction::SetProcMode(next), ssh)
+                }
                 'e' | 'E' => self.apply_hit_action(&HitAction::ToggleExpandAll, ssh),
                 _ => ActionEffect::default(),
             }
@@ -1124,6 +1165,59 @@ pub mod common {
             let cw = self.surf.char_w().max(1);
             let tw = (label.chars().count() as i32) * cw;
             let tx = x + ((w - tw) / 2).max(4);
+            let text_y = if self.surf.is_windows() {
+                y + h - 6
+            } else {
+                y + h - 7
+            };
+            self.text_trunc(tx, text_y, label, (w - 4).max(cw), fg, true);
+            self.hits.push(HitRect {
+                x,
+                y,
+                w,
+                h,
+                action,
+            });
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn tab_button(
+            &mut self,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            label: &str,
+            active: bool,
+            action: HitAction,
+        ) {
+            let hovered = self.is_hovered(x, y, w, h);
+            let bg = if active {
+                ACCENT_BG
+            } else if hovered {
+                HOVER_BG
+            } else {
+                PANEL2
+            };
+            let fg = if active {
+                ACCENT
+            } else if hovered {
+                TEXT
+            } else {
+                MUTED
+            };
+            let brd = if active {
+                if hovered { TEXT } else { ACCENT }
+            } else if hovered {
+                ACCENT
+            } else {
+                BORDER
+            };
+            self.fill(x, y, w, h, bg);
+            self.stroke(x, y, w, h, brd);
+            let cw = self.surf.char_w().max(1);
+            let tw = (label.chars().count() as i32) * cw;
+            let tx = x + ((w - tw) / 2).max(3);
             let text_y = if self.surf.is_windows() {
                 y + h - 6
             } else {
@@ -1513,8 +1607,18 @@ pub mod common {
         let left_w = ((w - pad * 2 - gap) * 35) / 100;
         let right_w = w - pad * 2 - gap - left_w;
 
+        let remote_offline = host.remote_meta.is_some_and(|r| r.status != "online");
         render_groups_panel(c, pad, split_y, left_w, split_h, host.local, ui);
-        render_process_panel(c, pad + left_w + gap, split_y, right_w, split_h, host.local, ui);
+        render_process_panel(
+            c,
+            pad + left_w + gap,
+            split_y,
+            right_w,
+            split_h,
+            host.local,
+            remote_offline,
+            ui,
+        );
         render_footer_strip(c, pad, h - footer_h - pad, w - pad * 2, footer_h, host.nodes, ui);
     }
 
@@ -2179,6 +2283,7 @@ pub mod common {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_process_panel<D: DrawSurface>(
         c: &mut Canvas<'_, D>,
         rx: i32,
@@ -2186,6 +2291,7 @@ pub mod common {
         right_w: i32,
         split_h: i32,
         l: &LocalSnapshot,
+        remote_offline: bool,
         ui: &mut UiState,
     ) {
         c.scroll_zones.push(ScrollZone {
@@ -2195,54 +2301,98 @@ pub mod common {
             h: split_h,
             target: ScrollTarget::Processes,
         });
-        let is_tree = ui.proc_mode == ProcMode::Tree;
         c.panel(rx, split_y, right_w, split_h, "", "");
 
-        let mut bx = rx + right_w - 10;
-        for (s, lbl) in [
-            (SortKey::Pid, "PID"),
-            (SortKey::Gpu, "GPU"),
-            (SortKey::Cpu, "CPU"),
-            (SortKey::Mem, "MEM"),
-        ] {
-            bx -= 44;
-            c.button(bx, split_y + 5, 40, 20, lbl, ui.sort == s, HitAction::Sort(s));
+        let narrow_tabs = right_w < 520;
+        let compact_hdr = right_w < 580;
+        let mut bx = rx + right_w - if narrow_tabs { 8 } else { 10 };
+
+        if ui.proc_mode != ProcMode::Storage {
+            let sort_w = if compact_hdr { 32 } else { 40 };
+            let sort_gap = if compact_hdr { 2 } else { 4 };
+            for (s, lbl) in [
+                (SortKey::Pid, "PID"),
+                (SortKey::Gpu, "GPU"),
+                (SortKey::Cpu, "CPU"),
+                (SortKey::Mem, "MEM"),
+            ] {
+                bx -= sort_w;
+                c.button(bx, split_y + 5, sort_w, 20, lbl, ui.sort == s, HitAction::Sort(s));
+                bx -= sort_gap;
+            }
+            bx -= if compact_hdr { 4 } else { 6 };
         }
-        bx -= 54;
-        c.button(
+
+        let tab_storage_lbl = if narrow_tabs { "DISK" } else { "STORAGE" };
+        let tab_tree_w = if narrow_tabs { 40 } else { 46 };
+        let tab_flat_w = if narrow_tabs { 40 } else { 46 };
+        let tab_stor_w = if narrow_tabs { 40 } else { 68 };
+        let tab_gap = 2;
+
+        bx -= tab_stor_w;
+        c.tab_button(
             bx,
             split_y + 5,
-            48,
+            tab_stor_w,
             20,
-            if is_tree { "TREE" } else { "FLAT" },
-            is_tree,
-            HitAction::ToggleTreeMode,
+            tab_storage_lbl,
+            ui.proc_mode == ProcMode::Storage,
+            HitAction::SetProcMode(ProcMode::Storage),
         );
-        if is_tree {
-            bx -= 54;
+        bx -= tab_flat_w + tab_gap;
+        c.tab_button(
+            bx,
+            split_y + 5,
+            tab_flat_w,
+            20,
+            "FLAT",
+            ui.proc_mode == ProcMode::Flat,
+            HitAction::SetProcMode(ProcMode::Flat),
+        );
+        bx -= tab_tree_w + tab_gap;
+        c.tab_button(
+            bx,
+            split_y + 5,
+            tab_tree_w,
+            20,
+            "TREE",
+            ui.proc_mode == ProcMode::Tree,
+            HitAction::SetProcMode(ProcMode::Tree),
+        );
+
+        let ctrl_gap = if compact_hdr { 4 } else { 6 };
+        if ui.proc_mode == ProcMode::Tree {
+            let exp_w = if compact_hdr { 40 } else { 50 };
+            bx -= exp_w + ctrl_gap;
             c.button(
                 bx,
                 split_y + 5,
-                50,
+                exp_w,
                 20,
                 if ui.expand_all { "-ALL" } else { "+ALL" },
                 ui.expand_all,
                 HitAction::ToggleExpandAll,
             );
         }
-        bx -= 34;
+
+        let srch_w = if compact_hdr { 22 } else { 28 };
+        bx -= srch_w + ctrl_gap;
         c.button(
             bx,
             split_y + 5,
-            28,
+            srch_w,
             20,
             "/",
             ui.search_active || !ui.search_query.is_empty(),
             HitAction::StartSearch,
         );
-        if ui.group_filter.is_some() || !ui.search_query.is_empty() {
-            bx -= 58;
-            c.button(bx, split_y + 5, 54, 20, "CLEAR", false, HitAction::ClearFilter);
+
+        let show_clear = (ui.proc_mode != ProcMode::Storage && ui.group_filter.is_some())
+            || !ui.search_query.is_empty();
+        if show_clear {
+            let clr_w = if compact_hdr { 46 } else { 54 };
+            bx -= clr_w + ctrl_gap;
+            c.button(bx, split_y + 5, clr_w, 20, "CLEAR", false, HitAction::ClearFilter);
         }
 
         let avail_title_px = (bx - (rx + 18)).max(0);
@@ -2252,10 +2402,28 @@ pub mod common {
             MUTED
         };
 
-        if is_tree {
-            render_tree_panel(c, rx, split_y, right_w, split_h, bx, avail_title_px, title_clr, l, ui);
-        } else {
-            render_flat_panel(c, rx, split_y, right_w, split_h, bx, avail_title_px, title_clr, l, ui);
+        match ui.proc_mode {
+            ProcMode::Tree => {
+                render_tree_panel(c, rx, split_y, right_w, split_h, bx, avail_title_px, title_clr, l, ui);
+            }
+            ProcMode::Flat => {
+                render_flat_panel(c, rx, split_y, right_w, split_h, bx, avail_title_px, title_clr, l, ui);
+            }
+            ProcMode::Storage => {
+                render_storage_panel(
+                    c,
+                    rx,
+                    split_y,
+                    right_w,
+                    split_h,
+                    bx,
+                    avail_title_px,
+                    title_clr,
+                    l,
+                    remote_offline,
+                    ui,
+                );
+            }
         }
     }
 
@@ -2680,6 +2848,235 @@ pub mod common {
                 cmdline: p.cmdline.clone(),
             });
             py += p_row_h;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_storage_panel<D: DrawSurface>(
+        c: &mut Canvas<'_, D>,
+        rx: i32,
+        split_y: i32,
+        right_w: i32,
+        split_h: i32,
+        btn_left_x: i32,
+        avail_title_px: i32,
+        title_clr: u32,
+        l: &LocalSnapshot,
+        remote_offline: bool,
+        ui: &mut UiState,
+    ) {
+        let cw = c.surf.char_w().max(1);
+        let hdr_y = split_y + 44;
+        let row_h = 24;
+        let visible_rows = ((split_h - 60) / row_h).max(1) as usize;
+
+        let q_lower = ui.search_query.trim().to_ascii_lowercase();
+        let mounts: Vec<&StorageMount> = l
+            .storage
+            .iter()
+            .filter(|m| {
+                if q_lower.is_empty() {
+                    true
+                } else {
+                    m.mount.to_ascii_lowercase().contains(&q_lower)
+                        || m.source.to_ascii_lowercase().contains(&q_lower)
+                        || m.fs_type.to_ascii_lowercase().contains(&q_lower)
+                }
+            })
+            .collect();
+
+        let max_scroll = mounts.len().saturating_sub(visible_rows);
+        if ui.proc_scroll > max_scroll {
+            ui.proc_scroll = max_scroll;
+        }
+        let range = fmt_scroll_range(ui.proc_scroll, visible_rows, mounts.len());
+
+        // Header title + local capacity summary + scroll range
+        let (title_slot, range_x) = if let Some(ref r) = range {
+            let r_px = (r.chars().count() as i32) * cw + 6;
+            if avail_title_px >= r_px + 40 {
+                (avail_title_px - r_px, Some(btn_left_x - r_px))
+            } else if avail_title_px >= r_px {
+                (0, Some(btn_left_x - r_px))
+            } else {
+                (avail_title_px, None)
+            }
+        } else {
+            (avail_title_px, None)
+        };
+
+        if title_slot >= cw {
+            let title = if ui.search_active {
+                format!("SEARCH: /{}|", ui.search_query)
+            } else if !ui.search_query.is_empty() {
+                format!("FILTER: /{}", ui.search_query)
+            } else if !l.storage.is_empty() {
+                let local_only: Vec<&StorageMount> = l
+                    .storage
+                    .iter()
+                    .filter(|m| is_local_storage_mount(m))
+                    .collect();
+                let sum_iter: &[&StorageMount] = if !local_only.is_empty() {
+                    &local_only
+                } else {
+                    &mounts
+                };
+                let sum_used: u64 = sum_iter.iter().map(|m| m.used_kib).sum();
+                let sum_tot: u64 = sum_iter.iter().map(|m| m.total_kib).sum();
+                let full = format!(
+                    "STORAGE (df) | {} vols | {} / {}",
+                    l.storage.len(),
+                    fmt_kib(sum_used),
+                    fmt_kib(sum_tot)
+                );
+                let med = format!("STORAGE (df) ({} vols)", l.storage.len());
+                if (full.chars().count() as i32) * cw <= title_slot {
+                    full
+                } else if (med.chars().count() as i32) * cw <= title_slot {
+                    med
+                } else if 12 * cw <= title_slot {
+                    "STORAGE (df)".to_string()
+                } else {
+                    "STORAGE".to_string()
+                }
+            } else if 12 * cw <= title_slot {
+                "STORAGE (df)".to_string()
+            } else {
+                "STORAGE".to_string()
+            };
+            c.text_trunc(rx + 12, split_y + 20, &title, title_slot, title_clr, true);
+        }
+        if let (Some(ref r), Some(rx_pos)) = (range, range_x) {
+            c.text(rx_pos, split_y + 20, r, MUTED);
+        }
+
+        // Responsive column geometry (right-anchored numeric columns, flexible MOUNT on left)
+        let inner_x = rx + 12;
+        let inner_right = rx + right_w - 14;
+        let avail_w = (inner_right - inner_x).max(160);
+        let show_type = avail_w >= 520;
+        let type_w = if show_type { (12 * cw).max(88) } else { 0 };
+        let bar_w = if avail_w >= 680 {
+            110
+        } else if avail_w >= 520 {
+            80
+        } else {
+            64
+        };
+        let pct_w = 6 * cw;
+        let free_w = 7 * cw;
+        let used_tot_w = 15 * cw;
+        let col_gap = 8;
+
+        let mut cx_r = inner_right;
+        let type_x = if show_type {
+            cx_r -= type_w;
+            let x = cx_r;
+            cx_r -= col_gap;
+            Some(x)
+        } else {
+            None
+        };
+        cx_r -= bar_w;
+        let bar_x = cx_r;
+        cx_r -= 6 + pct_w;
+        let pct_x = cx_r;
+        cx_r -= col_gap + free_w;
+        let free_x = cx_r;
+        cx_r -= col_gap + used_tot_w;
+        let used_tot_x = cx_r;
+        let mount_w = (used_tot_x - col_gap - inner_x).max(48);
+
+        c.text_trunc(inner_x, hdr_y, "MOUNT", mount_w, MUTED, true);
+        c.text_trunc(used_tot_x, hdr_y, "USED / TOTAL", used_tot_w, MUTED, true);
+        c.text_trunc(free_x, hdr_y, "FREE", free_w, MUTED, true);
+        c.text_trunc(pct_x, hdr_y, "USE%", pct_w + 6 + bar_w, MUTED, true);
+        if let Some(tx) = type_x {
+            c.text_trunc(tx, hdr_y, "TYPE", type_w, MUTED, true);
+        }
+        c.hline(rx + 8, hdr_y + 6, right_w - 16, BORDER);
+
+        if mounts.is_empty() {
+            let msg = if remote_offline && l.storage.is_empty() {
+                "Host is offline/probing - storage unavailable".to_string()
+            } else if l.storage.is_empty() {
+                "No storage mounts reported".to_string()
+            } else {
+                format!("No storage mounts match '/{}'", ui.search_query.trim())
+            };
+            c.text_trunc(rx + 14, hdr_y + 28, &msg, right_w - 28, MUTED, false);
+            return;
+        }
+
+        c.scrollbar(
+            rx + right_w - 8,
+            hdr_y + 10,
+            split_h - 60,
+            ui.proc_scroll,
+            visible_rows,
+            mounts.len(),
+        );
+
+        let mut ry = hdr_y + 10;
+        for (idx, m) in mounts
+            .iter()
+            .skip(ui.proc_scroll)
+            .take(visible_rows)
+            .enumerate()
+        {
+            let row_abs = ui.proc_scroll + idx;
+            let hover_id = 0x5000_0000_u64 | (row_abs as u64);
+            let is_hovered = ui.hovered_id == Some(hover_id);
+            if is_hovered || idx % 2 == 1 {
+                c.fill(
+                    rx + 8,
+                    ry,
+                    right_w - 18,
+                    row_h,
+                    if is_hovered { ACCENT_BG } else { ROW_ALT },
+                );
+            }
+
+            let baseline_y = ry + 16;
+            let pct = m.used_pct as f64;
+            let pct_clr = storage_pct_color(pct);
+
+            let used_s = fmt_kib(m.used_kib);
+            let tot_s = fmt_kib(m.total_kib);
+            let free_s = fmt_kib(m.avail_kib);
+            let used_tot_s = format!("{used_s} / {tot_s}");
+            let pct_s = format!("{pct:5.1}%");
+
+            c.text_trunc(inner_x, baseline_y, &m.mount, mount_w, TEXT, true);
+            c.text_trunc(used_tot_x, baseline_y, &used_tot_s, used_tot_w, TEXT, false);
+            c.text_trunc(free_x, baseline_y, &free_s, free_w, MUTED, false);
+            c.text_trunc(pct_x, baseline_y, &pct_s, pct_w, pct_clr, true);
+            c.bar(bar_x, ry + 8, bar_w, 8, pct, pct_clr);
+            if let Some(tx) = type_x {
+                c.text_trunc(tx, baseline_y, &m.fs_type, type_w, MUTED, false);
+            }
+
+            let dev = if m.source.is_empty() {
+                "-".to_string()
+            } else {
+                m.source.clone()
+            };
+            c.hovers.push(HoverZone {
+                id: hover_id,
+                x: rx + 8,
+                y: ry,
+                w: right_w - 18,
+                h: row_h,
+                title: m.mount.clone(),
+                stats: format!(
+                    "Used {used_s} / Total {tot_s} (Free {free_s})  {pct:.1}%  [{}]",
+                    m.fs_type
+                ),
+                cwd: dev.clone(),
+                cmdline: format!("device={dev}  fs={}  mount={}", m.fs_type, m.mount),
+            });
+
+            ry += row_h;
         }
     }
 
@@ -3260,7 +3657,7 @@ pub mod common {
         let w = c.w;
         let h = c.h;
         let bw = 540.min((w - 40).max(120));
-        let bh = 310.min((h - 40).max(120));
+        let bh = 328.min((h - 40).max(120));
         let bx = ((w - bw) / 2).max(0);
         let by = ((h - bh) / 2).max(0);
         c.fill(bx, by, bw, bh, MODAL_BG);
@@ -3284,15 +3681,16 @@ pub mod common {
         );
         c.hline(bx + 12, by + 36, bw - 24, BORDER);
         let lines = [
-            "/           Inline search (PID / comm / cmdline / cwd)",
+            "/           Inline search (PID / comm / cmdline / mount)",
             "1 / 2       Switch between LOCAL dashboard and SSH overview",
             "m / c / g / p  Sort by MEM / CPU / GPU / PID",
             "t / e       Toggle TREE vs FLAT / Expand or Collapse all",
+            "d           Storage (df) tab",
             "s           Discover & re-probe all SSH nodes",
             "Space       Pause / Resume live sampling",
             "w           Open embedded TypeScript Web dashboard",
             "Backspace   Clear filter/search or return from ProxyJump",
-            "Up/Dn/Wheel Scroll hovered panel (Groups / Slurm / Tree)",
+            "Up/Dn/Wheel Scroll hovered panel (Groups / Slurm / Tree / Disk)",
             "? / h       Toggle this shortcut guide",
             "Esc / q     Close help/search, or quit ncue window",
             "Click       Command group = filter | Slurm node = ProxyJump",
@@ -3372,11 +3770,12 @@ mod tests {
     use std::sync::Arc;
 
     use super::common::{
-        draw_tooltip, fmt_scroll_range, render_frame, reset_host_view_state, Canvas, DrawSurface,
-        HitAction, HostFocus, HoverZone, NavKey, ProcMode, ScrollTarget, UiState, ViewTab,
+        draw_tooltip, fmt_kib, fmt_scroll_range, render_frame, reset_host_view_state, Canvas,
+        DrawSurface, HitAction, HostFocus, HoverZone, NavKey, ProcMode, ScrollTarget, UiState,
+        ViewTab,
     };
     use crate::gpu::{GpuInfo, GpuProcess};
-    use crate::procfs::{CommandGroup, LocalSnapshot, MemInfo, ProcessInfo};
+    use crate::procfs::{CommandGroup, LocalSnapshot, MemInfo, ProcessInfo, StorageMount};
     use crate::ssh::{
         RemoteNodeSnapshot, SlurmClusterInfo, SlurmJobInfo, SlurmNodeInfo, SshManager,
     };
@@ -3607,6 +4006,7 @@ mod tests {
             command_groups: command_groups.clone(),
             processes: processes.clone(),
             top_procs: Vec::new(),
+            storage: Vec::new(),
             error: None,
             updated_ms: 1_700_000_000_000,
         }];
@@ -3642,6 +4042,7 @@ mod tests {
                 command_groups: Vec::new(),
                 processes: Vec::new(),
                 top_procs: Vec::new(),
+                storage: Vec::new(),
                 error: None,
                 updated_ms: 1_700_000_000_000,
             });
@@ -3673,6 +4074,7 @@ mod tests {
                 proc_running: 4,
                 command_groups,
                 processes,
+                storage: Vec::new(),
             },
             gpus,
             nodes,
@@ -3910,5 +4312,220 @@ mod tests {
             .expect("SlurmNodes scroll zone");
         assert!(ui.apply_wheel(sn.x + 10, sn.y + 10, 3, &canvas.scroll_zones));
         assert_eq!(ui.slurm_node_scroll, 3);
+    }
+
+    #[test]
+    fn fmt_kib_formats_tib_gib_mib_kib() {
+        const TIB: u64 = 1024 * 1024 * 1024;
+        assert_eq!(fmt_kib(15 * TIB), "15.0T");
+        assert_eq!(fmt_kib((3.7 * TIB as f64).round() as u64), "3.7T");
+        assert_eq!(fmt_kib(TIB), "1.0T");
+        assert_eq!(fmt_kib(512 * 1024 * 1024), "512.0G");
+        assert_eq!(fmt_kib(256 * 1024), "256M");
+        assert_eq!(fmt_kib(512), "512K");
+    }
+
+    #[test]
+    fn storage_shortcut_and_tab_click_switching() {
+        let ssh = test_ssh_manager();
+        let mut ui = UiState::new(false);
+        assert_eq!(ui.proc_mode, ProcMode::Tree);
+
+        // `d` switches Tree -> Storage and resets scroll
+        ui.proc_scroll = 5;
+        let eff = ui.apply_char('d', &ssh);
+        assert!(eff.redraw);
+        assert_eq!(ui.proc_mode, ProcMode::Storage);
+        assert_eq!(ui.proc_scroll, 0);
+
+        // `d` again switches Storage -> Tree and resets scroll
+        ui.proc_scroll = 4;
+        ui.apply_char('d', &ssh);
+        assert_eq!(ui.proc_mode, ProcMode::Tree);
+        assert_eq!(ui.proc_scroll, 0);
+
+        // `t` switches Tree -> Flat; `d` switches Flat -> Storage; `t` returns Storage -> Tree
+        ui.apply_char('t', &ssh);
+        assert_eq!(ui.proc_mode, ProcMode::Flat);
+        ui.apply_char('d', &ssh);
+        assert_eq!(ui.proc_mode, ProcMode::Storage);
+        ui.proc_scroll = 3;
+        ui.apply_char('t', &ssh);
+        assert_eq!(ui.proc_mode, ProcMode::Tree);
+        assert_eq!(ui.proc_scroll, 0);
+
+        // Direct SetProcMode hit actions
+        ui.proc_scroll = 8;
+        ui.apply_hit_action(&HitAction::SetProcMode(ProcMode::Storage), &ssh);
+        assert_eq!(ui.proc_mode, ProcMode::Storage);
+        assert_eq!(ui.proc_scroll, 0);
+
+        ui.apply_hit_action(&HitAction::SetProcMode(ProcMode::Flat), &ssh);
+        assert_eq!(ui.proc_mode, ProcMode::Flat);
+    }
+
+    #[test]
+    fn storage_panel_renders_multi_tib_at_760x480_and_wide_without_oob_hits() {
+        const TIB: u64 = 1024 * 1024 * 1024;
+        let mut snap = stress_snapshot();
+        snap.local.storage = vec![
+            StorageMount {
+                mount: "/".to_string(),
+                source: "/dev/nvme0n1p2".to_string(),
+                fs_type: "ext4".to_string(),
+                total_kib: 500 * 1024 * 1024,
+                used_kib: 330 * 1024 * 1024,
+                avail_kib: 150 * 1024 * 1024,
+                used_pct: 66.2,
+            },
+            StorageMount {
+                mount: "/data".to_string(),
+                source: "/dev/md0".to_string(),
+                fs_type: "ext4".to_string(),
+                total_kib: 15 * TIB,
+                used_kib: 10 * TIB,
+                avail_kib: 5 * TIB,
+                used_pct: 73.1,
+            },
+            StorageMount {
+                mount: "/ssd2".to_string(),
+                source: "/dev/nvme1n1p1".to_string(),
+                fs_type: "ext4".to_string(),
+                total_kib: (3.7 * TIB as f64).round() as u64,
+                used_kib: (3.3 * TIB as f64).round() as u64,
+                avail_kib: (0.4 * TIB as f64).round() as u64,
+                used_pct: 89.2,
+            },
+        ];
+
+        let ssh = test_ssh_manager();
+        let mut ui = UiState::new(false);
+        ui.proc_mode = ProcMode::Storage;
+
+        // Narrow 760x480: shortened DISK tab, zero OOB hit rects, no sort/+ALL clutter
+        let mut surf = MockSurface::new(false);
+        let mut canvas = Canvas::new(&mut surf, 760, 480, -1, -1);
+        render_frame(&mut canvas, &snap, &mut ui);
+        assert_hits_in_bounds(&canvas.hits, 760, 480);
+        assert!(
+            !canvas
+                .hits
+                .iter()
+                .any(|h| matches!(h.action, HitAction::Sort(_) | HitAction::ToggleExpandAll)),
+            "sort and +ALL buttons must be hidden in Storage mode"
+        );
+        assert_eq!(
+            canvas
+                .hovers
+                .iter()
+                .filter(|z| z.id >= 0x5000_0000)
+                .count(),
+            3,
+            "expected hover tooltip zone for each mount"
+        );
+
+        // Clicking TREE tab switches back to Tree mode
+        let tree_btn = canvas
+            .hits
+            .iter()
+            .find(|h| h.action == HitAction::SetProcMode(ProcMode::Tree))
+            .expect("TREE tab hit rect");
+        ui.apply_click(tree_btn.x + 2, tree_btn.y + 2, &canvas.hits, &ssh);
+        assert_eq!(ui.proc_mode, ProcMode::Tree);
+
+        assert!(surf.has_text("DISK"), "expected narrow DISK tab label");
+        assert!(surf.has_text("STORAGE (df)"), "expected STORAGE (df) title");
+        assert!(surf.has_text("/data"));
+        assert!(surf.has_text("10.0T / 15.0T"));
+        assert!(surf.has_text("3.7T"));
+
+        // Wide 1320x820: full STORAGE tab and TYPE column
+        ui.proc_mode = ProcMode::Storage;
+        let mut surf_wide = MockSurface::new(false);
+        let mut canvas_wide = Canvas::new(&mut surf_wide, 1320, 820, -1, -1);
+        render_frame(&mut canvas_wide, &snap, &mut ui);
+        assert_hits_in_bounds(&canvas_wide.hits, 1320, 820);
+        assert!(surf_wide.has_text("STORAGE"), "expected wide STORAGE tab label");
+        assert!(surf_wide.has_text("TYPE"), "expected TYPE column at wide width");
+        assert!(surf_wide.has_text("ext4"));
+
+        // Empty local storage state
+        let mut empty_snap = stress_snapshot();
+        empty_snap.local.storage.clear();
+        let mut surf_empty = MockSurface::new(false);
+        let mut canvas_empty = Canvas::new(&mut surf_empty, 760, 480, -1, -1);
+        render_frame(&mut canvas_empty, &empty_snap, &mut ui);
+        assert!(surf_empty.has_text("No storage mounts reported"));
+
+        // Offline remote host storage state
+        empty_snap.nodes[0].status = "offline".to_string();
+        empty_snap.nodes[0].storage.clear();
+        ui.host_focus = HostFocus::Remote(empty_snap.nodes[0].alias.clone());
+        let mut surf_off = MockSurface::new(false);
+        let mut canvas_off = Canvas::new(&mut surf_off, 1024, 700, -1, -1);
+        render_frame(&mut canvas_off, &empty_snap, &mut ui);
+        assert!(surf_off.has_text("Host is offline/probing - storage unavailable"));
+    }
+
+    #[test]
+    fn storage_panel_filters_by_search_query() {
+        const TIB: u64 = 1024 * 1024 * 1024;
+        let mut snap = stress_snapshot();
+        snap.local.storage = vec![
+            StorageMount {
+                mount: "/".to_string(),
+                source: "/dev/nvme0n1p2".to_string(),
+                fs_type: "ext4".to_string(),
+                total_kib: 500 * 1024 * 1024,
+                used_kib: 200 * 1024 * 1024,
+                avail_kib: 300 * 1024 * 1024,
+                used_pct: 40.0,
+            },
+            StorageMount {
+                mount: "/data".to_string(),
+                source: "/dev/md0".to_string(),
+                fs_type: "xfs".to_string(),
+                total_kib: 15 * TIB,
+                used_kib: 10 * TIB,
+                avail_kib: 5 * TIB,
+                used_pct: 66.7,
+            },
+            StorageMount {
+                mount: "/mnt/gdrive".to_string(),
+                source: "gdrive:".to_string(),
+                fs_type: "fuse.rclone".to_string(),
+                total_kib: 2 * TIB,
+                used_kib: 100 * 1024 * 1024,
+                avail_kib: 2 * TIB,
+                used_pct: 4.9,
+            },
+        ];
+
+        let mut ui = UiState::new(false);
+        ui.proc_mode = ProcMode::Storage;
+        ui.search_query = "RCLONE".to_string();
+
+        let mut surf = MockSurface::new(false);
+        let mut canvas = Canvas::new(&mut surf, 1024, 700, -1, -1);
+        render_frame(&mut canvas, &snap, &mut ui);
+        assert_hits_in_bounds(&canvas.hits, 1024, 700);
+        assert_eq!(
+            canvas
+                .hovers
+                .iter()
+                .filter(|z| z.id >= 0x5000_0000)
+                .count(),
+            1
+        );
+        assert!(surf.has_text("FILTER: /RCLONE"));
+        assert!(surf.has_text("/mnt/gdrive"));
+        assert!(!surf.has_text("/data"));
+
+        // Help overlay lists d shortcut
+        ui.show_help = true;
+        let mut surf_help = MockSurface::new(false);
+        let mut canvas_help = Canvas::new(&mut surf_help, 760, 480, -1, -1);
+        render_frame(&mut canvas_help, &snap, &mut ui);
+        assert!(surf_help.has_text("Storage (df) tab"));
     }
 }

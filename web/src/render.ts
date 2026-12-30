@@ -1,5 +1,5 @@
-import { buildProcessTree, escHtml, filterAndSortProcs, fmtKib, fmtMib, fmtUptime, heatColor, pctLevel } from "./format.ts";
-import type { DashboardSnapshot, GpuInfo, LocalSnapshot, RemoteNodeSnapshot, SortKey } from "./types.ts";
+import { buildProcessTree, escHtml, filterAndSortProcs, filterStorage, fmtKib, fmtMib, fmtUptime, heatColor, pctLevel, storagePctLevel } from "./format.ts";
+import type { DashboardSnapshot, GpuInfo, LocalSnapshot, ProcViewMode, RemoteNodeSnapshot, SortKey, StorageMount } from "./types.ts";
 
 export interface UiState {
   activeTab: "local" | "cluster" | string;
@@ -7,7 +7,7 @@ export interface UiState {
   query: string;
   groupFilter: string | null;
   paused: boolean;
-  treeMode: boolean;
+  viewMode: ProcViewMode;
   expandAll: boolean;
   expandedPids: Set<number>;
 }
@@ -87,6 +87,7 @@ export function remoteAsLocal(node: RemoteNodeSnapshot): LocalSnapshot {
     proc_running: node.proc_running || 0,
     command_groups: node.command_groups || [],
     processes: node.processes || [],
+    storage: node.storage ?? [],
   };
 }
 
@@ -228,15 +229,53 @@ export function renderLocalDashboard(
       .join("");
   }
 
-  // Process Tree (collapsed by default) or Flat Table
+  // Process Tree (collapsed by default), Flat Table, or Storage (df)
   const clearBtn = document.getElementById("clearFilterBtn");
-  if (clearBtn) clearBtn.hidden = !state.groupFilter && !state.query;
-  setText("procPanelTitle", state.treeMode ? "PROCESS TREE (CLICK TO EXPAND)" : "PROCESSES (FLAT)");
+  if (clearBtn) {
+    clearBtn.hidden = state.viewMode === "storage"
+      ? !state.query
+      : !state.groupFilter && !state.query;
+  }
+  const procTableWrap = document.getElementById("procTableWrap");
+  const storageView = document.getElementById("storageView");
+  const procPanelSub = document.getElementById("procPanelSub");
+
+  if (state.viewMode === "storage") {
+    setText("procPanelTitle", "STORAGE (DF)");
+    const mounts: StorageMount[] = l.storage ?? [];
+    const filtered = filterStorage(mounts, state.query);
+    if (procPanelSub) {
+      if (!remoteOnline) {
+        procPanelSub.textContent = `Host is ${overrideHost?.remote?.status || "offline"}`;
+      } else if (mounts.length > 0) {
+        const totalCap = mounts.reduce((s, m) => s + (m.total_kib > 0 ? m.total_kib : 0), 0);
+        const totalUsed = mounts.reduce((s, m) => s + (m.used_kib > 0 ? m.used_kib : 0), 0);
+        const countLabel = state.query.trim()
+          ? `${filtered.length}/${mounts.length} vols`
+          : `${mounts.length} ${mounts.length === 1 ? "vol" : "vols"}`;
+        procPanelSub.textContent = `${countLabel} · ${fmtKib(totalUsed)} / ${fmtKib(totalCap)} · df (10s refresh)`;
+      } else {
+        procPanelSub.textContent = "0 vols · df (10s refresh)";
+      }
+      procPanelSub.hidden = false;
+    }
+    if (procTableWrap) procTableWrap.hidden = true;
+    if (storageView) {
+      storageView.hidden = false;
+      renderStorageView(storageView, mounts, filtered, state.query, remoteOnline, overrideHost?.remote?.status);
+    }
+    return;
+  }
+
+  if (procPanelSub) procPanelSub.hidden = true;
+  if (procTableWrap) procTableWrap.hidden = false;
+  if (storageView) storageView.hidden = true;
+  setText("procPanelTitle", state.viewMode === "tree" ? "PROCESS TREE (CLICK TO EXPAND)" : "PROCESSES (FLAT)");
 
   const tbody = document.getElementById("procBody");
   if (tbody) {
     const maxRss = Math.max(1, ...l.processes.map((p) => p.rss_kib));
-    if (state.treeMode) {
+    if (state.viewMode === "tree") {
       const rows = buildProcessTree(
         l.processes,
         state.sortBy,
@@ -481,6 +520,61 @@ export function renderClusterView(container: HTMLElement, snap: DashboardSnapsho
     `<div class="table-wrap"><table><thead><tr>` +
     `<th>NODE</th><th>STATUS</th><th class="num">RTT</th><th class="num">CPU%</th><th class="num">MEMORY</th><th>GPU</th><th>TOP MEMORY CMD</th><th></th>` +
     `</tr></thead><tbody>${rows.join("")}</tbody></table></div></section>`;
+}
+
+function renderStorageView(
+  container: HTMLElement,
+  allMounts: StorageMount[],
+  filtered: StorageMount[],
+  query: string,
+  remoteOnline: boolean,
+  remoteStatus?: string,
+): void {
+  if (!remoteOnline) {
+    const st = remoteStatus || "offline";
+    container.innerHTML = `<div class="storage-empty muted mono">Host is ${escHtml(st)}</div>`;
+    return;
+  }
+  if (allMounts.length === 0) {
+    container.innerHTML = `<div class="storage-empty muted mono">No storage mounts reported</div>`;
+    return;
+  }
+  if (filtered.length === 0) {
+    container.innerHTML = `<div class="storage-empty muted mono">No mounts matching &quot;${escHtml(query.trim())}&quot;</div>`;
+    return;
+  }
+
+  const head =
+    `<div class="storage-head">` +
+    `<span>MOUNT</span><span>FS</span><span>USAGE</span>` +
+    `<span class="num">USED / TOTAL</span><span class="num">FREE</span><span>DEVICE</span>` +
+    `</div>`;
+
+  const rows = filtered
+    .map((m) => {
+      const pct = Number.isFinite(m.used_pct) ? Math.max(0, Math.min(100, m.used_pct)) : 0;
+      const lvl = storagePctLevel(pct);
+      const pctCls = lvl === "hot" ? "hot-val" : lvl === "warn" ? "warn-val" : "ok-val";
+      const fsLabel = m.fs_type || "unknown";
+      const srcLabel = m.source || "-";
+      const tipTitle = `${m.mount} (${fsLabel})`;
+      const tipStats = `Used ${fmtKib(m.used_kib)} (${pct.toFixed(1)}%) | Free ${fmtKib(m.avail_kib)} | Total ${fmtKib(m.total_kib)}`;
+      const tipMount = `${m.mount} · fs ${fsLabel}`;
+      return `<div class="storage-row" tabindex="0" data-mount="${escHtml(m.mount)}" data-tip-title="${escHtml(tipTitle)}" data-tip-stats="${escHtml(tipStats)}" data-tip-l1="device" data-tip-cwd="${escHtml(srcLabel)}" data-tip-l2="mount" data-tip-cmd="${escHtml(tipMount)}">` +
+        `<div class="st-mount mono" title="${escHtml(m.mount)}">${escHtml(m.mount)}</div>` +
+        `<div class="st-fs mono"><span class="fs-pill" title="${escHtml(fsLabel)}">${escHtml(fsLabel)}</span></div>` +
+        `<div class="st-usage">` +
+        `<div class="bar-track storage-bar"><div class="bar-fill ${lvl}" style="width:${pct.toFixed(1)}%"></div></div>` +
+        `<span class="st-pct num mono ${pctCls}">${pct.toFixed(1)}%</span>` +
+        `</div>` +
+        `<div class="st-cap num mono">${fmtKib(m.used_kib)} <span class="muted">/ ${fmtKib(m.total_kib)}</span></div>` +
+        `<div class="st-free num mono muted">${fmtKib(m.avail_kib)}</div>` +
+        `<div class="st-dev mono muted" title="${escHtml(srcLabel)}">${escHtml(srcLabel)}</div>` +
+        `</div>`;
+    })
+    .join("");
+
+  container.innerHTML = `${head}<div class="storage-list">${rows}</div>`;
 }
 
 function setText(id: string, value: string): void {

@@ -41,6 +41,16 @@ export interface ProcessInfo {
   gpu_devs: string;
 }
 
+export interface StorageMount {
+  mount: string;
+  source: string;
+  fs_type: string;
+  total_kib: number;
+  used_kib: number;
+  avail_kib: number;
+  used_pct: number;
+}
+
 export interface LocalSnapshot {
   hostname: string;
   kernel: string;
@@ -55,6 +65,7 @@ export interface LocalSnapshot {
   proc_running: number;
   command_groups: CommandGroup[];
   processes: ProcessInfo[];
+  storage?: StorageMount[];
 }
 
 export interface GpuProcess {
@@ -177,6 +188,7 @@ export interface RemoteNodeSnapshot {
   command_groups: CommandGroup[];
   processes: ProcessInfo[];
   top_procs: RemoteProcInfo[];
+  storage?: StorageMount[];
   error: string | null;
   updated_ms: number;
 }
@@ -191,3 +203,4 @@ export interface DashboardSnapshot {
 }
 
 export type SortKey = "mem" | "cpu" | "gpu" | "pid";
+export type ProcViewMode = "tree" | "flat" | "storage";

@@ -8,7 +8,7 @@ import {
   renderSlurmBand,
   type UiState,
 } from "./render.ts";
-import type { DashboardSnapshot, SortKey } from "./types.ts";
+import type { DashboardSnapshot, ProcViewMode, SortKey } from "./types.ts";
 
 const state: UiState = {
   activeTab: "local",
@@ -16,7 +16,7 @@ const state: UiState = {
   query: "",
   groupFilter: null,
   paused: false,
-  treeMode: true,
+  viewMode: "tree",
   expandAll: false,
   expandedPids: new Set<number>(),
 };
@@ -57,6 +57,7 @@ function captureFocus(): FocusKey | null {
     ["tab", "data-tab"],
     ["group", "data-group"],
     ["treePid", "data-tree-pid"],
+    ["mount", "data-mount"],
     ["gpuPid", "data-gpu-pid"],
     ["pid", "data-pid"],
     ["probe", "data-probe"],
@@ -102,6 +103,34 @@ function syncIntervalUi(ms: number): void {
   for (const b of seg.querySelectorAll<HTMLButtonElement>("button[data-ms]")) {
     b.classList.toggle("active", Number(b.dataset.ms) === ms);
   }
+}
+
+function syncViewModeUi(): void {
+  const seg = document.getElementById("viewModeSeg");
+  if (seg) {
+    for (const b of seg.querySelectorAll<HTMLButtonElement>("button[data-mode]")) {
+      const active = b.dataset.mode === state.viewMode;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+  const expBtn = document.getElementById("expandAllBtn");
+  if (expBtn) expBtn.hidden = state.viewMode !== "tree";
+  const sortSeg = document.getElementById("sortSeg");
+  if (sortSeg) sortSeg.hidden = state.viewMode === "storage";
+  const searchInput = document.getElementById("searchInput") as HTMLInputElement | null;
+  if (searchInput) {
+    searchInput.placeholder = state.viewMode === "storage"
+      ? "Filter mount / device / fs..."
+      : "Filter cmd / cwd / pid...";
+  }
+}
+
+function setViewMode(mode: ProcViewMode): void {
+  if (state.viewMode === mode) return;
+  state.viewMode = mode;
+  syncViewModeUi();
+  redraw();
 }
 
 function setSort(sort: SortKey): void {
@@ -245,13 +274,15 @@ function wireEvents(): void {
 
   const showTip = (el: HTMLElement, clientX?: number, clientY?: number, pinned = false) => {
     if (!tip) return;
-    const cwd = el.dataset.tipCwd || "(permission denied or unavailable)";
-    const cmd = el.dataset.tipCmd || "";
+    const l1 = el.dataset.tipL1 || "cwd";
+    const l2 = el.dataset.tipL2 || "cmd";
+    const v1 = el.dataset.tipCwd || "(permission denied or unavailable)";
+    const v2 = el.dataset.tipCmd || "";
     tip.innerHTML =
       `<div class="tip-title mono">${escHtml(el.dataset.tipTitle || "")}</div>` +
       `<div class="tip-stats mono">${escHtml(el.dataset.tipStats || "")}</div>` +
-      `<div class="tip-cwd mono">cwd: ${escHtml(cwd)}</div>` +
-      `<div class="tip-cmd mono">cmd: ${escHtml(cmd)}</div>`;
+      `<div class="tip-cwd mono">${escHtml(l1)}: ${escHtml(v1)}</div>` +
+      `<div class="tip-cmd mono">${escHtml(l2)}: ${escHtml(v2)}</div>`;
     tip.classList.toggle("pinned", pinned);
     tip.hidden = false;
 
@@ -334,6 +365,10 @@ function wireEvents(): void {
     if (groupRow?.dataset.group) {
       const name = groupRow.dataset.group;
       state.groupFilter = state.groupFilter === name ? null : name;
+      if (state.groupFilter && state.viewMode === "storage") {
+        state.viewMode = "tree";
+        syncViewModeUi();
+      }
       if (touchTap) {
         tipPinnedKey = groupRow.dataset.tipTitle || "";
         showTip(groupRow, undefined, undefined, true);
@@ -366,6 +401,10 @@ function wireEvents(): void {
       const input = document.getElementById("searchInput") as HTMLInputElement | null;
       state.query = gpuChip.dataset.pid;
       state.groupFilter = null;
+      if (state.viewMode === "storage") {
+        state.viewMode = "tree";
+        syncViewModeUi();
+      }
       if (input) input.value = state.query;
       redraw();
       return;
@@ -420,23 +459,24 @@ function wireEvents(): void {
     redraw();
   });
 
-  // Tree / Flat & Expand-All buttons
-  const treeBtn = document.getElementById("treeModeBtn");
+  // Tree / Flat / Storage mode switch & Expand-All button
+  const viewModeSeg = document.getElementById("viewModeSeg");
   const expBtn = document.getElementById("expandAllBtn");
-  treeBtn?.addEventListener("click", () => {
-    state.treeMode = !state.treeMode;
-    treeBtn.textContent = state.treeMode ? "Tree" : "Flat";
-    treeBtn.classList.toggle("active", state.treeMode);
-    if (expBtn) expBtn.hidden = !state.treeMode;
-    redraw();
+  viewModeSeg?.addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-mode]");
+    if (!btn?.dataset.mode) return;
+    hideTip();
+    setViewMode(btn.dataset.mode as ProcViewMode);
   });
   expBtn?.addEventListener("click", () => {
+    if (state.viewMode !== "tree") return;
     state.expandAll = !state.expandAll;
     if (!state.expandAll) state.expandedPids.clear();
     expBtn.textContent = state.expandAll ? "-All" : "+All";
     expBtn.classList.toggle("active", state.expandAll);
     redraw();
   });
+  syncViewModeUi();
 
   // Floating hover tooltip (mouse hover + keyboard focusin/focusout)
   document.addEventListener("mousemove", (e) => {
@@ -571,9 +611,13 @@ function wireEvents(): void {
       e.preventDefault();
       pauseBtn?.click();
     } else if (key === "t") {
-      treeBtn?.click();
+      hideTip();
+      setViewMode(state.viewMode === "tree" ? "flat" : "tree");
+    } else if (key === "d") {
+      hideTip();
+      setViewMode("storage");
     } else if (key === "e") {
-      expBtn?.click();
+      if (state.viewMode === "tree") expBtn?.click();
     } else if (e.key === "1") {
       if (state.activeTab !== "local") {
         state.activeTab = "local";

@@ -1,5 +1,7 @@
 use std::collections::{HashMap, HashSet};
 #[cfg(unix)]
+use std::ffi::{c_char, CString};
+#[cfg(unix)]
 use std::fs;
 #[cfg(unix)]
 use std::path::PathBuf;
@@ -16,10 +18,35 @@ pub use crate::win_proc::{
 };
 
 #[cfg(unix)]
+#[repr(C)]
+#[derive(Default)]
+struct StatVfs {
+    f_bsize: usize,
+    f_frsize: usize,
+    f_blocks: usize,
+    f_bfree: usize,
+    f_bavail: usize,
+    f_files: usize,
+    f_ffree: usize,
+    f_favail: usize,
+    f_fsid: usize,
+    #[cfg(target_pointer_width = "32")]
+    __f_unused: i32,
+    f_flag: usize,
+    f_namemax: usize,
+    f_type: u32,
+    __f_spare: [i32; 5],
+}
+
+#[cfg(unix)]
 extern "C" {
     fn sysconf(name: i32) -> i64;
     fn getuid() -> u32;
+    fn statvfs(path: *const c_char, buf: *mut StatVfs) -> i32;
 }
+
+#[cfg(unix)]
+const STORAGE_REFRESH_SECS: u64 = 10;
 
 #[cfg(unix)]
 const SC_CLK_TCK: i32 = 2;
@@ -80,6 +107,31 @@ pub struct CommandGroup {
 }
 
 #[derive(Clone, Debug)]
+pub struct StorageMount {
+    pub mount: String,
+    pub source: String,
+    pub fs_type: String,
+    pub total_kib: u64,
+    pub used_kib: u64,
+    pub avail_kib: u64,
+    pub used_pct: f32,
+}
+
+impl StorageMount {
+    pub fn write_json(&self, j: &mut Json) {
+        j.obj_begin();
+        j.field_str("mount", &self.mount);
+        j.field_str("source", &self.source);
+        j.field_str("fs_type", &self.fs_type);
+        j.field_u64("total_kib", self.total_kib);
+        j.field_u64("used_kib", self.used_kib);
+        j.field_u64("avail_kib", self.avail_kib);
+        j.field_f64("used_pct", self.used_pct as f64);
+        j.obj_end();
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct LocalSnapshot {
     pub hostname: String,
     pub kernel: String,
@@ -94,6 +146,7 @@ pub struct LocalSnapshot {
     pub proc_running: u32,
     pub command_groups: Vec<CommandGroup>,
     pub processes: Vec<ProcessInfo>,
+    pub storage: Vec<StorageMount>,
 }
 
 impl LocalSnapshot {
@@ -168,6 +221,12 @@ impl LocalSnapshot {
         }
         j.arr_end();
 
+        j.field_arr_begin("storage");
+        for m in &self.storage {
+            m.write_json(j);
+        }
+        j.arr_end();
+
         j.obj_end();
     }
 }
@@ -183,6 +242,8 @@ pub struct ProcCollector {
     prev_core_cpu: Vec<CpuTimes>,
     prev_proc_ticks: HashMap<u32, u64>,
     prev_instant: Option<Instant>,
+    cached_storage: Vec<StorageMount>,
+    storage_refreshed_at: Option<Instant>,
 }
 
 #[cfg(unix)]
@@ -217,6 +278,8 @@ impl ProcCollector {
             prev_core_cpu: Vec::new(),
             prev_proc_ticks: HashMap::with_capacity(512),
             prev_instant: None,
+            cached_storage: Vec::new(),
+            storage_refreshed_at: None,
         }
     }
 
@@ -266,6 +329,14 @@ impl ProcCollector {
         let command_groups = build_command_groups(&all_procs, mem.total_kib, 20);
         let processes = select_top_processes(&mut all_procs, 180);
 
+        let need_storage = self
+            .storage_refreshed_at
+            .is_none_or(|t| now.duration_since(t).as_secs() >= STORAGE_REFRESH_SECS);
+        if need_storage {
+            self.cached_storage = read_linux_storage_mounts();
+            self.storage_refreshed_at = Some(now);
+        }
+
         LocalSnapshot {
             hostname: self.hostname.clone(),
             kernel: self.kernel.clone(),
@@ -280,6 +351,7 @@ impl ProcCollector {
             proc_running,
             command_groups,
             processes,
+            storage: self.cached_storage.clone(),
         }
     }
 
@@ -955,6 +1027,256 @@ pub fn select_top_processes(procs: &mut Vec<ProcessInfo>, limit: usize) -> Vec<P
     out
 }
 
+const IGNORED_STORAGE_FS_TYPES: &[&str] = &[
+    "tmpfs",
+    "devtmpfs",
+    "proc",
+    "sysfs",
+    "cgroup",
+    "cgroup2",
+    "devpts",
+    "efivarfs",
+    "squashfs",
+    "overlay",
+    "autofs",
+    "tracefs",
+    "debugfs",
+    "hugetlbfs",
+    "mqueue",
+    "pstore",
+    "securityfs",
+    "binfmt_misc",
+    "configfs",
+    "rpc_pipefs",
+    "nsfs",
+    "ramfs",
+    "fusectl",
+    "fuse.portal",
+    "fuse.gvfsd-fuse",
+    "fuse.lxcfs",
+    "bpf",
+    "selinuxfs",
+    "pipefs",
+    "sockfs",
+    "anon_inodefs",
+];
+
+const IGNORED_STORAGE_MOUNT_PREFIXES: &[&str] = &[
+    "/snap",
+    "/run",
+    "/sys",
+    "/proc",
+    "/dev",
+    "/var/lib/docker",
+    "/var/lib/containers",
+];
+
+/// Computes `df`-style usage percentage: `used / (used + avail) * 100`, clamped to `0..=100`.
+pub fn compute_storage_used_pct(used_kib: u64, avail_kib: u64) -> f32 {
+    let denom = (used_kib as f64) + (avail_kib as f64);
+    if denom > 0.0 {
+        (((used_kib as f64) * 100.0) / denom).clamp(0.0, 100.0) as f32
+    } else {
+        0.0
+    }
+}
+
+/// Unescapes octal sequences (`\040`, `\011`, `\012`, `\134`, etc.) found in `/proc/mounts`.
+pub fn unescape_mount_path(raw: &str) -> String {
+    if !raw.contains('\\') {
+        return raw.to_string();
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let b1 = bytes[i + 1];
+            let b2 = bytes[i + 2];
+            let b3 = bytes[i + 3];
+            if (b'0'..=b'3').contains(&b1)
+                && (b'0'..=b'7').contains(&b2)
+                && (b'0'..=b'7').contains(&b3)
+            {
+                let val = ((b1 - b'0') << 6) | ((b2 - b'0') << 3) | (b3 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Returns true if a mount point or filesystem type is pseudo/noise and should be filtered out.
+pub fn is_ignored_storage_mount(mount: &str, source: &str, fs_type: &str) -> bool {
+    if mount.is_empty() {
+        return true;
+    }
+    if mount.starts_with("/tmp/.mount_") {
+        return true;
+    }
+    for prefix in IGNORED_STORAGE_MOUNT_PREFIXES {
+        if mount == *prefix
+            || (mount.starts_with(prefix) && mount.as_bytes().get(prefix.len()) == Some(&b'/'))
+        {
+            return true;
+        }
+    }
+    if IGNORED_STORAGE_FS_TYPES.contains(&fs_type) {
+        return true;
+    }
+    if fs_type.starts_with("fuse.")
+        && fs_type
+            .get(fs_type.len().saturating_sub(9)..)
+            .is_some_and(|s| s.eq_ignore_ascii_case(".AppImage"))
+    {
+        return true;
+    }
+    if fs_type.is_empty()
+        && (IGNORED_STORAGE_FS_TYPES.contains(&source)
+            || source == "udev"
+            || source
+                .get(source.len().saturating_sub(9)..)
+                .is_some_and(|s| s.eq_ignore_ascii_case(".AppImage")))
+    {
+        return true;
+    }
+    false
+}
+
+fn prefers_mount_path(candidate: &str, existing: &str) -> bool {
+    match (candidate == "/", existing == "/") {
+        (true, false) => true,
+        (false, true) => false,
+        _ => (candidate.len(), candidate) < (existing.len(), existing),
+    }
+}
+
+fn storage_sort_rank(m: &StorageMount) -> u8 {
+    if m.mount == "/" {
+        0
+    } else if m.source.starts_with("/dev/") {
+        1
+    } else {
+        2
+    }
+}
+
+/// Filters zero-size entries, deduplicates bind mounts sharing `(source, total_kib)` keeping the
+/// shortest mount path (preferring `/`), and sorts `/` first, then `/dev/*` by `total_kib` desc,
+/// then other/network/FUSE mounts by mount path.
+pub fn finalize_storage_mounts(mounts: Vec<StorageMount>) -> Vec<StorageMount> {
+    let mut by_key: HashMap<(String, u64), StorageMount> = HashMap::with_capacity(mounts.len());
+    let mut unkeyed: Vec<StorageMount> = Vec::new();
+
+    for m in mounts {
+        if m.total_kib == 0 {
+            continue;
+        }
+        if m.source.is_empty() {
+            unkeyed.push(m);
+            continue;
+        }
+        let key = (m.source.clone(), m.total_kib);
+        match by_key.get_mut(&key) {
+            Some(existing) => {
+                if prefers_mount_path(&m.mount, &existing.mount) {
+                    *existing = m;
+                }
+            }
+            None => {
+                by_key.insert(key, m);
+            }
+        }
+    }
+
+    let mut out: Vec<StorageMount> = by_key.into_values().chain(unkeyed).collect();
+    out.sort_by(|a, b| {
+        let ra = storage_sort_rank(a);
+        let rb = storage_sort_rank(b);
+        ra.cmp(&rb).then_with(|| {
+            if ra == 1 {
+                b.total_kib
+                    .cmp(&a.total_kib)
+                    .then_with(|| a.mount.cmp(&b.mount))
+            } else {
+                a.mount.cmp(&b.mount)
+            }
+        })
+    });
+    out
+}
+
+#[cfg(unix)]
+fn read_linux_storage_mounts() -> Vec<StorageMount> {
+    let Ok(raw) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    let mut seen_mounts: HashSet<String> = HashSet::with_capacity(32);
+    let mut mounts: Vec<StorageMount> = Vec::with_capacity(16);
+
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(raw_source) = parts.next() else {
+            continue;
+        };
+        let Some(raw_mount) = parts.next() else {
+            continue;
+        };
+        let Some(fs_type) = parts.next() else {
+            continue;
+        };
+
+        let source = unescape_mount_path(raw_source);
+        let mount = unescape_mount_path(raw_mount);
+        if is_ignored_storage_mount(&mount, &source, fs_type) {
+            continue;
+        }
+        if !seen_mounts.insert(mount.clone()) {
+            continue;
+        }
+
+        let Ok(c_path) = CString::new(mount.as_bytes()) else {
+            continue;
+        };
+        let mut st = StatVfs::default();
+        if unsafe { statvfs(c_path.as_ptr(), &mut st) } != 0 {
+            continue;
+        }
+        let frsize = if st.f_frsize > 0 {
+            st.f_frsize as u128
+        } else {
+            st.f_bsize as u128
+        };
+        if frsize == 0 || st.f_blocks == 0 {
+            continue;
+        }
+        let total_kib = ((st.f_blocks as u128).saturating_mul(frsize) / 1024) as u64;
+        if total_kib == 0 {
+            continue;
+        }
+        let avail_kib = ((st.f_bavail as u128).saturating_mul(frsize) / 1024) as u64;
+        let free_kib = ((st.f_bfree as u128).saturating_mul(frsize) / 1024) as u64;
+        let used_kib = total_kib.saturating_sub(free_kib);
+        let used_pct = compute_storage_used_pct(used_kib, avail_kib);
+
+        mounts.push(StorageMount {
+            mount,
+            source,
+            fs_type: fs_type.to_string(),
+            total_kib,
+            used_kib,
+            avail_kib,
+            used_pct,
+        });
+    }
+
+    finalize_storage_mounts(mounts)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1056,5 +1378,111 @@ SwapFree:        3500000 kB
         assert_eq!(groups[1].rss_kib, 800_000);
         assert_eq!(groups[1].gpu_mem_mib, 350);
         assert_eq!(groups[1].gpu_kind, "C+G");
+    }
+
+    #[test]
+    fn unescapes_proc_mounts_octal_sequences() {
+        assert_eq!(unescape_mount_path("/mnt/my\\040drive"), "/mnt/my drive");
+        assert_eq!(
+            unescape_mount_path("/mnt/a\\011b\\012c\\134d"),
+            "/mnt/a\tb\nc\\d"
+        );
+        assert_eq!(unescape_mount_path("/data/한글\\040경로"), "/data/한글 경로");
+        assert_eq!(unescape_mount_path("/plain/path"), "/plain/path");
+    }
+
+    #[test]
+    fn filters_pseudo_fs_appimage_snap_and_system_prefixes() {
+        assert!(is_ignored_storage_mount("/run", "tmpfs", "tmpfs"));
+        assert!(is_ignored_storage_mount("/run/user/1000", "tmpfs", "tmpfs"));
+        assert!(is_ignored_storage_mount("/dev/shm", "tmpfs", "tmpfs"));
+        assert!(is_ignored_storage_mount(
+            "/snap/firefox/9322",
+            "/dev/loop12",
+            "squashfs"
+        ));
+        assert!(is_ignored_storage_mount(
+            "/tmp/.mount_demo-XXXXXX",
+            "demo.AppImage",
+            "fuse.demo.AppImage"
+        ));
+        assert!(is_ignored_storage_mount(
+            "/mnt/custom_app",
+            "tool.AppImage",
+            "fuse.tool.AppImage"
+        ));
+        assert!(is_ignored_storage_mount(
+            "/home/u/doc",
+            "portal",
+            "fuse.portal"
+        ));
+        assert!(is_ignored_storage_mount(
+            "/var/lib/docker/overlay2/abc/merged",
+            "overlay",
+            "overlay"
+        ));
+        assert!(is_ignored_storage_mount(
+            "/var/lib/containers/storage/overlay",
+            "overlay",
+            "ext4"
+        ));
+
+        // Real mounts must pass through
+        assert!(!is_ignored_storage_mount("/", "/dev/nvme1n1p3", "ext4"));
+        assert!(!is_ignored_storage_mount("/data", "/dev/sda1", "ext4"));
+        assert!(!is_ignored_storage_mount(
+            "/home/user/cloud",
+            "gdrive:",
+            "fuse.rclone"
+        ));
+        assert!(!is_ignored_storage_mount(
+            "/mnt/nas",
+            "10.0.0.5:/export",
+            "nfs4"
+        ));
+    }
+
+    #[test]
+    fn deduplicates_bind_mounts_and_sorts_cleanly() {
+        let mk = |mount: &str, source: &str, fs_type: &str, total: u64, used: u64, avail: u64| {
+            StorageMount {
+                mount: mount.into(),
+                source: source.into(),
+                fs_type: fs_type.into(),
+                total_kib: total,
+                used_kib: used,
+                avail_kib: avail,
+                used_pct: compute_storage_used_pct(used, avail),
+            }
+        };
+
+        let input = vec![
+            mk("/var/snap/firefox/common/host-hunspell", "/dev/nvme1n1p3", "ext4", 1_000_000, 600_000, 350_000),
+            mk("/home/u/z-nfs", "nas:/z", "nfs4", 50_000_000, 1_000_000, 49_000_000),
+            mk("/ssd2", "/dev/nvme0n1p1", "ext4", 4_000_000, 2_000_000, 1_800_000),
+            mk("/data", "/dev/sda1", "ext4", 15_000_000, 10_000_000, 4_000_000),
+            mk("/data/bind/sub", "/dev/sda1", "ext4", 15_000_000, 10_000_000, 4_000_000),
+            mk("/", "/dev/nvme1n1p3", "ext4", 1_000_000, 600_000, 350_000),
+            mk("/home/u/gdrive", "gdrive:", "fuse.rclone", 30_000_000, 100_000, 29_900_000),
+            mk("/empty", "/dev/sdb1", "ext4", 0, 0, 0),
+        ];
+
+        let out = finalize_storage_mounts(input);
+        let mounts: Vec<&str> = out.iter().map(|m| m.mount.as_str()).collect();
+        assert_eq!(
+            mounts,
+            vec!["/", "/data", "/ssd2", "/home/u/gdrive", "/home/u/z-nfs"]
+        );
+    }
+
+    #[test]
+    fn computes_df_style_used_percentage() {
+        // Matches df: used / (used + avail) * 100 (excludes root-reserved gap)
+        let pct = compute_storage_used_pct(600, 350);
+        let expected = (600.0_f64 * 100.0 / 950.0) as f32;
+        assert!((pct - expected).abs() < 1e-4, "pct={pct} expected={expected}");
+        assert_eq!(compute_storage_used_pct(0, 0), 0.0);
+        assert_eq!(compute_storage_used_pct(100, 0), 100.0);
+        assert_eq!(compute_storage_used_pct(0, 100), 0.0);
     }
 }

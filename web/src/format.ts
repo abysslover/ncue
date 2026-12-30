@@ -1,9 +1,14 @@
-import type { ProcessInfo, SortKey } from "./types.ts";
+import type { ProcessInfo, SortKey, StorageMount } from "./types.ts";
+
+const KIB_MIB = 1024;
+const KIB_GIB = 1024 * 1024;
+const KIB_TIB = 1024 * 1024 * 1024;
 
 export function fmtKib(kib: number): string {
   if (!Number.isFinite(kib) || kib <= 0) return "0M";
-  if (kib >= 1024 * 1024) return `${(kib / (1024 * 1024)).toFixed(1)}G`;
-  if (kib >= 1024) return `${(kib / 1024).toFixed(kib >= 100 * 1024 ? 0 : 1)}M`;
+  if (kib >= KIB_TIB) return `${(kib / KIB_TIB).toFixed(kib >= 100 * KIB_TIB ? 0 : 1)}T`;
+  if (kib >= KIB_GIB) return `${(kib / KIB_GIB).toFixed(kib >= 100 * KIB_GIB ? 0 : 1)}G`;
+  if (kib >= KIB_MIB) return `${(kib / KIB_MIB).toFixed(kib >= 100 * KIB_MIB ? 0 : 1)}M`;
   return `${Math.round(kib)}K`;
 }
 
@@ -35,6 +40,22 @@ export function pctLevel(pct: number): "ok" | "warn" | "hot" {
   if (pct >= 85) return "hot";
   if (pct >= 60) return "warn";
   return "ok";
+}
+
+export function storagePctLevel(pct: number): "ok" | "warn" | "hot" {
+  if (pct >= 85) return "hot";
+  if (pct >= 70) return "warn";
+  return "ok";
+}
+
+export function filterStorage(mounts: StorageMount[], query: string): StorageMount[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return mounts.slice();
+  return mounts.filter((m) =>
+    m.mount.toLowerCase().includes(q) ||
+    m.source.toLowerCase().includes(q) ||
+    m.fs_type.toLowerCase().includes(q)
+  );
 }
 
 export function heatColor(pct: number): string {

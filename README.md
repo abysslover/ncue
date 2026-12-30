@@ -16,8 +16,8 @@ Designed around strict resource budgets:
   - **Linux**: double-buffered `libX11.so.6` window. **Windows**: double-buffered ClearType Win32 GDI window (`Consolas`).
 - **HOST | GPU split `TOP MEMORY COMMANDS`**:
   - Groups processes by command and ranks by combined Host RAM + GPU VRAM with Cyan (`HOST`) | Purple (`GPU`) split bars and GPU usage mode badges (`C` Compute, `G` Graphics, `C+G` Both).
-- **Collapsed-by-default Process Tree + Hover Tooltips**:
-  - Right panel shows a collapsible `[+]`/`[-]` process tree with subtree Host/GPU/CPU rollups, `TREE`/`FLAT` toggle, and `+ALL`/`-ALL`.
+- **Collapsed-by-default Process Tree, Storage (`df`) Tab & Hover Tooltips**:
+  - Right panel shows a collapsible `[+]`/`[-]` process tree with subtree Host/GPU/CPU rollups, `TREE`/`FLAT`/`STORAGE` tabs, and `+ALL`/`-ALL`.
   - Hovering any command group or process row displays a floating tooltip with `PID/PPID`, `HOST | GPU`, `cwd:` working directory, and full `cmd:` command line.
 - **Unified SSH Multi-Node Perspective & Automatic Slurm Cluster View**:
   - Automatically discovers active `ssh` / `ssh.exe` sessions and `~/.ssh/config` hosts (zero hardcoded hosts).
@@ -60,17 +60,18 @@ Copy-Item .\ncue-windows-x86_64.exe "$env:USERPROFILE\bin\ncue.exe"
 
 | Key | Action |
 |---|---|
-| `/` | Inline search across PID, command, cmdline, `cwd`, and user |
+| `/` | Inline search across PID, command, cmdline, `cwd`, user, and storage mounts |
 | `?` / `h` | Toggle shortcut reference overlay |
 | `1` / `2` | Switch between LOCAL dashboard and SSH overview (GUI) |
 | `m` / `c` / `g` / `p` | Sort by MEM / CPU / GPU / PID (GUI & TUI) |
 | `t` / `e` | Toggle TREE vs FLAT / Expand or collapse all |
+| `d` | Toggle Storage (`df`) view — Native GUI (`TREE \| FLAT \| STORAGE` tab + `d`), Web UI (`Tree \| Flat \| Storage` + `d`), and TUI (`d`) |
 | `Enter` | Commit active search; in TUI Tree mode, expand/collapse selected row |
 | `s` / `r` | Discover & re-probe all SSH nodes (`r` also forces immediate TUI refresh) |
 | `Space` | Pause / resume live telemetry |
 | `w` | Open embedded TypeScript Web dashboard (GUI) |
 | `Backspace` | Clear active search/filter or return from ProxyJump node (GUI) |
-| `Up` / `Down` / `PgUp` / `PgDn` / Wheel | Navigate / scroll hovered panel or TUI process list |
+| `Up` / `Down` / `PgUp` / `PgDn` / Wheel | Navigate / scroll hovered panel or TUI process / storage list |
 | `Esc` / `q` | Close help/search modal, or close window / quit TUI |
 
 ## Prerequisites (Building from Source)

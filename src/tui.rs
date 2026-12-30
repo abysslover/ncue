@@ -10,7 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::gpu::{GpuCollector, GpuInfo};
-use crate::procfs::{self_rss_kib, ProcCollector, ProcessInfo};
+use crate::procfs::{self_rss_kib, ProcCollector, ProcessInfo, StorageMount};
 use crate::ssh::SshManager;
 use crate::tree::{build_process_tree_filtered, process_matches_query, TreeRow, TreeSort};
 use crate::DashboardSnapshot;
@@ -372,6 +372,7 @@ impl SortBy {
 pub(crate) struct TuiState {
     pub sort: SortBy,
     pub tree_mode: bool,
+    pub show_storage: bool,
     pub expand_all: bool,
     pub expanded_pids: HashSet<u32>,
     pub search_active: bool,
@@ -387,6 +388,7 @@ impl Default for TuiState {
         Self {
             sort: SortBy::Mem,
             tree_mode: false,
+            show_storage: false,
             expand_all: false,
             expanded_pids: HashSet::new(),
             search_active: false,
@@ -425,7 +427,9 @@ fn fmt_mib(mib: u64) -> String {
 }
 
 fn fmt_kib(kib: u64) -> String {
-    if kib >= 1024 * 1024 {
+    if kib >= 1024 * 1024 * 1024 {
+        format!("{:.1}T", kib as f64 / (1024.0 * 1024.0 * 1024.0))
+    } else if kib >= 1024 * 1024 {
         format!("{:.1}G", kib as f64 / (1024.0 * 1024.0))
     } else if kib >= 1024 {
         format!("{:.0}M", kib as f64 / 1024.0)
@@ -507,8 +511,28 @@ fn build_tui_tree<'a>(procs: &'a [ProcessInfo], state: &TuiState) -> Vec<TreeRow
     )
 }
 
+fn filtered_storage_mounts<'a>(
+    mounts: &'a [StorageMount],
+    search_query: &str,
+) -> Vec<&'a StorageMount> {
+    let q = search_query.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return mounts.iter().collect();
+    }
+    mounts
+        .iter()
+        .filter(|m| {
+            m.mount.to_ascii_lowercase().contains(&q)
+                || m.source.to_ascii_lowercase().contains(&q)
+                || m.fs_type.to_ascii_lowercase().contains(&q)
+        })
+        .collect()
+}
+
 fn total_visible_rows(snap: &DashboardSnapshot, state: &TuiState) -> usize {
-    if state.tree_mode {
+    if state.show_storage {
+        filtered_storage_mounts(&snap.local.storage, &state.search_query).len()
+    } else if state.tree_mode {
         build_tui_tree(&snap.local.processes, state).len()
     } else {
         sorted_flat_procs(&snap.local.processes, state.sort, &state.search_query).len()
@@ -549,14 +573,15 @@ fn render_help_overlay(color: bool, cols: usize, rows: usize) -> String {
     let inner = box_w.saturating_sub(4);
     let border = format!("+{}+", "-".repeat(box_w.saturating_sub(2)));
 
-    let entries: [(&str, &str); 12] = [
-        ("/", "Inline search (PID, comm, cmdline, cwd, user)"),
+    let entries: [(&str, &str); 13] = [
+        ("/", "Inline search (PID, comm, cmdline, cwd, user, disk)"),
         ("Enter", "Commit search | In Tree: expand/collapse row"),
         ("Backspace", "Search: delete char | Normal: clear filter"),
         ("t", "Toggle FLAT <-> TREE process view"),
+        ("d", "Storage (df) view"),
         ("e", "Expand all / collapse all tree rows"),
         ("m / c / g / p", "Sort by MEM (Host+GPU) / CPU / GPU / PID"),
-        ("Up / Down", "Move selected process row"),
+        ("Up / Down", "Move selected process / storage row"),
         ("PgUp / PgDn", "Jump 8 rows up / down"),
         ("Space", "Pause / resume live telemetry"),
         ("s / r", "Probe all SSH nodes / force immediate refresh"),
@@ -755,7 +780,7 @@ pub(crate) fn render_tui_frame_sized(
     if interactive {
         let _ = writeln!(
             out,
-            "\n{b}TOP MEMORY (HOST|GPU){rst}  {dim}[/]find [t]ree [e]xp [m/c/g/p] [?]help [q/Esc]{rst}"
+            "\n{b}TOP MEMORY (HOST|GPU){rst}  {dim}[/]find [t]ree [d]isk [e]xp [m/c/g/p] [?]help [q/Esc]{rst}"
         );
     } else {
         let _ = writeln!(
@@ -815,7 +840,83 @@ pub(crate) fn render_tui_frame_sized(
         SortBy::Pid => "PID",
     };
 
-    if interactive && state.tree_mode {
+    if interactive && state.show_storage {
+        let mounts = filtered_storage_mounts(&l.storage, &state.search_query);
+        sync_viewport(state, mounts.len(), proc_rows);
+        let range_tag = if mounts.len() > proc_rows {
+            let end = (state.proc_scroll + proc_rows).min(mounts.len());
+            format!(" [{}-{}/{}]", state.proc_scroll + 1, end, mounts.len())
+        } else {
+            String::new()
+        };
+        let mount_word = if mounts.len() == 1 { "mount" } else { "mounts" };
+        let base_hdr = trunc_chars(
+            &format!("STORAGE (df) ({} {mount_word}){range_tag}", mounts.len()),
+            cols,
+        );
+        let search_suffix =
+            format_search_badge(state, cols.saturating_sub(base_hdr.chars().count()), color);
+        let _ = writeln!(out, "\n{b}{base_hdr}{rst}{search_suffix}");
+
+        let (type_w, bar_w) = if cols >= 100 {
+            (12usize, 14usize)
+        } else if cols >= 76 {
+            (10usize, 10usize)
+        } else {
+            (8usize, 6usize)
+        };
+        let bar_col_w = bar_w + 2;
+        let fixed_w = 1 + type_w + 1 + 7 + 1 + 7 + 1 + 7 + 1 + 6 + 1 + bar_col_w;
+        let mount_w = cols.saturating_sub(fixed_w).clamp(10, 42);
+        let hdr_line = format!(
+            "{:<mount_w$} {:<type_w$} {:>7} {:>7} {:>7} {:>6} {:<bar_col_w$}",
+            "MOUNT", "TYPE", "USED", "AVAIL", "TOTAL", "USE%", "USAGE",
+        );
+        let _ = writeln!(out, "{dim}{}{rst}", trunc_chars(&hdr_line, cols));
+
+        if mounts.is_empty() {
+            if !state.search_query.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{dim}  (no matching mounts for '/{}'){rst}",
+                    trunc_chars(&state.search_query, cols.saturating_sub(33).max(8))
+                );
+            } else {
+                let _ = writeln!(out, "{dim}  (no storage mounts reported){rst}");
+            }
+        } else {
+            for (offset, m) in mounts
+                .iter()
+                .skip(state.proc_scroll)
+                .take(proc_rows)
+                .enumerate()
+            {
+                let idx = state.proc_scroll + offset;
+                let pct = (m.used_pct as f64).clamp(0.0, 100.0);
+                let pct_clr = if pct >= 85.0 {
+                    red
+                } else if pct >= 70.0 {
+                    yel
+                } else {
+                    grn
+                };
+                let prefix = format!(
+                    "{:<mount_w$} {:<type_w$} {:>7} {:>7} {:>7} ",
+                    trunc_chars(&m.mount, mount_w),
+                    trunc_chars(&m.fs_type, type_w),
+                    fmt_kib(m.used_kib),
+                    fmt_kib(m.avail_kib),
+                    fmt_kib(m.total_kib),
+                );
+                let usage = format!("{:>5.1}% [{}]", pct, bar(pct, bar_w));
+                if idx == state.selected_row && color {
+                    let _ = writeln!(out, "{rev}{prefix}{pct_clr}{usage}{rst}");
+                } else {
+                    let _ = writeln!(out, "{prefix}{pct_clr}{usage}{rst}");
+                }
+            }
+        }
+    } else if interactive && state.tree_mode {
         let tree_rows = build_tui_tree(&l.processes, state);
         sync_viewport(state, tree_rows.len(), proc_rows);
         let range_tag = if tree_rows.len() > proc_rows {
@@ -1534,17 +1635,30 @@ pub(crate) fn handle_tui_key(
             state.proc_scroll = 0;
             TuiAction::Redraw
         }
+        TuiKey::Char('d') | TuiKey::Char('D') => {
+            state.show_storage = !state.show_storage;
+            state.selected_row = 0;
+            state.proc_scroll = 0;
+            TuiAction::Redraw
+        }
         TuiKey::Char('t') | TuiKey::Char('T') => {
-            state.tree_mode = !state.tree_mode;
+            if state.show_storage {
+                state.show_storage = false;
+            } else {
+                state.tree_mode = !state.tree_mode;
+            }
             state.selected_row = 0;
             state.proc_scroll = 0;
             TuiAction::Redraw
         }
         TuiKey::Char('e') | TuiKey::Char('E') => {
-            if !state.tree_mode {
+            if state.show_storage || !state.tree_mode {
+                state.show_storage = false;
                 state.tree_mode = true;
                 state.expand_all = true;
                 state.expanded_pids.clear();
+                state.selected_row = 0;
+                state.proc_scroll = 0;
             } else {
                 state.expand_all = !state.expand_all;
                 state.expanded_pids.clear();
@@ -1552,7 +1666,7 @@ pub(crate) fn handle_tui_key(
             TuiAction::Redraw
         }
         TuiKey::Enter => {
-            if state.tree_mode {
+            if !state.show_storage && state.tree_mode {
                 if let Some(s) = snap {
                     let rows = build_tui_tree(&s.local.processes, state);
                     if let Some(sel) = rows.get(state.selected_row) {
@@ -1776,6 +1890,7 @@ mod tests {
                 proc_running: 1,
                 command_groups: Vec::new(),
                 processes,
+                storage: Vec::new(),
             },
             gpus: Vec::new(),
             nodes: Vec::new(),
@@ -1960,6 +2075,7 @@ mod tests {
         }
         assert!(help_plain.contains("Inline search"));
         assert!(help_plain.contains("FLAT <-> TREE"));
+        assert!(help_plain.contains("Storage (df) view"));
         assert!(help_plain.contains("m / c / g / p"));
         assert!(help_plain.contains("Space"));
 
@@ -2025,6 +2141,7 @@ mod tests {
             command_groups: Vec::new(),
             processes: Vec::new(),
             top_procs: Vec::new(),
+            storage: Vec::new(),
             error: None,
             updated_ms: 1,
         };
@@ -2061,6 +2178,7 @@ mod tests {
                 proc_running: 1,
                 command_groups: Vec::new(),
                 processes: Vec::new(),
+                storage: Vec::new(),
             },
             gpus: vec![make_gpu(0, 1000, 8192)],
             nodes: vec![online_node, offline_node],
@@ -2092,5 +2210,141 @@ mod tests {
         let gpu_out = render_gpu_cli(&snap);
         assert!(gpu_out.contains("1000/8192M"));
         assert!(!gpu_out.contains("MiB"));
+    }
+
+    #[test]
+    fn storage_view_toggles_filters_scrolls_formats_tib_and_fits_80x24() {
+        let tib = 1024_u64 * 1024 * 1024;
+        let gib = 1024_u64 * 1024;
+        assert_eq!(fmt_kib(15 * tib), "15.0T");
+        assert_eq!(fmt_kib((3.7 * tib as f64).round() as u64), "3.7T");
+        assert_eq!(fmt_kib(512 * gib), "512.0G");
+        assert_eq!(fmt_kib(256 * 1024), "256M");
+        assert_eq!(fmt_kib(512), "512K");
+
+        let mk_mount = |mount: &str, source: &str, fs_type: &str, total_kib: u64, used_kib: u64, avail_kib: u64, used_pct: f32| {
+            StorageMount {
+                mount: mount.into(),
+                source: source.into(),
+                fs_type: fs_type.into(),
+                total_kib,
+                used_kib,
+                avail_kib,
+                used_pct,
+            }
+        };
+
+        let mut snap = mk_snap(vec![
+            mk_proc(101, 1, "cargo", "cargo test", "/data", 200_000, 10.0, 0, ""),
+        ]);
+        snap.local.storage = vec![
+            mk_mount("/", "/dev/nvme0n1p2", "ext4", 500 * gib, 300 * gib, 180 * gib, 62.5),
+            mk_mount("/data", "/dev/sda1", "ext4", 15 * tib, 11 * tib, 4 * tib, 73.3),
+            mk_mount("/ssd2", "/dev/nvme1n1p1", "xfs", (3.7 * tib as f64).round() as u64, (3.2 * tib as f64).round() as u64, (0.5 * tib as f64).round() as u64, 86.5),
+            mk_mount("/boot/efi", "/dev/nvme0n1p1", "vfat", gib, 140 * 1024, 884 * 1024, 14.0),
+            mk_mount("/mnt/backup1", "/dev/sdb1", "ext4", 4 * tib, tib, 3 * tib, 25.0),
+            mk_mount("/mnt/backup2", "/dev/sdc1", "ext4", 4 * tib, 2 * tib, 2 * tib, 50.0),
+            mk_mount("/home/alice/gdrive", "gdrive:", "fuse.rclone", 2 * tib, 2 * gib, 2 * tib, 0.1),
+            mk_mount("/mnt/very/long/network/sharepoint/mountpoint", "//nas/archive", "cifs", 8 * tib, 6 * tib, 2 * tib, 75.0),
+        ];
+
+        let mut st = TuiState::default();
+        assert!(!st.show_storage);
+
+        // Press 'd' to toggle into Storage view
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('d'), Some(&snap)), TuiAction::Redraw);
+        assert!(st.show_storage);
+
+        // Render at 80x24 with ANSI colors and verify columns, TiB, colors, range tag, and <=80 width
+        let frame_ansi = render_tui_frame_sized(&snap, &mut st, true, true, 80, 24);
+        let frame_plain = strip_ansi(&frame_ansi);
+        assert!(frame_plain.contains("STORAGE (df) (8 mounts) [1-6/8]"), "frame:\n{frame_plain}");
+        assert!(frame_plain.contains("MOUNT"), "frame:\n{frame_plain}");
+        assert!(frame_plain.contains("TYPE"), "frame:\n{frame_plain}");
+        assert!(frame_plain.contains("USED"), "frame:\n{frame_plain}");
+        assert!(frame_plain.contains("AVAIL"), "frame:\n{frame_plain}");
+        assert!(frame_plain.contains("TOTAL"), "frame:\n{frame_plain}");
+        assert!(frame_plain.contains("USE%"), "frame:\n{frame_plain}");
+        assert!(frame_plain.contains("15.0T"), "frame:\n{frame_plain}");
+        assert!(frame_plain.contains("3.7T"), "frame:\n{frame_plain}");
+        // Color-coded progress thresholds: <70% green, 70-85% yellow, >=85% red
+        assert!(frame_ansi.contains("\x1b[32m 62.5%"), "expected green <70%");
+        assert!(frame_ansi.contains("\x1b[33m 73.3%"), "expected yellow 70-85%");
+        assert!(frame_ansi.contains("\x1b[31m 86.5%"), "expected red >=85%");
+
+        // Hint line contains [d]isk and fits <=80 cols; every Storage section line fits <=80 cols
+        let hint_line = frame_plain.lines().find(|l| l.contains("[q/Esc]")).unwrap();
+        assert!(hint_line.contains("[d]isk"), "hint: {hint_line}");
+        assert!(hint_line.chars().count() <= 80, "hint len {}: {hint_line}", hint_line.chars().count());
+        let storage_idx = frame_plain
+            .lines()
+            .position(|l| l.starts_with("STORAGE (df)"))
+            .expect("STORAGE header");
+        for (i, line) in frame_plain.lines().skip(storage_idx).enumerate() {
+            assert!(
+                line.chars().count() <= 80,
+                "storage line {i} width {} > 80: {line}",
+                line.chars().count()
+            );
+        }
+
+        // Scroll down with PgDn / Up and verify range tag advances and clips at <=80 cols
+        assert_eq!(handle_tui_key(&mut st, TuiKey::PageDown, Some(&snap)), TuiAction::Redraw);
+        assert_eq!(st.selected_row, 7);
+        let scrolled = strip_ansi(&render_tui_frame_sized(&snap, &mut st, false, true, 80, 24));
+        assert!(scrolled.contains("[3-8/8]"), "scrolled:\n{scrolled}");
+        assert!(scrolled.contains("fuse.rclon"), "scrolled:\n{scrolled}");
+        let scrolled_idx = scrolled
+            .lines()
+            .position(|l| l.starts_with("STORAGE (df)"))
+            .expect("STORAGE header");
+        for (i, line) in scrolled.lines().skip(scrolled_idx).enumerate() {
+            assert!(
+                line.chars().count() <= 80,
+                "scrolled storage line {i} width {} > 80: {line}",
+                line.chars().count()
+            );
+        }
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Up, Some(&snap)), TuiAction::Redraw);
+        assert_eq!(st.selected_row, 6);
+        assert_eq!(handle_tui_key(&mut st, TuiKey::PageUp, Some(&snap)), TuiAction::Redraw);
+        assert_eq!(st.selected_row, 0);
+
+        // Filter storage mounts with '/' by fs_type, source, and mount (case-insensitive)
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('/'), Some(&snap)), TuiAction::Redraw);
+        for ch in "RCLONE".chars() {
+            handle_tui_key(&mut st, TuiKey::Char(ch), Some(&snap));
+        }
+        handle_tui_key(&mut st, TuiKey::Enter, Some(&snap));
+        let filtered_fs = render_tui_frame_sized(&snap, &mut st, false, true, 80, 24);
+        assert!(filtered_fs.contains("STORAGE (df) (1 mount)"), "filtered_fs:\n{filtered_fs}");
+        assert!(filtered_fs.contains("FILTER: /RCLONE"), "filtered_fs:\n{filtered_fs}");
+        assert!(filtered_fs.contains("/home/alice/gdrive"), "filtered_fs:\n{filtered_fs}");
+        assert!(!filtered_fs.contains("/data"), "filtered_fs:\n{filtered_fs}");
+
+        // Clear filter and filter by source device
+        handle_tui_key(&mut st, TuiKey::Backspace, Some(&snap));
+        handle_tui_key(&mut st, TuiKey::Char('/'), Some(&snap));
+        for ch in "SDA1".chars() {
+            handle_tui_key(&mut st, TuiKey::Char(ch), Some(&snap));
+        }
+        handle_tui_key(&mut st, TuiKey::Enter, Some(&snap));
+        let filtered_src = render_tui_frame_sized(&snap, &mut st, false, true, 80, 24);
+        assert!(filtered_src.contains("STORAGE (df) (1 mount)"), "filtered_src:\n{filtered_src}");
+        assert!(filtered_src.contains("/data"), "filtered_src:\n{filtered_src}");
+        assert!(!filtered_src.contains("/ssd2"), "filtered_src:\n{filtered_src}");
+        handle_tui_key(&mut st, TuiKey::Backspace, Some(&snap));
+
+        // Pressing 'd' again returns to Process view
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('d'), Some(&snap)), TuiAction::Redraw);
+        assert!(!st.show_storage);
+        let back_proc = render_tui_frame_sized(&snap, &mut st, false, true, 80, 24);
+        assert!(back_proc.contains("PROCESSES (by"), "back_proc:\n{back_proc}");
+
+        // Pressing 'd' then 't' also returns to Process view
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('d'), Some(&snap)), TuiAction::Redraw);
+        assert!(st.show_storage);
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('t'), Some(&snap)), TuiAction::Redraw);
+        assert!(!st.show_storage);
     }
 }

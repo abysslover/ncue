@@ -7,7 +7,8 @@ use std::time::Instant;
 
 use crate::gpu::GpuPidUsage;
 use crate::procfs::{
-    build_command_groups, select_top_processes, LocalSnapshot, MemInfo, ProcessInfo,
+    build_command_groups, compute_storage_used_pct, select_top_processes, LocalSnapshot, MemInfo,
+    ProcessInfo, StorageMount,
 };
 
 type Handle = *mut c_void;
@@ -22,6 +23,10 @@ const PROCESS_VM_READ: Dword = 0x0010;
 const TOKEN_QUERY: Dword = 0x0008;
 const TOKEN_USER_CLASS: Dword = 1;
 const MAX_PATH: usize = 260;
+const DRIVE_REMOVABLE: Dword = 2;
+const DRIVE_FIXED: Dword = 3;
+const DRIVE_REMOTE: Dword = 4;
+const STORAGE_REFRESH_SECS: u64 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -182,6 +187,24 @@ extern "system" {
         ppsmem_counters: *mut ProcessMemoryCounters,
         cb: Dword,
     ) -> Bool;
+    fn GetLogicalDriveStringsW(n_buffer_length: Dword, lp_buffer: *mut u16) -> Dword;
+    fn GetDriveTypeW(lp_root_path_name: *const u16) -> Dword;
+    fn GetDiskFreeSpaceExW(
+        lp_directory_name: *const u16,
+        lp_free_bytes_available_to_caller: *mut u64,
+        lp_total_number_of_bytes: *mut u64,
+        lp_total_number_of_free_bytes: *mut u64,
+    ) -> Bool;
+    fn GetVolumeInformationW(
+        lp_root_path_name: *const u16,
+        lp_volume_name_buffer: *mut u16,
+        n_volume_name_size: Dword,
+        lp_volume_serial_number: *mut Dword,
+        lp_maximum_component_length: *mut Dword,
+        lp_file_system_flags: *mut Dword,
+        lp_file_system_name_buffer: *mut u16,
+        n_file_system_name_size: Dword,
+    ) -> Bool;
 }
 
 #[link(name = "advapi32")]
@@ -248,6 +271,8 @@ pub struct ProcCollector {
     prev_proc_ticks: HashMap<u32, u64>,
     prev_instant: Option<Instant>,
     user_cache: HashMap<u32, String>,
+    cached_storage: Vec<StorageMount>,
+    storage_refreshed_at: Option<Instant>,
 }
 
 impl ProcCollector {
@@ -303,6 +328,8 @@ impl ProcCollector {
             prev_proc_ticks: HashMap::with_capacity(512),
             prev_instant: None,
             user_cache: HashMap::with_capacity(256),
+            cached_storage: Vec::new(),
+            storage_refreshed_at: None,
         }
     }
 
@@ -359,6 +386,14 @@ impl ProcCollector {
         let command_groups = build_command_groups(&all_procs, mem.total_kib, 20);
         let processes = select_top_processes(&mut all_procs, 180);
 
+        let need_storage = self
+            .storage_refreshed_at
+            .is_none_or(|t| now.duration_since(t).as_secs() >= STORAGE_REFRESH_SECS);
+        if need_storage {
+            self.cached_storage = read_windows_storage_mounts();
+            self.storage_refreshed_at = Some(now);
+        }
+
         LocalSnapshot {
             hostname: self.hostname.clone(),
             kernel: self.kernel.clone(),
@@ -373,6 +408,7 @@ impl ProcCollector {
             proc_running,
             command_groups,
             processes,
+            storage: self.cached_storage.clone(),
         }
     }
 
@@ -937,6 +973,148 @@ fn lookup_process_user(h: Handle) -> Option<String> {
     } else {
         None
     }
+}
+
+fn win_drive_rank(mount: &str, drive_type: Dword) -> u8 {
+    if mount.eq_ignore_ascii_case("C:\\") {
+        0
+    } else if drive_type == DRIVE_FIXED {
+        1
+    } else if drive_type == DRIVE_REMOVABLE {
+        2
+    } else {
+        3
+    }
+}
+
+fn read_windows_storage_mounts() -> Vec<StorageMount> {
+    let mut buf = [0u16; 512];
+    let len = unsafe { GetLogicalDriveStringsW(buf.len() as Dword, buf.as_mut_ptr()) } as usize;
+    if len == 0 {
+        return Vec::new();
+    }
+    let slice = &buf[..len.min(buf.len())];
+    let mut items: Vec<(Dword, StorageMount)> = Vec::new();
+    let mut start = 0usize;
+
+    while start < slice.len() {
+        let end = slice[start..]
+            .iter()
+            .position(|&c| c == 0)
+            .map(|rel| start + rel)
+            .unwrap_or(slice.len());
+        if end == start {
+            break;
+        }
+
+        let mut root_w = Vec::with_capacity(end - start + 1);
+        root_w.extend_from_slice(&slice[start..end]);
+        root_w.push(0);
+        start = end + 1;
+
+        let drive_type = unsafe { GetDriveTypeW(root_w.as_ptr()) };
+        if !matches!(drive_type, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_REMOTE) {
+            continue;
+        }
+
+        let mut avail_bytes: u64 = 0;
+        let mut total_bytes: u64 = 0;
+        let mut free_bytes: u64 = 0;
+        let ok_space = unsafe {
+            GetDiskFreeSpaceExW(
+                root_w.as_ptr(),
+                &mut avail_bytes,
+                &mut total_bytes,
+                &mut free_bytes,
+            )
+        };
+        if ok_space == 0 {
+            continue;
+        }
+        let total_kib = total_bytes / 1024;
+        if total_kib == 0 {
+            continue;
+        }
+        let avail_kib = avail_bytes / 1024;
+        let free_kib = free_bytes / 1024;
+        let used_kib = total_kib.saturating_sub(free_kib);
+        let used_pct = compute_storage_used_pct(used_kib, avail_kib);
+
+        let mut vol_name = [0u16; 256];
+        let mut fs_name = [0u16; 64];
+        let ok_vol = unsafe {
+            GetVolumeInformationW(
+                root_w.as_ptr(),
+                vol_name.as_mut_ptr(),
+                vol_name.len() as Dword,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                fs_name.as_mut_ptr(),
+                fs_name.len() as Dword,
+            )
+        };
+
+        let mount = OsString::from_wide(&root_w[..root_w.len() - 1])
+            .to_string_lossy()
+            .into_owned();
+        let label = if ok_vol != 0 {
+            utf16z_to_string(&vol_name)
+        } else {
+            String::new()
+        };
+        let fs_type = if ok_vol != 0 {
+            let fs = utf16z_to_string(&fs_name);
+            if fs.is_empty() {
+                "unknown".to_string()
+            } else {
+                fs
+            }
+        } else if drive_type == DRIVE_REMOTE {
+            "remote".to_string()
+        } else {
+            "unknown".to_string()
+        };
+        let source = if !label.is_empty() {
+            label
+        } else {
+            match drive_type {
+                DRIVE_FIXED => "Local Disk".to_string(),
+                DRIVE_REMOVABLE => "Removable".to_string(),
+                DRIVE_REMOTE => "Network".to_string(),
+                _ => mount.trim_end_matches('\\').to_string(),
+            }
+        };
+
+        items.push((
+            drive_type,
+            StorageMount {
+                mount,
+                source,
+                fs_type,
+                total_kib,
+                used_kib,
+                avail_kib,
+                used_pct,
+            },
+        ));
+    }
+
+    items.sort_by(|(ta, a), (tb, b)| {
+        let ra = win_drive_rank(&a.mount, *ta);
+        let rb = win_drive_rank(&b.mount, *tb);
+        ra.cmp(&rb).then_with(|| {
+            if ra == 1 {
+                b.total_kib
+                    .cmp(&a.total_kib)
+                    .then_with(|| a.mount.cmp(&b.mount))
+            } else {
+                a.mount.cmp(&b.mount)
+            }
+        })
+    });
+
+    items.into_iter().map(|(_, m)| m).collect()
 }
 
 fn utf16z_to_string(buf: &[u16]) -> String {
