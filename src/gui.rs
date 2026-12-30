@@ -142,37 +142,55 @@ pub mod common {
     // -------------------------------------------------------------------------
 
     pub const BG: u32 = 0x0b0f14;
+    pub const STRIP_BG: u32 = 0x0e131b;
     pub const PANEL: u32 = 0x121821;
     pub const PANEL2: u32 = 0x171f2b;
-    pub const HOVER_BG: u32 = 0x1f2b3c;
+    pub const HOVER_BG: u32 = 0x161f2c;
+    pub const BTN_HOVER_BG: u32 = 0x1c2736;
+    pub const ROW_DIV: u32 = 0x18202c;
     pub const ROW_ALT: u32 = 0x0f151d;
     pub const MODAL_BG: u32 = 0x0d1520;
     pub const SHADOW: u32 = 0x05080c;
-    pub const BORDER: u32 = 0x253244;
+    pub const BORDER: u32 = 0x232f40;
+    pub const CTRL_BORDER: u32 = 0x5b708c;
+    pub const SUBCARD_BORDER: u32 = 0x1e293b;
     pub const BORDER_SUBTLE: u32 = 0x1b2432;
     pub const TEXT: u32 = 0xe6edf5;
     pub const TEXT_DARK: u32 = 0x04131c;
     pub const MUTED: u32 = 0x8b9bb0;
     pub const ACCENT: u32 = 0x38bdf8;
-    pub const ACCENT_BG: u32 = 0x10293d;
+    pub const ACCENT_BG: u32 = 0x102638;
+    pub const HOST_VAL: u32 = 0x7dd3fc;
     pub const GREEN: u32 = 0x22c55e;
     pub const OK: u32 = GREEN;
     pub const OK_BG: u32 = 0x0f291c;
     pub const OK_BORDER: u32 = 0x1e4d32;
     pub const OK_TEXT: u32 = 0x86efac;
+    pub const TAG_OK_BG: u32 = 0x173322;
     pub const AMBER: u32 = 0xf59e0b;
     pub const WARN: u32 = AMBER;
+    pub const WARN_BG: u32 = 0x2c1c09;
+    pub const WARN_BORDER: u32 = 0x78350f;
     pub const WARN_TEXT: u32 = 0xfcd34d;
+    pub const WARN_DARK: u32 = 0x1a1204;
     pub const RED: u32 = 0xef4444;
     pub const HOT: u32 = RED;
     pub const HOT_BG: u32 = 0x2c1215;
+    pub const HOT_BORDER: u32 = 0x7f1d1d;
     pub const HOT_TEXT: u32 = 0xfecaca;
     pub const HOT_ROW: u32 = 0xfca5a5;
     pub const PURPLE: u32 = 0xa855f7;
     pub const GPU: u32 = PURPLE;
     pub const GPU_TEXT: u32 = 0xd8b4fe;
+    pub const GPU_CHIP_BG: u32 = 0x1f1430;
+    pub const GPU_CHIP_TEXT: u32 = 0xe9d5ff;
+    pub const KIND_BG: u32 = 0x26163b;
+    pub const KIND_BORDER: u32 = 0x581c87;
+    pub const FS_PILL_BG: u32 = 0x102436;
+    pub const FS_PILL_BORDER: u32 = 0x3c6082;
+    pub const FS_PILL_TEXT: u32 = 0xbae6fd;
     pub const CACHED: u32 = 0x2563eb;
-    pub const TRACK: u32 = 0x1a2330;
+    pub const TRACK: u32 = 0x17202e;
 
     // -------------------------------------------------------------------------
     // Zero-Crate Surface Abstraction
@@ -1167,6 +1185,98 @@ pub mod common {
         }
 
         #[allow(clippy::too_many_arguments)]
+        pub fn round_box(
+            &mut self,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            fill_rgb: u32,
+            border_rgb: u32,
+            outer_bg: u32,
+        ) {
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            self.fill(x, y, w, h, fill_rgb);
+            if w > 1 && h > 1 {
+                self.stroke(x, y, w, h, border_rgb);
+                if w >= 6 && h >= 6 {
+                    // Trim single-pixel corners for a crisp subtle rounded look (zero-dep X11 + Win32)
+                    self.fill(x, y, 1, 1, outer_bg);
+                    self.fill(x + w - 1, y, 1, 1, outer_bg);
+                    self.fill(x, y + h - 1, 1, 1, outer_bg);
+                    self.fill(x + w - 1, y + h - 1, 1, 1, outer_bg);
+                    self.fill(x + 1, y + 1, 1, 1, border_rgb);
+                    self.fill(x + w - 2, y + 1, 1, 1, border_rgb);
+                    self.fill(x + 1, y + h - 2, 1, 1, border_rgb);
+                    self.fill(x + w - 2, y + h - 2, 1, 1, border_rgb);
+                }
+            }
+        }
+
+        pub fn dot(&mut self, x: i32, y: i32, size: i32, rgb: u32, outer_bg: u32) {
+            if size <= 0 {
+                return;
+            }
+            self.fill(x, y, size, size, rgb);
+            if size >= 6 {
+                self.fill(x, y, 1, 1, outer_bg);
+                self.fill(x + size - 1, y, 1, 1, outer_bg);
+                self.fill(x, y + size - 1, 1, 1, outer_bg);
+                self.fill(x + size - 1, y + size - 1, 1, 1, outer_bg);
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn pill(
+            &mut self,
+            x: i32,
+            y: i32,
+            h: i32,
+            label: &str,
+            bg: u32,
+            border: u32,
+            fg: u32,
+            outer_bg: u32,
+            bold: bool,
+        ) -> i32 {
+            let cw = self.surf.char_w().max(1);
+            let pad_x = if h <= 18 { 6 } else { 8 };
+            let w = (label.chars().count() as i32) * cw + pad_x * 2;
+            self.round_box(x, y, w, h, bg, border, outer_bg);
+            let text_y = y + (h + 10) / 2;
+            if bold {
+                self.text_bold(x + pad_x, text_y, label, fg);
+            } else {
+                self.text(x + pad_x, text_y, label, fg);
+            }
+            w
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn bordered_bar(
+            &mut self,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            pct: f64,
+            fill_rgb: u32,
+            outer_bg: u32,
+        ) {
+            if w <= 2 || h <= 2 {
+                return;
+            }
+            self.round_box(x, y, w, h, BG, CTRL_BORDER, outer_bg);
+            let inner_w = w - 2;
+            let fw = ((pct.clamp(0.0, 100.0) / 100.0) * inner_w as f64).round() as i32;
+            if fw > 0 {
+                self.fill(x + 1, y + 1, fw.min(inner_w), h - 2, fill_rgb);
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
         pub fn button(
             &mut self,
             x: i32,
@@ -1177,24 +1287,49 @@ pub mod common {
             active: bool,
             action: HitAction,
         ) {
+            self.button_on(x, y, w, h, label, active, false, PANEL, action);
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn button_on(
+            &mut self,
+            x: i32,
+            y: i32,
+            w: i32,
+            h: i32,
+            label: &str,
+            active: bool,
+            warn_active: bool,
+            outer_bg: u32,
+            action: HitAction,
+        ) {
             let hovered = self.is_hovered(x, y, w, h);
             let bg = if active {
-                ACCENT
+                if warn_active { WARN } else { ACCENT }
             } else if hovered {
-                HOVER_BG
+                BTN_HOVER_BG
             } else {
                 PANEL2
             };
-            let fg = if active { TEXT_DARK } else { TEXT };
+            let fg = if active {
+                if warn_active { WARN_DARK } else { TEXT_DARK }
+            } else {
+                TEXT
+            };
             let brd = if active {
-                if hovered { TEXT } else { ACCENT }
+                if hovered {
+                    TEXT
+                } else if warn_active {
+                    WARN
+                } else {
+                    ACCENT
+                }
             } else if hovered {
                 ACCENT
             } else {
-                BORDER
+                CTRL_BORDER
             };
-            self.fill(x, y, w, h, bg);
-            self.stroke(x, y, w, h, brd);
+            self.round_box(x, y, w, h, bg, brd, outer_bg);
             let cw = self.surf.char_w().max(1);
             let tw = (label.chars().count() as i32) * cw;
             let tx = x + ((w - tw) / 2).max(4);
@@ -1203,7 +1338,7 @@ pub mod common {
             } else {
                 y + h - 7
             };
-            self.text_trunc(tx, text_y, label, (w - 4).max(cw), fg, true);
+            self.text_trunc(tx, text_y, label, (w - 4).max(cw), fg, active || hovered);
             self.hits.push(HitRect {
                 x,
                 y,
@@ -1226,14 +1361,14 @@ pub mod common {
         ) {
             let hovered = self.is_hovered(x, y, w, h);
             let bg = if active {
-                ACCENT_BG
+                ACCENT
             } else if hovered {
-                HOVER_BG
+                BTN_HOVER_BG
             } else {
                 PANEL2
             };
             let fg = if active {
-                ACCENT
+                TEXT_DARK
             } else if hovered {
                 TEXT
             } else {
@@ -1244,10 +1379,9 @@ pub mod common {
             } else if hovered {
                 ACCENT
             } else {
-                BORDER
+                CTRL_BORDER
             };
-            self.fill(x, y, w, h, bg);
-            self.stroke(x, y, w, h, brd);
+            self.round_box(x, y, w, h, bg, brd, PANEL);
             let cw = self.surf.char_w().max(1);
             let tw = (label.chars().count() as i32) * cw;
             let tx = x + ((w - tw) / 2).max(3);
@@ -1266,6 +1400,54 @@ pub mod common {
             });
         }
 
+        /// Renders a Web-UI `.seg` segmented control (one `#0b0f14` + `#5b708c` container,
+        /// with `#38bdf8` cyan highlight and dark text on the active segment).
+        #[allow(clippy::too_many_arguments)]
+        pub fn seg_group(
+            &mut self,
+            x: i32,
+            y: i32,
+            h: i32,
+            items: &[(&str, i32, bool, HitAction)],
+            outer_bg: u32,
+        ) -> i32 {
+            let pad = 2;
+            let inner_w: i32 = items.iter().map(|(_, w, _, _)| *w).sum();
+            let total_w = inner_w + pad * 2;
+            self.round_box(x, y, total_w, h, BG, CTRL_BORDER, outer_bg);
+            let cw = self.surf.char_w().max(1);
+            let mut sx = x + pad;
+            let seg_h = (h - pad * 2).max(12);
+            let text_y = y + (h + 10) / 2;
+            for (lbl, sw, active, action) in items {
+                let hovered = self.is_hovered(sx, y + pad, *sw, seg_h);
+                if *active {
+                    self.round_box(sx, y + pad, *sw, seg_h, ACCENT, ACCENT, BG);
+                } else if hovered {
+                    self.fill(sx, y + pad, *sw, seg_h, BTN_HOVER_BG);
+                }
+                let fg = if *active {
+                    TEXT_DARK
+                } else if hovered {
+                    TEXT
+                } else {
+                    MUTED
+                };
+                let tw = (lbl.chars().count() as i32) * cw;
+                let tx = sx + ((*sw - tw) / 2).max(2);
+                self.text_trunc(tx, text_y, lbl, (*sw - 4).max(cw), fg, true);
+                self.hits.push(HitRect {
+                    x: sx,
+                    y: y + pad,
+                    w: *sw,
+                    h: seg_h,
+                    action: action.clone(),
+                });
+                sx += *sw;
+            }
+            total_w
+        }
+
         pub fn bar(&mut self, x: i32, y: i32, w: i32, h: i32, pct: f64, fill_rgb: u32) {
             self.fill(x, y, w, h, TRACK);
             let fw = ((pct.clamp(0.0, 100.0) / 100.0) * w as f64).round() as i32;
@@ -1275,8 +1457,7 @@ pub mod common {
         }
 
         pub fn panel(&mut self, x: i32, y: i32, w: i32, h: i32, title: &str, right_label: &str) {
-            self.fill(x, y, w, h, PANEL);
-            self.stroke(x, y, w, h, BORDER);
+            self.round_box(x, y, w, h, PANEL, BORDER, BG);
             let cw = self.surf.char_w().max(1);
             let rw = if right_label.is_empty() {
                 0
@@ -1364,6 +1545,7 @@ pub mod common {
             .and_then(|alias| snap.nodes.iter().find(|n| n.alias == alias));
 
         render_header(c, snap, active_remote_node, ui);
+        render_node_strip(c, snap, ui);
 
         match ui.tab {
             ViewTab::Local => {
@@ -1421,153 +1603,437 @@ pub mod common {
 
         c.fill(0, 0, w, 44, PANEL);
         c.hline(0, 44, w, BORDER);
-        c.fill(14, 17, 10, 10, if ui.paused { WARN } else { OK });
-        c.text_bold(32, 27, "ncue", TEXT);
 
-        let host_info = if let Some(rn) = active_remote_node {
-            let slurm_tag = rn
-                .slurm
-                .as_ref()
-                .map(|s| {
-                    format!(
-                        "  SLURM {}N {}R/{}PD",
-                        s.nodes.len(),
-                        s.running_jobs,
-                        s.pending_jobs
-                    )
-                })
-                .unwrap_or_default();
-            let via_tag = rn
-                .jump_host
-                .as_deref()
-                .map(|j| format!(" via {j}"))
-                .unwrap_or_default();
-            format!(
-                "[SSH: {}{}] {}  {}{}  rtt {}ms  up {}  load {:.2} {:.2} {:.2}",
-                rn.alias,
-                via_tag,
-                if rn.hostname.is_empty() {
-                    &rn.target
-                } else {
-                    &rn.hostname
-                },
-                rn.status,
-                slurm_tag,
-                rn.latency_ms,
-                fmt_uptime(rn.uptime_sec),
-                rn.load_1,
-                rn.load_5,
-                rn.load_15
-            )
-        } else {
-            let l = &snap.local;
-            if c.surf.is_windows() {
-                format!("{} ({})  up {}", l.hostname, l.kernel, fmt_uptime(l.uptime_sec))
-            } else {
-                format!(
-                    "{}  up {}  load {:.2} {:.2} {:.2}",
-                    l.hostname,
-                    fmt_uptime(l.uptime_sec),
-                    l.load_1,
-                    l.load_5,
-                    l.load_15
-                )
-            }
-        };
-
-        let rss_lbl = format!("ncue {:.2}M", snap.self_rss_kib as f64 / 1024.0);
-        let rss_w = (rss_lbl.chars().count() as i32) * cw + 14;
-        let mut rx = w - 12;
-
+        // Right action buttons (Web UI `.top-actions`: [Probe SSH] [Pause] [Web] [?])
+        let mut rx = w - 14;
         rx -= 28;
         c.button(rx, 10, 28, 24, "?", ui.show_help, HitAction::ToggleHelp);
-        rx -= 64;
-        c.button(rx, 10, 58, 24, "WEB", false, HitAction::OpenWeb);
-        rx -= 72;
-        c.button(
+        rx -= 52;
+        c.button(rx, 10, 46, 24, "Web", false, HitAction::OpenWeb);
+        let pause_lbl = if ui.paused { "Resume" } else { "Pause" };
+        let pause_w = if ui.paused { 66 } else { 58 };
+        rx -= pause_w + 6;
+        c.button_on(
             rx,
             10,
-            66,
+            pause_w,
             24,
-            if ui.paused { "RESUME" } else { "PAUSE" },
+            pause_lbl,
             ui.paused,
+            true,
+            PANEL,
             HitAction::TogglePause,
         );
-        rx -= 90;
-        if let Some(rn) = active_remote_node {
-            c.button(
-                rx,
-                10,
-                84,
-                24,
-                "RE-PROBE",
-                false,
-                HitAction::ProbeOne(rn.alias.clone()),
-            );
-            if let Some(ref jump) = rn.jump_host {
-                let back_lbl = format!("< {}", trunc_chars(jump, 10));
-                let bw = (back_lbl.chars().count() as i32) * cw + 14;
-                rx -= bw + 6;
-                c.button(
-                    rx,
-                    10,
-                    bw,
-                    24,
-                    &back_lbl,
-                    false,
-                    HitAction::FocusRemote(jump.clone()),
-                );
-            }
+        let probe_w = 84;
+        rx -= probe_w + 6;
+        c.button(rx, 10, probe_w, 24, "Probe SSH", false, HitAction::ProbeAll);
+
+        let left_limit = (rx - 10).max(120);
+
+        // Left brand + status + pills (Web UI `.brand`: dot, ncue, LIVE, host·kernel, uptime, self RSS)
+        let dot_clr = if ui.paused { WARN } else { OK };
+        c.dot(16, 18, 8, dot_clr, PANEL);
+        c.text_bold(32, 27, "ncue", TEXT);
+        let mut lx = 32 + 4 * cw + 10;
+
+        let (st_lbl, st_bg, st_brd, st_fg) = if ui.paused {
+            ("PAUSED", WARN_BG, WARN_BORDER, WARN_TEXT)
         } else {
-            c.button(rx, 10, 84, 24, "PROBE SSH", false, HitAction::ProbeAll);
+            ("LIVE", OK_BG, OK_BORDER, OK_TEXT)
+        };
+        let st_w = (st_lbl.chars().count() as i32) * cw + 14;
+        if lx + st_w <= left_limit {
+            c.pill(lx, 12, 20, st_lbl, st_bg, st_brd, st_fg, PANEL, true);
+            lx += st_w + 8;
         }
 
-        let online_cnt = snap.nodes.iter().filter(|n| n.status == "online").count();
-        let ssh_lbl = format!("SSH {}/{}", online_cnt, snap.nodes.len());
-        let ssh_w = (ssh_lbl.chars().count() as i32) * cw + 16;
-        rx -= ssh_w + 10;
-        c.button(
-            rx,
-            10,
-            ssh_w,
-            24,
-            &ssh_lbl,
-            ui.tab == ViewTab::Ssh,
-            HitAction::Tab(ViewTab::Ssh),
-        );
-        rx -= 70;
-        c.button(
-            rx,
-            10,
-            64,
-            24,
-            "LOCAL",
-            ui.tab == ViewTab::Local && active_remote_node.is_none(),
-            HitAction::FocusLocal,
-        );
-
-        let pill_x = rx - rss_w - 10;
-        let host_right_bound = if pill_x > 340 {
-            c.fill(pill_x, 11, rss_w, 22, OK_BG);
-            c.stroke(pill_x, 11, rss_w, 22, OK_BORDER);
-            c.text(pill_x + 7, 26, &rss_lbl, OK_TEXT);
-            pill_x - 10
+        let (host_pill, up_sec) = if let Some(rn) = active_remote_node {
+            let h = if rn.hostname.is_empty() {
+                rn.target.as_str()
+            } else {
+                rn.hostname.as_str()
+            };
+            let label = if rn.kernel.is_empty() {
+                format!("{h} ({})", rn.alias)
+            } else {
+                format!("{h} ({}) | {}", rn.alias, rn.kernel)
+            };
+            (label, rn.uptime_sec)
         } else {
-            rx - 10
+            let l = &snap.local;
+            let label = if l.kernel.is_empty() {
+                l.hostname.clone()
+            } else {
+                format!("{} | {}", l.hostname, l.kernel)
+            };
+            (label, l.uptime_sec)
         };
 
-        c.text_trunc(
-            76,
-            27,
-            &host_info,
-            (host_right_bound - 76).max(0),
-            if active_remote_node.is_some() {
+        let rss_lbl = format!("ncue {:.2} MiB", snap.self_rss_kib as f64 / 1024.0);
+        let rss_w = (rss_lbl.chars().count() as i32) * cw + 16;
+        let up_lbl = format!("up {}", fmt_uptime(up_sec));
+        let up_w = (up_lbl.chars().count() as i32) * cw + 16;
+
+        // Reserve room for uptime and rss pills when width permits
+        let reserve_after_host = if left_limit - lx >= 380 {
+            up_w + rss_w + 20
+        } else if left_limit - lx >= 260 {
+            rss_w + 12
+        } else {
+            0
+        };
+        let avail_host = (left_limit - lx - reserve_after_host).max(0);
+        if avail_host >= 60 {
+            let max_chars = ((avail_host - 16) / cw).max(6) as usize;
+            let disp = trunc_chars(&host_pill, max_chars);
+            let pw = c.pill(lx, 11, 22, &disp, PANEL2, BORDER, TEXT, PANEL, false);
+            lx += pw + 8;
+        }
+        if lx + up_w <= left_limit - rss_w - 8 {
+            let pw = c.pill(lx, 11, 22, &up_lbl, PANEL2, BORDER, MUTED, PANEL, false);
+            lx += pw + 8;
+        }
+        if lx + rss_w <= left_limit {
+            c.pill(lx, 11, 22, &rss_lbl, OK_BG, OK_BORDER, OK_TEXT, PANEL, false);
+        }
+    }
+
+    /// Top node tab strip (`#0e131b`) right below the header bar — matches Web UI `.node-strip`.
+    pub fn render_node_strip<D: DrawSurface>(
+        c: &mut Canvas<'_, D>,
+        snap: &DashboardSnapshot,
+        ui: &UiState,
+    ) {
+        let w = c.w;
+        let cw = c.surf.char_w().max(1);
+        let sy = 45;
+        let sh = 38;
+        c.fill(0, sy, w, sh, STRIP_BG);
+        c.hline(0, sy + sh, w, BORDER);
+
+        let right_edge = w - 14;
+        let py = sy + 6;
+        let ph = 26;
+        let text_y = py + 18;
+        let mut nx = 14;
+
+        // 1) Local workstation pill
+        let is_local_active = ui.tab == ViewTab::Local && ui.host_focus.is_local();
+        let l = &snap.local;
+        let mem_pct = if l.mem.total_kib > 0 {
+            (l.mem.used_kib as f64 / l.mem.total_kib as f64) * 100.0
+        } else {
+            0.0
+        };
+        let local_name = trunc_chars(&l.hostname, if w < 900 { 12 } else { 18 });
+        let local_sub = if w >= 920 {
+            format!("  CPU {:.0}%  MEM {:.0}%", l.cpu_total_pct, mem_pct)
+        } else {
+            String::new()
+        };
+        let local_pw = 22
+            + (local_name.chars().count() as i32) * cw
+            + (local_sub.chars().count() as i32) * cw
+            + 10;
+        let local_hov = c.is_hovered(nx, py, local_pw, ph);
+        let local_bg = if is_local_active {
+            ACCENT_BG
+        } else if local_hov {
+            BTN_HOVER_BG
+        } else {
+            PANEL
+        };
+        let local_brd = if is_local_active || local_hov {
+            ACCENT
+        } else {
+            CTRL_BORDER
+        };
+        c.round_box(nx, py, local_pw, ph, local_bg, local_brd, STRIP_BG);
+        c.dot(nx + 9, py + 9, 8, OK, local_bg);
+        c.text_bold(nx + 21, text_y, &local_name, TEXT);
+        if !local_sub.is_empty() {
+            let sub_x = nx + 21 + (local_name.chars().count() as i32) * cw;
+            c.text(sub_x, text_y, &local_sub, MUTED);
+        }
+        c.hits.push(HitRect {
+            x: nx,
+            y: py,
+            w: local_pw,
+            h: ph,
+            action: HitAction::FocusLocal,
+        });
+        c.hovers.push(HoverZone {
+            id: 0x0600_0000,
+            x: nx,
+            y: py,
+            w: local_pw,
+            h: ph,
+            title: String::new(),
+            stats: String::new(),
+            cwd: String::new(),
+            cmdline: String::new(),
+            card: Some(build_local_node_card(&snap.local, &snap.gpus)),
+        });
+        nx += local_pw + 7;
+
+        // 2) Cluster overview pill (`Cluster online/total`)
+        let online_cnt = snap.nodes.iter().filter(|n| n.status == "online").count();
+        let is_cluster_active = ui.tab == ViewTab::Ssh;
+        let cl_head = "Cluster";
+        let cl_sub = format!(" {}/{}", online_cnt, snap.nodes.len());
+        let cl_pw = 18 + ((cl_head.len() + cl_sub.len()) as i32) * cw;
+        let cl_hov = c.is_hovered(nx, py, cl_pw, ph);
+        let cl_bg = if is_cluster_active {
+            ACCENT_BG
+        } else if cl_hov {
+            BTN_HOVER_BG
+        } else {
+            PANEL
+        };
+        let cl_brd = if is_cluster_active || cl_hov {
+            ACCENT
+        } else {
+            CTRL_BORDER
+        };
+        c.round_box(nx, py, cl_pw, ph, cl_bg, cl_brd, STRIP_BG);
+        c.text_bold(nx + 9, text_y, cl_head, TEXT);
+        c.text(nx + 9 + (cl_head.len() as i32) * cw, text_y, &cl_sub, MUTED);
+        c.hits.push(HitRect {
+            x: nx,
+            y: py,
+            w: cl_pw,
+            h: ph,
+            action: HitAction::Tab(ViewTab::Ssh),
+        });
+        nx += cl_pw + 7;
+
+        // 3) SSH Node pills
+        if snap.nodes.is_empty() {
+            c.text_trunc(
+                nx + 4,
+                text_y,
+                "No SSH hosts - add ~/.ssh/config or --nodes user@host",
+                (right_edge - nx - 4).max(0),
+                MUTED,
+                false,
+            );
+            return;
+        }
+
+        let mut shown = 0usize;
+        for (idx, n) in snap.nodes.iter().enumerate() {
+            let dot_clr = status_color(&n.status);
+            let is_sel = ui.tab == ViewTab::Local && ui.active_remote() == Some(n.alias.as_str());
+            let alias_s = trunc_chars(&n.alias, 18);
+            let ssh_tag = if n.active_sessions > 0 {
+                Some(format!("SSHx{}", n.active_sessions))
+            } else {
+                None
+            };
+            let metric_s = if n.status == "online" {
+                let g = n.gpus.iter().map(|g| g.mem_used_mib).sum::<u64>();
+                if let Some(ref sl) = n.slurm {
+                    format!("{}N {}R/{}PD", sl.nodes.len(), sl.running_jobs, sl.pending_jobs)
+                } else if g > 0 {
+                    format!("CPU {:.0}% | {}", n.cpu_pct, fmt_mib(g))
+                } else {
+                    format!("CPU {:.0}% | {}", n.cpu_pct, fmt_kib(n.mem_used_kib))
+                }
+            } else {
+                n.status.clone()
+            };
+
+            let alias_w = (alias_s.chars().count() as i32) * cw;
+            let tag_w = ssh_tag
+                .as_ref()
+                .map(|t| (t.chars().count() as i32) * cw + 10 + 6)
+                .unwrap_or(0);
+            let metric_w = if !metric_s.is_empty() {
+                (metric_s.chars().count() as i32) * cw + 6
+            } else {
+                0
+            };
+            let pw = 22 + alias_w + tag_w + metric_w + 10;
+
+            let remaining_after = snap.nodes.len().saturating_sub(idx + 1);
+            let reserve = if remaining_after > 0 { 78 } else { 0 };
+            if nx + pw > right_edge - reserve {
+                break;
+            }
+
+            let is_hov = c.is_hovered(nx, py, pw, ph);
+            let pill_bg = if is_sel {
+                ACCENT_BG
+            } else if is_hov {
+                BTN_HOVER_BG
+            } else {
+                PANEL
+            };
+            let pill_brd = if is_sel || is_hov {
                 ACCENT
             } else {
-                MUTED
-            },
-            active_remote_node.is_some(),
+                CTRL_BORDER
+            };
+            c.round_box(nx, py, pw, ph, pill_bg, pill_brd, STRIP_BG);
+            c.dot(nx + 9, py + 9, 8, dot_clr, pill_bg);
+            let mut tx = nx + 21;
+            if is_sel {
+                c.text_bold(tx, text_y, &alias_s, TEXT);
+            } else {
+                c.text(tx, text_y, &alias_s, TEXT);
+            }
+            tx += alias_w + 6;
+            if let Some(ref tag) = ssh_tag {
+                let tw = (tag.chars().count() as i32) * cw + 10;
+                c.round_box(tx, py + 4, tw, 18, TAG_OK_BG, OK_BORDER, pill_bg);
+                c.text_bold(tx + 5, py + 17, tag, OK_TEXT);
+                tx += tw + 6;
+            }
+            if !metric_s.is_empty() {
+                c.text(tx, text_y, &metric_s, MUTED);
+            }
+
+            c.hits.push(HitRect {
+                x: nx,
+                y: py,
+                w: pw,
+                h: ph,
+                action: HitAction::FocusRemote(n.alias.clone()),
+            });
+            c.hovers.push(HoverZone {
+                id: 0x0600_0001_u64 + (idx as u64),
+                x: nx,
+                y: py,
+                w: pw,
+                h: ph,
+                title: String::new(),
+                stats: String::new(),
+                cwd: String::new(),
+                cmdline: String::new(),
+                card: Some(build_remote_node_card(n)),
+            });
+            nx += pw + 7;
+            shown += 1;
+        }
+
+        if shown < snap.nodes.len() {
+            let more_lbl = format!("+{} SSH", snap.nodes.len() - shown);
+            let max_mw = (right_edge - nx).max(24);
+            let mw = ((more_lbl.chars().count() as i32) * cw + 16).min(max_mw);
+            let mx_pos = (right_edge - mw).max(nx);
+            c.button_on(
+                mx_pos,
+                py + 1,
+                mw,
+                ph - 2,
+                &more_lbl,
+                false,
+                false,
+                STRIP_BG,
+                HitAction::Tab(ViewTab::Ssh),
+            );
+        }
+    }
+
+    fn render_remote_banner<D: DrawSurface>(
+        c: &mut Canvas<'_, D>,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        rn: &RemoteNodeSnapshot,
+    ) {
+        let cw = c.surf.char_w().max(1);
+        c.round_box(x, y, w, h, PANEL, BORDER, BG);
+
+        // Right buttons: [Back to Local] [Re-Probe] [< jump]
+        let mut rx = x + w - 10;
+        let back_w = if w < 860 { 66 } else { 120 };
+        let back_lbl = if w < 860 { "Local" } else { "Back to Local" };
+        rx -= back_w;
+        c.button(rx, y + 6, back_w, 24, back_lbl, false, HitAction::FocusLocal);
+
+        let rp_w = 78;
+        rx -= rp_w + 6;
+        c.button(
+            rx,
+            y + 6,
+            rp_w,
+            24,
+            "Re-Probe",
+            false,
+            HitAction::ProbeOne(rn.alias.clone()),
         );
+
+        if let Some(ref jump) = rn.jump_host {
+            let j_lbl = format!("< {}", trunc_chars(jump, 12));
+            let jw = (j_lbl.chars().count() as i32) * cw + 14;
+            rx -= jw + 6;
+            c.button(
+                rx,
+                y + 6,
+                jw,
+                24,
+                &j_lbl,
+                false,
+                HitAction::FocusRemote(jump.clone()),
+            );
+        }
+
+        let left_limit = (rx - 10).max(x + 80);
+        let mut lx = x + 12;
+        let title = format!("SSH: {}", rn.alias);
+        let max_t = (left_limit - lx).clamp(40, 240);
+        let t_disp = trunc_chars(&title, (max_t / cw).max(6) as usize);
+        c.text_bold(lx, y + 23, &t_disp, TEXT);
+        lx += (t_disp.chars().count() as i32) * cw + 10;
+
+        let target_lbl = trunc_chars(&rn.target, 20);
+        let tw = (target_lbl.chars().count() as i32) * cw + 16;
+        if lx + tw <= left_limit {
+            c.pill(lx, y + 7, 22, &target_lbl, PANEL2, BORDER, MUTED, PANEL, false);
+            lx += tw + 6;
+        }
+
+        let st_lbl = if rn.status == "online" {
+            format!("online {}ms", rn.latency_ms)
+        } else {
+            rn.status.clone()
+        };
+        let (st_bg, st_brd, st_fg) = if rn.status == "online" {
+            (PANEL2, BORDER, TEXT)
+        } else if rn.status == "probing" {
+            (WARN_BG, WARN_BORDER, WARN_TEXT)
+        } else {
+            (HOT_BG, HOT_BORDER, HOT_TEXT)
+        };
+        let sw = (st_lbl.chars().count() as i32) * cw + 16;
+        if lx + sw <= left_limit {
+            c.pill(lx, y + 7, 22, &st_lbl, st_bg, st_brd, st_fg, PANEL, false);
+            lx += sw + 6;
+        }
+
+        if rn.active_sessions > 0 {
+            let act_lbl = format!("SSHx{} active", rn.active_sessions);
+            let aw = (act_lbl.chars().count() as i32) * cw + 16;
+            if lx + aw <= left_limit {
+                c.pill(lx, y + 7, 22, &act_lbl, OK_BG, OK_BORDER, OK_TEXT, PANEL, false);
+                lx += aw + 6;
+            }
+        }
+
+        if let Some(ref sl) = rn.slurm {
+            let sl_lbl = format!(
+                "SLURM {}N {}R/{}PD",
+                sl.nodes.len(),
+                sl.running_jobs,
+                sl.pending_jobs
+            );
+            let slw = (sl_lbl.chars().count() as i32) * cw + 16;
+            if lx + slw <= left_limit {
+                c.pill(lx, y + 7, 22, &sl_lbl, OK_BG, OK_BORDER, OK_TEXT, PANEL, false);
+            }
+        }
     }
 
     pub fn render_host_dashboard<D: DrawSurface>(
@@ -1577,15 +2043,29 @@ pub mod common {
     ) {
         let w = c.w;
         let h = c.h;
-        let pad = 12;
-        let gap = 10;
-        let kpi_y = 54;
-        let kpi_h = 136;
-        let footer_h = 46;
+        let pad = 14;
+        let gap = 12;
+        let mut cursor_y = 95;
 
-        render_kpi_row(c, host, pad, kpi_y, kpi_h, gap);
+        if let Some(rn) = host.remote_meta {
+            let banner_h = 36;
+            render_remote_banner(c, pad, cursor_y, w - pad * 2, banner_h, rn);
+            cursor_y += banner_h + gap;
+        }
 
-        let mut next_y = kpi_y + kpi_h + gap;
+        let kpi_h = if h < 540 {
+            132
+        } else if host.gpus.len() == 2 && h >= 720 {
+            168
+        } else if h >= 680 {
+            150
+        } else {
+            138
+        };
+
+        render_kpi_row(c, host, pad, cursor_y, kpi_h, gap);
+        let mut next_y = cursor_y + kpi_h + gap;
+
         if let Some(rn) = host.remote_meta {
             if rn.status != "online" {
                 let bh = 28;
@@ -1599,17 +2079,16 @@ pub mod common {
                 } else {
                     (
                         HOT_BG,
-                        HOT,
+                        HOT_BORDER,
                         HOT_TEXT,
                         format!(
-                            "SSH offline ({}) : {}  |  Check ssh key / BatchMode=yes or press RE-PROBE",
+                            "SSH offline ({}) : {}  |  Check ssh key / BatchMode=yes or press Re-Probe",
                             rn.alias,
                             rn.error.as_deref().unwrap_or("unreachable")
                         ),
                     )
                 };
-                c.fill(pad, next_y, w - pad * 2, bh, bg_c);
-                c.stroke(pad, next_y, w - pad * 2, bh, brd_c);
+                c.round_box(pad, next_y, w - pad * 2, bh, bg_c, brd_c, BG);
                 c.text_trunc(pad + 12, next_y + 18, &msg, w - pad * 2 - 24, txt_c, true);
                 next_y += bh + gap;
             }
@@ -1618,9 +2097,9 @@ pub mod common {
         let split_y = if let Some((rn, slurm)) =
             host.remote_meta.and_then(|rn| rn.slurm.as_ref().map(|s| (rn, s)))
         {
-            let avail_for_slurm = h - next_y - footer_h - pad - gap * 2 - 140;
+            let avail_for_slurm = h - next_y - pad - gap - 140;
             if avail_for_slurm >= 88 {
-                let slurm_h = (h / 4).clamp(96, 194).min(avail_for_slurm);
+                let slurm_h = (h / 4).clamp(96, 196).min(avail_for_slurm);
                 render_slurm_band(
                     c,
                     pad,
@@ -1640,8 +2119,8 @@ pub mod common {
             next_y
         };
 
-        let split_h = (h - split_y - footer_h - pad - gap).max(110);
-        let left_w = ((w - pad * 2 - gap) * 35) / 100;
+        let split_h = (h - split_y - pad).max(110);
+        let left_w = ((w - pad * 2 - gap) * 34) / 100;
         let right_w = w - pad * 2 - gap - left_w;
 
         let remote_offline = host.remote_meta.is_some_and(|r| r.status != "online");
@@ -1654,17 +2133,6 @@ pub mod common {
             split_h,
             host.local,
             remote_offline,
-            ui,
-        );
-        render_footer_strip(
-            c,
-            pad,
-            h - footer_h - pad,
-            w - pad * 2,
-            footer_h,
-            host.host_local,
-            host.host_local_gpus,
-            host.nodes,
             ui,
         );
     }
@@ -1709,46 +2177,59 @@ pub mod common {
         };
         c.panel(mx, kpi_y, mem_w, kpi_h, mem_title, &avail_lbl);
         let (mem_big, mem_big_clr) = if remote_online {
-            (format!("{mem_pct:4.1}%"), pct_color(mem_pct))
+            let clr = if mem_pct >= 85.0 {
+                HOT_ROW
+            } else if mem_pct >= 70.0 {
+                WARN_TEXT
+            } else {
+                TEXT
+            };
+            (format!("{mem_pct:.1}%"), clr)
         } else {
             (
-                "  --%".to_string(),
+                "--%".to_string(),
                 remote_meta.map(|r| status_color(&r.status)).unwrap_or(WARN),
             )
         };
-        c.text_big(mx + 12, kpi_y + 54, &mem_big, mem_big_clr);
+        c.text_big(mx + 12, kpi_y + 52, &mem_big, mem_big_clr);
         let abs_lbl = if remote_online {
             format!("{} / {}", fmt_kib(l.mem.used_kib), fmt_kib(l.mem.total_kib))
         } else {
             "-- / --".to_string()
         };
-        let max_abs_px = (mem_w - 98).max(0);
+        let max_abs_px = (mem_w - 104).max(0);
         let abs_w = ((abs_lbl.chars().count() as i32) * cw).min(max_abs_px);
-        let abs_x = (mx + mem_w - abs_w - 12).max(mx + 86);
+        let abs_x = (mx + mem_w - abs_w - 12).max(mx + 92);
         c.text_trunc(
             abs_x,
             kpi_y + 52,
             &abs_lbl,
             (mx + mem_w - abs_x - 12).max(0),
-            TEXT,
-            true,
+            MUTED,
+            false,
         );
 
+        let bar_x = mx + 12;
+        let bar_y = kpi_y + 66;
         let bar_w = mem_w - 24;
-        c.fill(mx + 12, kpi_y + 66, bar_w, 12, TRACK);
-        if remote_online {
-            let used_px = ((mem_pct.clamp(0.0, 100.0) / 100.0) * bar_w as f64).round() as i32;
+        let bar_h = 10;
+        c.round_box(bar_x, bar_y, bar_w, bar_h, BG, CTRL_BORDER, PANEL);
+        if remote_online && bar_w > 4 {
+            let inner_bw = bar_w - 2;
+            let used_px = ((mem_pct.clamp(0.0, 100.0) / 100.0) * inner_bw as f64).round() as i32;
             let cache_pct = if l.mem.total_kib > 0 {
                 ((l.mem.cached_kib + l.mem.buffers_kib) as f64 / l.mem.total_kib as f64) * 100.0
             } else {
                 0.0
             };
-            let cache_px = ((cache_pct.clamp(0.0, 100.0) / 100.0) * bar_w as f64)
+            let cache_px = ((cache_pct.clamp(0.0, 100.0) / 100.0) * inner_bw as f64)
                 .round()
-                .min((bar_w - used_px).max(0) as f64) as i32;
-            c.fill(mx + 12, kpi_y + 66, used_px, 12, pct_color(mem_pct));
+                .min((inner_bw - used_px).max(0) as f64) as i32;
+            if used_px > 0 {
+                c.fill(bar_x + 1, bar_y + 1, used_px, bar_h - 2, pct_color(mem_pct));
+            }
             if cache_px > 0 {
-                c.fill(mx + 12 + used_px, kpi_y + 66, cache_px, 12, CACHED);
+                c.fill(bar_x + 1 + used_px, bar_y + 1, cache_px, bar_h - 2, CACHED);
             }
         }
 
@@ -1762,15 +2243,27 @@ pub mod common {
             fmt_kib(l.mem.swap_used_kib),
             fmt_kib(l.mem.swap_total_kib)
         );
-        c.text_trunc(mx + 12, kpi_y + 98, &swap_lbl, mem_w - 24, MUTED, false);
+        let foot_y = kpi_y + 98;
         if let Some(top) = l.command_groups.first() {
-            let hog = format!(
-                "Top cmd: {} ({}, x{})",
-                top.name,
-                fmt_kib(top.rss_kib),
-                top.count
-            );
-            c.text_trunc(mx + 12, kpi_y + 118, &hog, mem_w - 24, ACCENT, true);
+            let hog = format!("Top: {} ({})", top.name, fmt_kib(top.rss_kib));
+            let hog_px = ((hog.chars().count() as i32) * cw).min((mem_w - 24) / 2);
+            let swap_px = (mem_w - 24 - hog_px - 8).max(40);
+            if mem_w >= 300 {
+                c.text_trunc(mx + 12, foot_y, &swap_lbl, swap_px, MUTED, false);
+                c.text_trunc(
+                    mx + mem_w - 12 - hog_px,
+                    foot_y,
+                    &hog,
+                    hog_px,
+                    MUTED,
+                    false,
+                );
+            } else {
+                c.text_trunc(mx + 12, foot_y, &swap_lbl, mem_w - 24, MUTED, false);
+                c.text_trunc(mx + 12, foot_y + 18, &hog, mem_w - 24, MUTED, false);
+            }
+        } else {
+            c.text_trunc(mx + 12, foot_y, &swap_lbl, mem_w - 24, MUTED, false);
         }
 
         // -- CPU Card --
@@ -1779,18 +2272,29 @@ pub mod common {
             .map(|r| r.cpu_count as usize)
             .unwrap_or_else(|| l.cpu_cores_pct.len())
             .max(1);
-        let cores_lbl = format!("{core_cnt} cores");
-        c.panel(cx, kpi_y, cpu_w, kpi_h, "CPU (TOP)", &cores_lbl);
+        let cpu_hdr_right = if is_win && remote_meta.is_none() {
+            format!("{core_cnt} cores")
+        } else {
+            format!("load {:.2} {:.2} {:.2}", l.load_1, l.load_5, l.load_15)
+        };
+        c.panel(cx, kpi_y, cpu_w, kpi_h, "CPU (TOP)", &cpu_hdr_right);
         let (cpu_big, cpu_big_clr) = if remote_online {
-            (format!("{:4.1}%", l.cpu_total_pct), pct_color(l.cpu_total_pct))
+            let clr = if l.cpu_total_pct >= 85.0 {
+                HOT_ROW
+            } else if l.cpu_total_pct >= 70.0 {
+                WARN_TEXT
+            } else {
+                TEXT
+            };
+            (format!("{:.1}%", l.cpu_total_pct), clr)
         } else {
             (
-                "  --%".to_string(),
+                "--%".to_string(),
                 remote_meta.map(|r| status_color(&r.status)).unwrap_or(WARN),
             )
         };
-        c.text_big(cx + 12, kpi_y + 54, &cpu_big, cpu_big_clr);
-        let max_task_px = (cpu_w - 98).max(0);
+        c.text_big(cx + 12, kpi_y + 52, &cpu_big, cpu_big_clr);
+        let max_task_px = (cpu_w - 104).max(0);
         let task_lbl = if remote_online {
             let full = format!("{} tasks ({} run)", l.proc_total, l.proc_running);
             if (full.chars().count() as i32) * cw <= max_task_px {
@@ -1802,7 +2306,7 @@ pub mod common {
             "waiting...".to_string()
         };
         let task_w = ((task_lbl.chars().count() as i32) * cw).min(max_task_px);
-        let task_x = (cx + cpu_w - task_w - 12).max(cx + 86);
+        let task_x = (cx + cpu_w - task_w - 12).max(cx + 92);
         c.text_trunc(
             task_x,
             kpi_y + 52,
@@ -1812,60 +2316,87 @@ pub mod common {
             false,
         );
 
-        let chart_x = cx + 12;
-        let chart_y = kpi_y + 66;
-        let chart_w = cpu_w - 24;
-        let chart_h = 54;
-        c.fill(chart_x, chart_y, chart_w, chart_h, BG);
-        c.stroke(chart_x, chart_y, chart_w, chart_h, BORDER_SUBTLE);
+        let grid_x = cx + 12;
+        let grid_y = kpi_y + 66;
+        let grid_w = cpu_w - 24;
+        let grid_h = (kpi_h - 76).max(36);
         if !l.cpu_cores_pct.is_empty() {
-            let n_cores = l.cpu_cores_pct.len().max(1);
-            let slot = ((chart_w - 4) / n_cores as i32).max(3);
-            let bw = (slot - 2).max(2);
-            let mut drawn = 0usize;
-            for (i, &pct) in l.cpu_cores_pct.iter().enumerate() {
-                let bx = chart_x + 2 + (i as i32) * slot;
-                if bx + bw > chart_x + chart_w - 2 {
-                    break;
+            // Web UI `.core-grid` mini-tiles with percentage numbers
+            let tile_w = if grid_w >= 320 { 26 } else { 24 };
+            let tile_h = 17;
+            let t_gap = 3;
+            let cols = ((grid_w + t_gap) / (tile_w + t_gap)).max(1) as usize;
+            let rows = ((grid_h + t_gap) / (tile_h + t_gap)).max(1) as usize;
+            let capacity = cols * rows;
+            let total_cores = l.cpu_cores_pct.len();
+            let overflow = total_cores > capacity;
+            let draw_cores = if overflow {
+                capacity.saturating_sub(1)
+            } else {
+                total_cores
+            };
+
+            for (i, &pct) in l.cpu_cores_pct.iter().take(draw_cores).enumerate() {
+                let col = (i % cols) as i32;
+                let row = (i / cols) as i32;
+                let tx = grid_x + col * (tile_w + t_gap);
+                let ty = grid_y + row * (tile_h + t_gap);
+                let fill_clr = if pct >= 85.0 {
+                    HOT
+                } else if pct >= 60.0 {
+                    WARN
+                } else {
+                    ACCENT
+                };
+                c.fill(tx, ty, tile_w, tile_h, BG);
+                let fill_h =
+                    (((pct.clamp(0.0, 100.0) / 100.0) * (tile_h - 2) as f64).round() as i32)
+                        .clamp(if pct >= 1.0 { 2 } else { 0 }, tile_h - 2);
+                if fill_h > 0 {
+                    c.fill(tx + 1, ty + tile_h - 1 - fill_h, tile_w - 2, fill_h, fill_clr);
                 }
-                let bh = (((pct.clamp(0.0, 100.0) / 100.0) * (chart_h - 6) as f64).round() as i32)
-                    .max(2);
-                c.fill(bx, chart_y + chart_h - 3 - bh, bw, bh, pct_color(pct));
-                drawn += 1;
+                c.stroke(tx, ty, tile_w, tile_h, CTRL_BORDER);
+                let n = pct.round().clamp(0.0, 99.0) as u32;
+                let lbl = format!("{n}");
+                let lw = (lbl.len() as i32) * cw;
+                let lx = tx + ((tile_w - lw) / 2).max(1);
+                c.text_trunc(lx, ty + 13, &lbl, tile_w - 2, TEXT, false);
             }
-            if drawn < l.cpu_cores_pct.len() {
-                let rem = l.cpu_cores_pct.len() - drawn;
+            if overflow && capacity > 0 {
+                let rem = total_cores - draw_cores;
+                let idx = capacity - 1;
+                let col = (idx % cols) as i32;
+                let row = (idx / cols) as i32;
+                let tx = grid_x + col * (tile_w + t_gap);
+                let ty = grid_y + row * (tile_h + t_gap);
                 let badge = format!("+{rem}");
-                let badge_w = (badge.chars().count() as i32) * cw + 8;
-                let bx = chart_x + chart_w - badge_w - 3;
-                let by = chart_y + 3;
-                c.fill(bx, by, badge_w, 16, MODAL_BG);
-                c.stroke(bx, by, badge_w, 16, BORDER);
-                c.text_bold(bx + 4, by + 13, &badge, ACCENT);
+                let bw = ((badge.len() as i32) * cw + 6).max(tile_w).min(grid_x + grid_w - tx);
+                c.round_box(tx, ty, bw, tile_h, ACCENT_BG, ACCENT, PANEL);
+                c.text_trunc(tx + 3, ty + 13, &badge, bw - 4, ACCENT, true);
             }
         } else if remote_online {
-            c.bar(
-                chart_x + 8,
-                chart_y + 14,
-                chart_w - 16,
-                12,
-                l.cpu_total_pct,
-                pct_color(l.cpu_total_pct),
-            );
+            let cpu_clr = if l.cpu_total_pct >= 85.0 {
+                HOT
+            } else if l.cpu_total_pct >= 70.0 {
+                WARN
+            } else {
+                OK
+            };
+            c.bordered_bar(grid_x, grid_y + 4, grid_w, 10, l.cpu_total_pct, cpu_clr, PANEL);
             c.text_trunc(
-                chart_x + 8,
-                chart_y + 42,
+                grid_x,
+                grid_y + 30,
                 &format!("Remote host total ({core_cnt} vCPU)"),
-                chart_w - 16,
+                grid_w,
                 MUTED,
                 false,
             );
         } else {
             c.text_trunc(
-                chart_x + 8,
-                chart_y + 32,
+                grid_x,
+                grid_y + 22,
                 "No live telemetry (host offline/probing)",
-                chart_w - 16,
+                grid_w,
                 MUTED,
                 false,
             );
@@ -1883,7 +2414,7 @@ pub mod common {
             } else {
                 String::new()
             };
-            format!("{} GPU{} | {}/{}", gpus.len(), extra, fmt_mib(used), fmt_mib(tot))
+            format!("{} GPU{} | {} / {}", gpus.len(), extra, fmt_mib(used), fmt_mib(tot))
         };
         let gpu_title = if remote_meta.and_then(|rn| rn.slurm.as_ref()).is_some() && !gpus.is_empty()
         {
@@ -1893,121 +2424,187 @@ pub mod common {
         };
         c.panel(gx, kpi_y, gpu_w, kpi_h, gpu_title, &gpu_hdr);
         if gpus.is_empty() {
-            if let Some(rn) = remote_meta {
+            let msg = if let Some(rn) = remote_meta {
                 if rn.status != "online" {
-                    c.text_trunc(
-                        gx + 12,
-                        kpi_y + 58,
-                        &format!("Host is {}", rn.status),
-                        gpu_w - 24,
-                        status_color(&rn.status),
-                        false,
-                    );
+                    format!("Host is {}", rn.status)
                 } else {
-                    c.text_trunc(
-                        gx + 12,
-                        kpi_y + 58,
-                        "No GPU reported on remote host",
-                        gpu_w - 24,
-                        MUTED,
-                        false,
-                    );
+                    "No GPU reported on remote host".to_string()
                 }
             } else {
-                c.text_trunc(gx + 12, kpi_y + 58, "No GPU detected", gpu_w - 24, MUTED, false);
-            }
+                "No GPU detected".to_string()
+            };
+            let clr = remote_meta
+                .filter(|r| r.status != "online")
+                .map(|r| status_color(&r.status))
+                .unwrap_or(MUTED);
+            c.text_trunc(gx + 12, kpi_y + 56, &msg, gpu_w - 24, clr, false);
         } else if gpus.len() <= 2 {
-            let compact_two = gpus.len() == 2;
-            let mut gy = kpi_y + 37;
+            let inner_x = gx + 10;
+            let inner_w = gpu_w - 20;
+            let avail_h = kpi_h - 36;
+            let sub_gap = 6;
+            let sub_h = if gpus.len() == 1 {
+                avail_h.min(96)
+            } else {
+                ((avail_h - sub_gap) / 2).max(46)
+            };
+            let mut sy = kpi_y + 28;
             for g in gpus {
                 let vram_pct = if g.mem_total_mib > 0 {
                     (g.mem_used_mib as f64 / g.mem_total_mib as f64) * 100.0
                 } else {
                     0.0
                 };
-                let right = if g.temp_c > 0 || g.power_limit_w > 0.0 || !is_win {
+                c.round_box(inner_x, sy, inner_w, sub_h, BG, SUBCARD_BORDER, PANEL);
+
+                // Top line: bold GPU name (left) | bold util% + MiB (right)
+                let util_s = format!("{}%", g.util_pct);
+                let mem_s = format!(" | {}/{} MiB", g.mem_used_mib, g.mem_total_mib);
+                let right_w = ((util_s.len() + mem_s.len()) as i32) * cw;
+                let right_x = (inner_x + inner_w - right_w - 10).max(inner_x + 70);
+                let title = format!("GPU{} {}", g.index, g.name);
+                c.text_trunc(
+                    inner_x + 10,
+                    sy + 16,
+                    &title,
+                    (right_x - (inner_x + 10) - 8).max(32),
+                    TEXT,
+                    true,
+                );
+                let u_w = (util_s.len() as i32) * cw;
+                if right_x + u_w <= inner_x + inner_w - 8 {
+                    c.text_bold(right_x, sy + 16, &util_s, TEXT);
+                    c.text_trunc(
+                        right_x + u_w,
+                        sy + 16,
+                        &mem_s,
+                        (inner_x + inner_w - (right_x + u_w) - 8).max(0),
+                        MUTED,
+                        false,
+                    );
+                }
+
+                // Bordered purple VRAM bar
+                let bar_y = sy + 22;
+                let bar_h = if sub_h >= 62 { 8 } else { 7 };
+                c.bordered_bar(
+                    inner_x + 10,
+                    bar_y,
+                    inner_w - 20,
+                    bar_h,
+                    vram_pct,
+                    if vram_pct >= 90.0 { HOT } else { GPU },
+                    BG,
+                );
+
+                // Stats line: temp / power / fan
+                let stats_lbl = if g.temp_c > 0 || g.power_limit_w > 0.0 || !is_win {
                     format!(
-                        "{}% {}C {:.0}/{:.0}W",
-                        g.util_pct, g.temp_c, g.power_w, g.power_limit_w
+                        "{}C  {:.0}/{:.0}W{}",
+                        g.temp_c,
+                        g.power_w,
+                        g.power_limit_w,
+                        g.fan_pct.map(|f| format!("  FAN {f}%")).unwrap_or_default()
                     )
                 } else {
                     format!("VRAM {:.0}%", vram_pct)
                 };
-                let rw = (right.chars().count() as i32) * cw;
-                let right_x = (gx + gpu_w - rw - 12).max(gx + 60);
-                let title = format!("GPU{} {}", g.index, g.name);
-                c.text_trunc(
-                    gx + 12,
-                    gy,
-                    &title,
-                    (right_x - (gx + 12) - 8).max(32),
-                    TEXT,
-                    true,
-                );
-                c.text_trunc(
-                    right_x,
-                    gy,
-                    &right,
-                    (gx + gpu_w - right_x - 12).max(0),
-                    GPU_TEXT,
-                    true,
-                );
-                c.bar(
-                    gx + 12,
-                    gy + 5,
-                    gpu_w - 24,
-                    if compact_two { 7 } else { 10 },
-                    vram_pct,
-                    GPU,
-                );
-                let vram_lbl = format!(
-                    "VRAM {}/{} MiB ({:.0}%){}",
-                    g.mem_used_mib,
-                    g.mem_total_mib,
-                    vram_pct,
-                    g.fan_pct.map(|f| format!("  FAN {f}%")).unwrap_or_default()
-                );
-                c.text_trunc(
-                    gx + 12,
-                    gy + if compact_two { 24 } else { 31 },
-                    &vram_lbl,
-                    gpu_w - 24,
-                    MUTED,
-                    false,
-                );
-                if !g.processes.is_empty() {
-                    let mut plist = String::new();
-                    for p in g.processes.iter().take(4) {
-                        if !plist.is_empty() {
-                            plist.push_str("  ");
-                        }
-                        plist.push_str(&format!("{}:{}({}M)", p.pid, p.comm, p.mem_mib));
-                    }
+                let stats_y = bar_y + bar_h + 13;
+                if stats_y <= sy + sub_h - 4 {
                     c.text_trunc(
-                        gx + 12,
-                        gy + if compact_two { 38 } else { 48 },
-                        &plist,
-                        gpu_w - 24,
-                        GPU_TEXT,
+                        inner_x + 10,
+                        stats_y,
+                        &stats_lbl,
+                        inner_w - 20,
+                        MUTED,
                         false,
                     );
                 }
-                gy += if compact_two { 46 } else { 58 };
+
+                // Purple-bordered GPU process chips (`.gpu-chip`)
+                let chip_y = stats_y + 6;
+                let chip_h = 18;
+                if !g.processes.is_empty() && chip_y + chip_h <= sy + sub_h - 4 {
+                    let mut px = inner_x + 10;
+                    let max_px = inner_x + inner_w - 10;
+                    for p in g.processes.iter().take(4) {
+                        let kind = if p.kind.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", p.kind)
+                        };
+                        let chip_lbl = format!(
+                            "{}:{} ({}{})",
+                            p.pid,
+                            trunc_chars(&p.comm, 12),
+                            fmt_mib(p.mem_mib),
+                            kind
+                        );
+                        let chip_w = (chip_lbl.chars().count() as i32) * cw + 12;
+                        if px + chip_w > max_px {
+                            if px == inner_x + 10 && max_px - px >= 48 {
+                                let avail_w = max_px - px;
+                                c.round_box(px, chip_y, avail_w, chip_h, GPU_CHIP_BG, GPU, BG);
+                                c.text_trunc(
+                                    px + 6,
+                                    chip_y + 13,
+                                    &chip_lbl,
+                                    avail_w - 10,
+                                    GPU_CHIP_TEXT,
+                                    false,
+                                );
+                                c.hits.push(HitRect {
+                                    x: px,
+                                    y: chip_y,
+                                    w: avail_w,
+                                    h: chip_h,
+                                    action: HitAction::SelectGroup(p.comm.clone()),
+                                });
+                            }
+                            break;
+                        }
+                        let ch_hov = c.is_hovered(px, chip_y, chip_w, chip_h);
+                        c.round_box(
+                            px,
+                            chip_y,
+                            chip_w,
+                            chip_h,
+                            GPU_CHIP_BG,
+                            if ch_hov { ACCENT } else { GPU },
+                            BG,
+                        );
+                        c.text(px + 6, chip_y + 13, &chip_lbl, GPU_CHIP_TEXT);
+                        c.hits.push(HitRect {
+                            x: px,
+                            y: chip_y,
+                            w: chip_w,
+                            h: chip_h,
+                            action: HitAction::SelectGroup(p.comm.clone()),
+                        });
+                        px += chip_w + 5;
+                    }
+                }
+                sy += sub_h + sub_gap;
             }
         } else {
             let cols = 2;
-            let cell_w = (gpu_w - 30) / cols;
-            let cell_h = 24;
+            let gap_x = 6;
+            let gap_y = 4;
+            let cell_w = (gpu_w - 20 - gap_x * (cols - 1)) / cols;
+            let rows = ((gpus.len().min(8) as i32) + cols - 1) / cols;
+            let avail_h = (kpi_h - 36).max(48);
+            let cell_h = ((avail_h - gap_y * (rows - 1).max(0)) / rows.max(1)).clamp(22, 34);
             for (i, g) in gpus.iter().take(8).enumerate() {
                 let col = (i as i32) % cols;
                 let row = (i as i32) / cols;
-                let cx0 = gx + 10 + col * (cell_w + 8);
-                let cy0 = kpi_y + 30 + row * (cell_h + 2);
+                let cx0 = gx + 10 + col * (cell_w + gap_x);
+                let cy0 = kpi_y + 28 + row * (cell_h + gap_y);
                 let vp = if g.mem_total_mib > 0 {
                     (g.mem_used_mib as f64 / g.mem_total_mib as f64) * 100.0
                 } else {
                     0.0
                 };
+                c.round_box(cx0, cy0, cell_w, cell_h, BG, SUBCARD_BORDER, PANEL);
                 let lbl = format!(
                     "G{} {:>2}% {}/{} {}C",
                     g.index,
@@ -2017,14 +2614,22 @@ pub mod common {
                     g.temp_c
                 );
                 c.text_trunc(
-                    cx0,
-                    cy0 + 11,
+                    cx0 + 6,
+                    cy0 + 13,
                     &lbl,
-                    cell_w,
+                    cell_w - 12,
                     if vp >= 50.0 { GPU_TEXT } else { TEXT },
                     false,
                 );
-                c.bar(cx0, cy0 + 15, cell_w, 5, vp, if vp >= 85.0 { HOT } else { GPU });
+                c.bordered_bar(
+                    cx0 + 6,
+                    cy0 + cell_h - 8,
+                    cell_w - 12,
+                    6,
+                    vp,
+                    if vp >= 85.0 { HOT } else { GPU },
+                    BG,
+                );
             }
         }
     }
@@ -2046,16 +2651,17 @@ pub mod common {
             h: split_h,
             target: ScrollTarget::Groups,
         });
-        let row_h = 38;
-        let max_grp_rows = ((split_h - 36) / row_h).max(1) as usize;
+        let spacious = split_h >= 240;
+        let row_h = if spacious { 56 } else { 38 };
+        let max_grp_rows = ((split_h - 38) / row_h).max(1) as usize;
         let max_grp_scroll = l.command_groups.len().saturating_sub(max_grp_rows);
         if ui.group_scroll > max_grp_scroll {
             ui.group_scroll = max_grp_scroll;
         }
         let grp_range = fmt_scroll_range(ui.group_scroll, max_grp_rows, l.command_groups.len());
         let grp_base_hint = match &ui.group_filter {
-            Some(f) => format!("filter: {f} [click]"),
-            None => "C=Comp G=Gfx | click".to_string(),
+            Some(f) => format!("filter: {f} | click"),
+            None => "HOST|GPU | click".to_string(),
         };
         let grp_right = compose_panel_right(left_w, cw, &grp_base_hint, grp_range.as_deref());
         c.panel(lx, split_y, left_w, split_h, "TOP MEMORY (HOST | GPU)", &grp_right);
@@ -2079,26 +2685,109 @@ pub mod common {
             let is_sel = ui.group_filter.as_deref() == Some(g.name.as_str());
             let g_hov_id = 0x1000_0000_u64 | (g.top_pid as u64);
             let is_hov = ui.hovered_id == Some(g_hov_id);
-            c.fill(
-                lx + 8,
-                ry,
-                left_w - 20,
-                row_h - 4,
-                if is_sel || is_hov { ACCENT_BG } else { BG },
-            );
-            c.stroke(
-                lx + 8,
-                ry,
-                left_w - 20,
-                row_h - 4,
-                if is_sel || is_hov {
-                    ACCENT
-                } else {
-                    BORDER_SUBTLE
-                },
-            );
+            let card_w = left_w - 22;
+            let card_h = row_h - 6;
+            let card_bg = if is_sel {
+                ACCENT_BG
+            } else if is_hov {
+                HOVER_BG
+            } else {
+                BG
+            };
+            let card_brd = if is_sel || is_hov {
+                ACCENT
+            } else {
+                CTRL_BORDER
+            };
+            c.round_box(lx + 10, ry, card_w, card_h, card_bg, card_brd, PANEL);
 
-            let name_lbl = format!("{} (x{})", g.name, g.count);
+            // Top line right: H:9.2G | G:18.0G [C 0,1]
+            let kind_badge = if g.gpu_mem_mib > 0 && !g.gpu_kind.is_empty() {
+                let b = if g.gpu_devs.is_empty() {
+                    g.gpu_kind.clone()
+                } else {
+                    format!("{} {}", g.gpu_kind, g.gpu_devs)
+                };
+                Some(b)
+            } else {
+                None
+            };
+            let mut right_x = lx + 10 + card_w - 8;
+            if let Some(ref kb) = kind_badge {
+                let kw = (kb.chars().count() as i32) * cw + 10;
+                if card_w > 180 {
+                    right_x -= kw;
+                    c.round_box(right_x, ry + 4, kw, 16, KIND_BG, KIND_BORDER, card_bg);
+                    c.text_bold(right_x + 5, ry + 15, kb, GPU_CHIP_TEXT);
+                    right_x -= 5;
+                }
+            }
+            let gpu_s = if g.gpu_mem_mib > 0 {
+                format!("G:{}", fmt_mib(g.gpu_mem_mib))
+            } else {
+                "G:-".to_string()
+            };
+            let gw = (gpu_s.chars().count() as i32) * cw;
+            right_x -= gw;
+            if right_x > lx + 92 {
+                c.text(
+                    right_x,
+                    ry + 16,
+                    &gpu_s,
+                    if g.gpu_mem_mib > 0 { GPU_TEXT } else { MUTED },
+                );
+            }
+            let sep_w = 3 * cw;
+            right_x -= sep_w;
+            if right_x > lx + 80 {
+                c.text(right_x, ry + 16, " | ", MUTED);
+            }
+            let host_s = format!("H:{}", fmt_kib(g.rss_kib));
+            let hw = (host_s.chars().count() as i32) * cw;
+            right_x -= hw;
+            if right_x > lx + 64 {
+                c.text_bold(right_x, ry + 16, &host_s, HOST_VAL);
+            }
+
+            // Top line left: bold command name + muted xN
+            let name_max_w = (right_x - (lx + 18) - 6).max(48);
+            let cnt_s = format!(" x{}", g.count);
+            let cnt_w = (cnt_s.len() as i32) * cw;
+            if name_max_w > cnt_w + 24 {
+                let n_max = name_max_w - cnt_w;
+                let n_disp = trunc_chars(&g.name, (n_max / cw).max(3) as usize);
+                c.text_bold(lx + 18, ry + 16, &n_disp, TEXT);
+                let cx_pos = lx + 18 + (n_disp.chars().count() as i32) * cw;
+                c.text(cx_pos, ry + 16, &cnt_s, MUTED);
+            } else {
+                c.text_trunc(lx + 18, ry + 16, &g.name, name_max_w, TEXT, true);
+            }
+
+            // Middle: HOST | GPU split bar
+            let bx = lx + 18;
+            let bw = card_w - 16;
+            let half = (bw - 8) / 2;
+            let by = ry + 24;
+            let host_pct = (g.rss_kib as f64 / max_host_kib as f64) * 100.0;
+            let gpu_pct = if g.gpu_mem_mib > 0 {
+                (g.gpu_mem_mib as f64 / max_gpu_mib as f64) * 100.0
+            } else {
+                0.0
+            };
+            c.bar(bx, by, half, 5, host_pct, if is_sel { OK } else { ACCENT });
+            c.fill(bx + half + 3, by - 2, 2, 9, BORDER);
+            c.bar(bx + half + 8, by, half, 5, gpu_pct, GPU);
+
+            // Bottom line (Web UI `.group-sample`): CPU% · sample_cmd
+            if spacious {
+                let sample = if g.sample_cmd.is_empty() {
+                    format!("CPU {:.1}%", g.cpu_pct)
+                } else {
+                    format!("CPU {:.1}% | {}", g.cpu_pct, g.sample_cmd)
+                };
+                c.text_trunc(bx, ry + 43, &sample, bw, MUTED, false);
+            }
+
             let gpu_part = if g.gpu_mem_mib > 0 {
                 let kind = if g.gpu_kind.is_empty() {
                     String::new()
@@ -2113,47 +2802,19 @@ pub mod common {
             } else {
                 "-".to_string()
             };
-            let right_lbl = format!("H:{} | G:{gpu_part}", fmt_kib(g.rss_kib));
-            let max_right_w = (left_w - 118).max(24);
-            let rw = ((right_lbl.chars().count() as i32) * cw).min(max_right_w);
-            let name_max_w = (left_w - rw - 38).max(80);
-            c.text_trunc(lx + 14, ry + 15, &name_lbl, name_max_w, TEXT, true);
-            c.text_trunc(
-                lx + left_w - rw - 16,
-                ry + 15,
-                &right_lbl,
-                rw,
-                if g.gpu_mem_mib > 0 { GPU_TEXT } else { ACCENT },
-                false,
-            );
-
-            let bx = lx + 14;
-            let bw = left_w - 30;
-            let half = (bw - 6) / 2;
-            let by = ry + 23;
-            let host_pct = (g.rss_kib as f64 / max_host_kib as f64) * 100.0;
-            let gpu_pct = if g.gpu_mem_mib > 0 {
-                (g.gpu_mem_mib as f64 / max_gpu_mib as f64) * 100.0
-            } else {
-                0.0
-            };
-            c.bar(bx, by, half, 5, host_pct, if is_sel { OK } else { ACCENT });
-            c.fill(bx + half + 2, by - 1, 2, 7, BORDER);
-            c.bar(bx + half + 6, by, half, 5, gpu_pct, GPU);
-
             c.hits.push(HitRect {
-                x: lx + 8,
+                x: lx + 10,
                 y: ry,
-                w: left_w - 20,
-                h: row_h - 4,
+                w: card_w,
+                h: card_h,
                 action: HitAction::SelectGroup(g.name.clone()),
             });
             c.hovers.push(HoverZone {
                 id: g_hov_id,
-                x: lx + 8,
+                x: lx + 10,
                 y: ry,
-                w: left_w - 20,
-                h: row_h - 4,
+                w: card_w,
+                h: card_h,
                 title: format!("{} (x{}, top PID {})", g.name, g.count, g.top_pid),
                 stats: format!(
                     "HOST {} ({:.1}%) | GPU {} | CPU {:.1}%",
@@ -2171,7 +2832,7 @@ pub mod common {
         c.scrollbar(
             lx + left_w - 8,
             split_y + 30,
-            split_h - 36,
+            split_h - 38,
             ui.group_scroll,
             max_grp_rows,
             l.command_groups.len(),
@@ -2627,186 +3288,6 @@ pub mod common {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn render_footer_strip<D: DrawSurface>(
-        c: &mut Canvas<'_, D>,
-        x: i32,
-        fy: i32,
-        strip_w: i32,
-        footer_h: i32,
-        host_local: &LocalSnapshot,
-        host_local_gpus: &[GpuInfo],
-        nodes: &[RemoteNodeSnapshot],
-        ui: &UiState,
-    ) {
-        let cw = c.surf.char_w().max(1);
-        let right_edge = x + strip_w;
-        c.fill(x, fy, strip_w, footer_h, PANEL);
-        c.stroke(x, fy, strip_w, footer_h, BORDER);
-        c.text_bold(x + 12, fy + 28, "NODES:", MUTED);
-
-        let mut nx = x + 72;
-        let is_local_active = ui.host_focus.is_local();
-        let local_pill_w = 68;
-        let local_hov = c.is_hovered(nx, fy + 9, local_pill_w, 28);
-        c.fill(
-            nx,
-            fy + 9,
-            local_pill_w,
-            28,
-            if is_local_active {
-                ACCENT_BG
-            } else if local_hov {
-                HOVER_BG
-            } else {
-                PANEL2
-            },
-        );
-        c.stroke(
-            nx,
-            fy + 9,
-            local_pill_w,
-            28,
-            if is_local_active || local_hov {
-                ACCENT
-            } else {
-                BORDER
-            },
-        );
-        c.fill(nx + 8, fy + 19, 8, 8, OK);
-        c.text_bold(nx + 20, fy + 27, "LOCAL", TEXT);
-        c.hits.push(HitRect {
-            x: nx,
-            y: fy + 9,
-            w: local_pill_w,
-            h: 28,
-            action: HitAction::FocusLocal,
-        });
-        c.hovers.push(HoverZone {
-            id: 0x0600_0000,
-            x: nx,
-            y: fy + 9,
-            w: local_pill_w,
-            h: 28,
-            title: String::new(),
-            stats: String::new(),
-            cwd: String::new(),
-            cmdline: String::new(),
-            card: Some(build_local_node_card(host_local, host_local_gpus)),
-        });
-        nx += local_pill_w + 8;
-
-        if nodes.is_empty() {
-            c.text_trunc(
-                nx,
-                fy + 28,
-                "No SSH hosts - add ~/.ssh/config or run `ncue --nodes user@host`",
-                right_edge - nx - 12,
-                MUTED,
-                false,
-            );
-        } else {
-            let mut shown = 0usize;
-            for (idx, n) in nodes.iter().enumerate() {
-                let dot_clr = status_color(&n.status);
-                let is_sel = ui.active_remote() == Some(n.alias.as_str());
-                let txt = if n.status == "online" {
-                    let g = n.gpus.iter().map(|g| g.mem_used_mib).sum::<u64>();
-                    if let Some(ref sl) = n.slurm {
-                        if g > 0 {
-                            format!("{} SLURM({}N) G:{}", n.alias, sl.nodes.len(), fmt_mib(g))
-                        } else {
-                            format!("{} SLURM({}N {}R)", n.alias, sl.nodes.len(), sl.running_jobs)
-                        }
-                    } else if g > 0 {
-                        format!("{} C:{:.0}% G:{}", n.alias, n.cpu_pct, fmt_mib(g))
-                    } else {
-                        format!("{} C:{:.0}% M:{}", n.alias, n.cpu_pct, fmt_kib(n.mem_used_kib))
-                    }
-                } else if n.active_sessions > 0 {
-                    format!("{} [SSHx{}] {}", n.alias, n.active_sessions, n.status)
-                } else {
-                    format!("{} ({})", n.alias, n.status)
-                };
-                let pw = (txt.chars().count() as i32) * cw + 26;
-                let remaining_after = nodes.len().saturating_sub(idx + 1);
-                let reserve = if remaining_after > 0 { 88 } else { 12 };
-                if nx + pw > right_edge - reserve {
-                    break;
-                }
-                let is_hov = c.is_hovered(nx, fy + 9, pw, 28);
-                c.fill(
-                    nx,
-                    fy + 9,
-                    pw,
-                    28,
-                    if is_sel {
-                        ACCENT_BG
-                    } else if is_hov {
-                        HOVER_BG
-                    } else {
-                        PANEL2
-                    },
-                );
-                c.stroke(
-                    nx,
-                    fy + 9,
-                    pw,
-                    28,
-                    if is_sel || is_hov {
-                        ACCENT
-                    } else if n.active_sessions > 0 {
-                        OK
-                    } else {
-                        BORDER
-                    },
-                );
-                c.fill(nx + 8, fy + 19, 8, 8, dot_clr);
-                if is_sel {
-                    c.text_bold(nx + 20, fy + 27, &txt, TEXT);
-                } else {
-                    c.text(nx + 20, fy + 27, &txt, TEXT);
-                }
-                c.hits.push(HitRect {
-                    x: nx,
-                    y: fy + 9,
-                    w: pw,
-                    h: 28,
-                    action: HitAction::FocusRemote(n.alias.clone()),
-                });
-                c.hovers.push(HoverZone {
-                    id: 0x0600_0001_u64 + (idx as u64),
-                    x: nx,
-                    y: fy + 9,
-                    w: pw,
-                    h: 28,
-                    title: String::new(),
-                    stats: String::new(),
-                    cwd: String::new(),
-                    cmdline: String::new(),
-                    card: Some(build_remote_node_card(n)),
-                });
-                nx += pw + 8;
-                shown += 1;
-            }
-            if shown < nodes.len() {
-                let more_lbl = format!("+{} SSH", nodes.len() - shown);
-                let max_mw = (right_edge - nx - 10).max(24);
-                let mw = ((more_lbl.chars().count() as i32) * cw + 16).min(max_mw);
-                let mx_pos = (right_edge - mw - 10).max(nx);
-                c.button(
-                    mx_pos,
-                    fy + 10,
-                    mw,
-                    26,
-                    &more_lbl,
-                    false,
-                    HitAction::Tab(ViewTab::Ssh),
-                );
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn render_process_panel<D: DrawSurface>(
         c: &mut Canvas<'_, D>,
         rx: i32,
@@ -2827,95 +3308,131 @@ pub mod common {
         c.panel(rx, split_y, right_w, split_h, "", "");
 
         let narrow_tabs = right_w < 520;
-        let compact_hdr = right_w < 580;
-        let mut bx = rx + right_w - if narrow_tabs { 8 } else { 10 };
+        let compact_hdr = right_w < 600;
+        let ctrl_y = split_y + 6;
+        let ctrl_h = 22;
+        let mut bx = rx + right_w - 10;
 
+        // 1) Segmented Sort control: [ MEM | CPU | GPU | PID ] (hidden in Storage mode)
         if ui.proc_mode != ProcMode::Storage {
-            let sort_w = if compact_hdr { 32 } else { 40 };
-            let sort_gap = if compact_hdr { 2 } else { 4 };
-            for (s, lbl) in [
-                (SortKey::Pid, "PID"),
-                (SortKey::Gpu, "GPU"),
-                (SortKey::Cpu, "CPU"),
-                (SortKey::Mem, "MEM"),
-            ] {
-                bx -= sort_w;
-                c.button(bx, split_y + 5, sort_w, 20, lbl, ui.sort == s, HitAction::Sort(s));
-                bx -= sort_gap;
-            }
-            bx -= if compact_hdr { 4 } else { 6 };
+            let sw = if compact_hdr { 30 } else { 36 };
+            let items = [
+                ("MEM", sw, ui.sort == SortKey::Mem, HitAction::Sort(SortKey::Mem)),
+                ("CPU", sw, ui.sort == SortKey::Cpu, HitAction::Sort(SortKey::Cpu)),
+                ("GPU", sw, ui.sort == SortKey::Gpu, HitAction::Sort(SortKey::Gpu)),
+                ("PID", sw, ui.sort == SortKey::Pid, HitAction::Sort(SortKey::Pid)),
+            ];
+            let seg_w = sw * 4 + 4;
+            bx -= seg_w;
+            c.seg_group(bx, ctrl_y, ctrl_h, &items, PANEL);
+            bx -= if compact_hdr { 5 } else { 8 };
         }
 
-        let tab_storage_lbl = if narrow_tabs { "DISK" } else { "STORAGE" };
-        let tab_tree_w = if narrow_tabs { 40 } else { 46 };
-        let tab_flat_w = if narrow_tabs { 40 } else { 46 };
-        let tab_stor_w = if narrow_tabs { 40 } else { 68 };
-        let tab_gap = 2;
+        // 2) Segmented Mode control: [ Tree | Flat | Storage ] (narrow: Disk)
+        let storage_lbl = if narrow_tabs { "Disk" } else { "Storage" };
+        let w_tree = if narrow_tabs { 38 } else { 44 };
+        let w_flat = if narrow_tabs { 36 } else { 42 };
+        let w_stor = if narrow_tabs { 38 } else { 62 };
+        let mode_items = [
+            ("Tree", w_tree, ui.proc_mode == ProcMode::Tree, HitAction::SetProcMode(ProcMode::Tree)),
+            ("Flat", w_flat, ui.proc_mode == ProcMode::Flat, HitAction::SetProcMode(ProcMode::Flat)),
+            (
+                storage_lbl,
+                w_stor,
+                ui.proc_mode == ProcMode::Storage,
+                HitAction::SetProcMode(ProcMode::Storage),
+            ),
+        ];
+        let mode_w = w_tree + w_flat + w_stor + 4;
+        bx -= mode_w;
+        c.seg_group(bx, ctrl_y, ctrl_h, &mode_items, PANEL);
 
-        bx -= tab_stor_w;
-        c.tab_button(
-            bx,
-            split_y + 5,
-            tab_stor_w,
-            20,
-            tab_storage_lbl,
-            ui.proc_mode == ProcMode::Storage,
-            HitAction::SetProcMode(ProcMode::Storage),
-        );
-        bx -= tab_flat_w + tab_gap;
-        c.tab_button(
-            bx,
-            split_y + 5,
-            tab_flat_w,
-            20,
-            "FLAT",
-            ui.proc_mode == ProcMode::Flat,
-            HitAction::SetProcMode(ProcMode::Flat),
-        );
-        bx -= tab_tree_w + tab_gap;
-        c.tab_button(
-            bx,
-            split_y + 5,
-            tab_tree_w,
-            20,
-            "TREE",
-            ui.proc_mode == ProcMode::Tree,
-            HitAction::SetProcMode(ProcMode::Tree),
-        );
+        let ctrl_gap = if compact_hdr { 5 } else { 7 };
 
-        let ctrl_gap = if compact_hdr { 4 } else { 6 };
+        // 3) [+All] / [-All] toggle (Tree mode only)
         if ui.proc_mode == ProcMode::Tree {
-            let exp_w = if compact_hdr { 40 } else { 50 };
+            let exp_w = if compact_hdr { 38 } else { 44 };
             bx -= exp_w + ctrl_gap;
             c.button(
                 bx,
-                split_y + 5,
+                ctrl_y,
                 exp_w,
-                20,
-                if ui.expand_all { "-ALL" } else { "+ALL" },
+                ctrl_h,
+                if ui.expand_all { "-All" } else { "+All" },
                 ui.expand_all,
                 HitAction::ToggleExpandAll,
             );
         }
 
-        let srch_w = if compact_hdr { 22 } else { 28 };
-        bx -= srch_w + ctrl_gap;
-        c.button(
-            bx,
-            split_y + 5,
-            srch_w,
-            20,
-            "/",
-            ui.search_active || !ui.search_query.is_empty(),
-            HitAction::StartSearch,
-        );
-
+        // 4) Inline Search box (Web UI `#searchInput` style when wide, compact `/` when narrow)
         let show_clear = (ui.proc_mode != ProcMode::Storage && ui.group_filter.is_some())
             || !ui.search_query.is_empty();
         if show_clear {
-            let clr_w = if compact_hdr { 46 } else { 54 };
+            let clr_w = if compact_hdr { 44 } else { 50 };
             bx -= clr_w + ctrl_gap;
-            c.button(bx, split_y + 5, clr_w, 20, "CLEAR", false, HitAction::ClearFilter);
+            c.button(bx, ctrl_y, clr_w, ctrl_h, "Clear", false, HitAction::ClearFilter);
+        }
+
+        let wide_search = right_w >= 680;
+        let srch_w = if wide_search {
+            if ui.proc_mode == ProcMode::Storage { 164 } else { 150 }
+        } else if right_w >= 540 {
+            92
+        } else {
+            24
+        };
+        if bx - srch_w - ctrl_gap > rx + 110 {
+            bx -= srch_w + ctrl_gap;
+            let srch_hov = c.is_hovered(bx, ctrl_y, srch_w, ctrl_h);
+            let srch_brd = if ui.search_active || !ui.search_query.is_empty() || srch_hov {
+                ACCENT
+            } else {
+                CTRL_BORDER
+            };
+            c.round_box(bx, ctrl_y, srch_w, ctrl_h, BG, srch_brd, PANEL);
+            let placeholder = if ui.proc_mode == ProcMode::Storage {
+                if wide_search { "Filter mount/fs..." } else { "/ filter" }
+            } else if wide_search {
+                "Filter cmd/pid..."
+            } else {
+                "/ filter"
+            };
+            let (s_txt, s_clr) = if ui.search_active {
+                (format!("/{}|", ui.search_query), TEXT)
+            } else if !ui.search_query.is_empty() {
+                (format!("/{}", ui.search_query), ACCENT)
+            } else if srch_w <= 30 {
+                ("/".to_string(), MUTED)
+            } else {
+                (placeholder.to_string(), MUTED)
+            };
+            c.text_trunc(
+                bx + 7,
+                ctrl_y + 15,
+                &s_txt,
+                (srch_w - 12).max(8),
+                s_clr,
+                ui.search_active,
+            );
+            c.hits.push(HitRect {
+                x: bx,
+                y: ctrl_y,
+                w: srch_w,
+                h: ctrl_h,
+                action: HitAction::StartSearch,
+            });
+        } else {
+            let mini_w = 24;
+            bx -= mini_w + ctrl_gap;
+            c.button(
+                bx,
+                ctrl_y,
+                mini_w,
+                ctrl_h,
+                "/",
+                ui.search_active || !ui.search_query.is_empty(),
+                HitAction::StartSearch,
+            );
         }
 
         let avail_title_px = (bx - (rx + 18)).max(0);
@@ -2982,11 +3499,12 @@ pub mod common {
             } else if !ui.search_query.is_empty() {
                 format!("FILTER: /{}", ui.search_query)
             } else if is_tree {
-                let full = "PROCESS TREE ([+] expand)";
+                let full = "PROCESS TREE (CLICK TO EXPAND)";
+                let med = "PROCESS TREE";
                 if (full.len() as i32) * cw <= title_slot {
                     full.to_string()
-                } else if 12 * cw <= title_slot {
-                    "PROCESS TREE".to_string()
+                } else if (med.len() as i32) * cw <= title_slot {
+                    med.to_string()
                 } else {
                     "TREE".to_string()
                 }
@@ -3022,9 +3540,9 @@ pub mod common {
         ui: &mut UiState,
     ) {
         let cw = c.surf.char_w().max(1);
-        let hdr_y = split_y + 44;
-        let p_row_h = 21;
-        let visible_rows = ((split_h - 60) / p_row_h).max(1) as usize;
+        let hdr_y = split_y + 47;
+        let p_row_h = 25;
+        let visible_rows = ((split_h - 62) / p_row_h).max(1) as usize;
         let tree_rows = build_process_tree_filtered(
             &l.processes,
             ui.sort.to_tree_sort(),
@@ -3042,7 +3560,7 @@ pub mod common {
             c,
             rx + 12,
             btn_left_x,
-            split_y + 20,
+            split_y + 21,
             avail_title_px,
             ui,
             true,
@@ -3050,111 +3568,239 @@ pub mod common {
             title_clr,
         );
 
-        c.text_trunc(
-            rx + 12,
-            hdr_y,
-            "    PID USER       HOST   GPU(TYPE)   CPU% TREE (hover: cwd & cmd | / search)",
-            right_w - 24,
-            MUTED,
-            true,
-        );
-        c.hline(rx + 8, hdr_y + 6, right_w - 16, BORDER);
+        // Responsive column layout matching Web UI: PID | USER | COMMAND | HOST | SWAP | CPU% | GPU (TYPE) | THR
+        let inner_x = rx + 12;
+        let inner_r = rx + right_w - 14;
+        let avail_w = (inner_r - inner_x).max(200);
+        let show_thr = avail_w >= 660;
+        let show_swap = avail_w >= 600;
+        let show_user = avail_w >= 460;
+
+        let pid_w = 7 * cw;
+        let user_w = if show_user { 8 * cw } else { 0 };
+        let thr_w = if show_thr { 4 * cw } else { 0 };
+        let gpu_w = 13 * cw;
+        let cpu_w = 7 * cw;
+        let swap_w = if show_swap { 6 * cw } else { 0 };
+        let host_w = if avail_w >= 540 { 12 * cw } else { 7 * cw };
+        let col_gap = 8;
+
+        let mut xr = inner_r;
+        let thr_x = if show_thr {
+            xr -= thr_w;
+            let x = xr;
+            xr -= col_gap;
+            Some(x)
+        } else {
+            None
+        };
+        xr -= gpu_w;
+        let gpu_x = xr;
+        xr -= col_gap + cpu_w;
+        let cpu_x = xr;
+        let swap_x = if show_swap {
+            xr -= col_gap + swap_w;
+            Some(xr)
+        } else {
+            None
+        };
+        xr -= col_gap + host_w;
+        let host_x = xr;
+
+        let pid_x = inner_x;
+        let user_x = if show_user {
+            Some(pid_x + pid_w + col_gap)
+        } else {
+            None
+        };
+        let cmd_x = if let Some(ux) = user_x {
+            ux + user_w + col_gap
+        } else {
+            pid_x + pid_w + col_gap
+        };
+        let cmd_w = (host_x - col_gap - cmd_x).max(60);
+
+        c.text_trunc(pid_x, hdr_y, "    PID", pid_w, MUTED, true);
+        if let Some(ux) = user_x {
+            c.text_trunc(ux, hdr_y, "USER", user_w, MUTED, true);
+        }
+        c.text_trunc(cmd_x, hdr_y, "COMMAND", cmd_w, MUTED, true);
+        c.text_trunc(host_x, hdr_y, "HOST", host_w, MUTED, true);
+        if let Some(sx) = swap_x {
+            c.text_trunc(sx, hdr_y, "SWAP", swap_w, MUTED, true);
+        }
+        c.text_trunc(cpu_x, hdr_y, "CPU%", cpu_w, MUTED, true);
+        c.text_trunc(gpu_x, hdr_y, "GPU (TYPE)", gpu_w, MUTED, true);
+        if let Some(tx) = thr_x {
+            c.text_trunc(tx, hdr_y, "THR", thr_w, MUTED, true);
+        }
+        c.hline(rx + 8, hdr_y + 7, right_w - 16, BORDER);
         c.scrollbar(
             rx + right_w - 8,
             hdr_y + 10,
-            split_h - 60,
+            split_h - 62,
             ui.proc_scroll,
             visible_rows,
             tree_rows.len(),
         );
 
-        let mut py = hdr_y + 22;
-        for (idx, row) in tree_rows
+        let max_rss = l
+            .processes
             .iter()
-            .skip(ui.proc_scroll)
-            .take(visible_rows)
-            .enumerate()
-        {
+            .map(|p| p.rss_kib)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+
+        let mut ry = hdr_y + 10;
+        for row in tree_rows.iter().skip(ui.proc_scroll).take(visible_rows) {
             let p = row.proc;
             let hover_id = 0x2000_0000_u64 | (p.pid as u64);
             let is_hovered = ui.hovered_id == Some(hover_id);
-            if is_hovered || idx % 2 == 1 {
-                c.fill(
-                    rx + 8,
-                    py - 14,
-                    right_w - 16,
-                    p_row_h,
-                    if is_hovered { ACCENT_BG } else { ROW_ALT },
-                );
+            let row_bg = if is_hovered { HOVER_BG } else { PANEL };
+            if is_hovered {
+                c.fill(rx + 8, ry, right_w - 18, p_row_h, HOVER_BG);
+            }
+            c.hline(rx + 8, ry + p_row_h - 1, right_w - 18, ROW_DIV);
+
+            let by = ry + 16;
+
+            // PID + USER (muted)
+            let pid_s = format!("{:>7}", p.pid);
+            c.text_trunc(pid_x, by, &pid_s, pid_w, MUTED, false);
+            if let Some(ux) = user_x {
+                c.text_trunc(ux, by, &p.user, user_w, MUTED, false);
             }
 
-            let gpu_s = if row.display_gpu_mib > 0 {
-                let tag = if row.display_gpu_kind.is_empty() {
-                    fmt_mib(row.display_gpu_mib)
-                } else {
-                    format!("{} {}", fmt_mib(row.display_gpu_mib), row.display_gpu_kind)
-                };
-                format!("{:>10}", tag)
+            // COMMAND with tree toggle (`>` / `v` / `.`) + bold name + cyan `+N` count pill
+            let mut cx = cmd_x;
+            let cmd_right = cmd_x + cmd_w;
+            if !row.prefix.is_empty() {
+                c.text_trunc(cx, by, &row.prefix, (cmd_right - cx).max(0), MUTED, false);
+                cx += (row.prefix.chars().count() as i32) * cw;
+            }
+            let glyph = if row.has_children {
+                if row.is_expanded { "v " } else { "> " }
             } else {
-                "         -".to_string()
+                ". "
             };
-            let prefix = format!(
-                "{:>7} {:<8} {:>6} {} {:>5.1}% ",
-                p.pid,
-                trunc_chars(&p.user, 8),
-                fmt_kib(row.display_rss_kib),
-                gpu_s,
-                row.display_cpu_pct,
-            );
+            if cx + 2 * cw < cmd_right {
+                c.text_bold(
+                    cx,
+                    by,
+                    glyph,
+                    if row.has_children { ACCENT } else { MUTED },
+                );
+                cx += 2 * cw;
+            }
+            let cnt_tag = if row.has_children && !row.is_expanded {
+                Some(format!("+{}", row.descendants))
+            } else {
+                None
+            };
+            let cnt_reserve = cnt_tag
+                .as_ref()
+                .map(|t| (t.len() as i32) * cw + 14)
+                .unwrap_or(0);
+            let comm_max = (cmd_right - cx - cnt_reserve).max(cw * 3);
+            let comm_disp = trunc_chars(&p.comm, (comm_max / cw).max(1) as usize);
+            let name_clr = if row.matches_filter { TEXT } else { MUTED };
+            c.text_bold(cx, by, &comm_disp, name_clr);
+            cx += (comm_disp.chars().count() as i32) * cw + 6;
+            if let Some(ref tag) = cnt_tag {
+                let tw = (tag.len() as i32) * cw + 8;
+                if cx + tw <= cmd_right {
+                    c.round_box(cx, ry + 4, tw, 16, ACCENT_BG, ACCENT_BG, row_bg);
+                    c.text_bold(cx + 4, ry + 15, tag, ACCENT);
+                }
+            }
+
+            // HOST (size + muted pct + thin cyan mini-bar underneath, matching `.rss-wrap`)
             let mem_pct_tree = if l.mem.total_kib > 0 {
                 (row.display_rss_kib as f64 / l.mem.total_kib as f64) * 100.0
             } else {
                 0.0
             };
-            let row_clr = if mem_pct_tree >= 15.0 || row.display_cpu_pct >= 80.0 {
+            let host_clr = if mem_pct_tree >= 15.0 {
                 HOT_ROW
-            } else if mem_pct_tree >= 5.0 || row.display_cpu_pct >= 25.0 {
+            } else if mem_pct_tree >= 5.0 {
                 WARN_TEXT
-            } else if row.display_gpu_mib > 0 {
-                GPU_TEXT
             } else {
                 TEXT
             };
-            c.text_trunc(rx + 12, py, &prefix, right_w - 24, row_clr, false);
+            let rss_s = fmt_kib(row.display_rss_kib);
+            let rss_w = (rss_s.len() as i32) * cw;
+            c.text_bold(host_x, by - 2, &rss_s, host_clr);
+            if host_w >= 11 * cw {
+                let pct_s = format!(" {:>4.1}%", mem_pct_tree);
+                c.text_trunc(
+                    host_x + rss_w,
+                    by - 2,
+                    &pct_s,
+                    (host_w - rss_w).max(0),
+                    MUTED,
+                    false,
+                );
+            }
+            let bar_pct = ((row.display_rss_kib as f64 / max_rss as f64) * 100.0).min(100.0);
+            c.bar(host_x, ry + 19, (host_w - 8).clamp(28, 64), 2, bar_pct, ACCENT);
 
-            let tree_x = rx + 12 + (prefix.chars().count() as i32) * cw;
-            let glyph = if row.has_children {
-                if row.is_expanded { "[-] " } else { "[+] " }
+            // SWAP
+            if let Some(sx) = swap_x {
+                let sw_s = if p.swap_kib > 0 {
+                    fmt_kib(p.swap_kib)
+                } else {
+                    "-".to_string()
+                };
+                c.text_trunc(sx, by, &sw_s, swap_w, MUTED, false);
+            }
+
+            // CPU%
+            let cpu_clr = if row.display_cpu_pct >= 80.0 {
+                HOT_ROW
+            } else if row.display_cpu_pct >= 25.0 {
+                WARN_TEXT
             } else {
-                " .  "
-            };
-            let count_tag = if row.has_children && !row.is_expanded {
-                format!(" (+{})", row.descendants)
-            } else {
-                String::new()
-            };
-            let tree_label = format!("{}{}{}{}", row.prefix, glyph, p.comm, count_tag);
-            let name_clr = if row.has_children {
-                ACCENT
-            } else if row.matches_filter {
                 TEXT
-            } else {
-                MUTED
             };
+            let cpu_s = format!("{:>5.1}", row.display_cpu_pct);
             c.text_trunc(
-                tree_x,
-                py,
-                &tree_label,
-                rx + right_w - tree_x - 10,
-                name_clr,
-                row.has_children,
+                cpu_x,
+                by,
+                &cpu_s,
+                cpu_w,
+                cpu_clr,
+                row.display_cpu_pct >= 25.0,
             );
+
+            // GPU (TYPE) with purple bordered kind pill `[C]`/`[G]`/`[C+G]`
+            if row.display_gpu_mib > 0 {
+                let gm_s = fmt_mib(row.display_gpu_mib);
+                let gm_w = (gm_s.len() as i32) * cw;
+                c.text_bold(gpu_x, by, &gm_s, GPU_TEXT);
+                if !row.display_gpu_kind.is_empty() {
+                    let kw = (row.display_gpu_kind.len() as i32) * cw + 8;
+                    let kx = gpu_x + gm_w + 5;
+                    if kx + kw <= gpu_x + gpu_w {
+                        c.round_box(kx, ry + 4, kw, 16, KIND_BG, KIND_BORDER, row_bg);
+                        c.text_bold(kx + 4, ry + 15, &row.display_gpu_kind, GPU_CHIP_TEXT);
+                    }
+                }
+            } else {
+                c.text(gpu_x, by, "-", MUTED);
+            }
+
+            // THR
+            if let Some(tx) = thr_x {
+                let thr_s = format!("{:>3}", p.threads.min(999));
+                c.text_trunc(tx, by, &thr_s, thr_w, MUTED, false);
+            }
 
             if row.has_children {
                 c.hits.push(HitRect {
                     x: rx + 8,
-                    y: py - 14,
-                    w: right_w - 16,
+                    y: ry,
+                    w: right_w - 18,
                     h: p_row_h,
                     action: HitAction::ToggleTreeNode(p.pid),
                 });
@@ -3173,8 +3819,8 @@ pub mod common {
             c.hovers.push(HoverZone {
                 id: hover_id,
                 x: rx + 8,
-                y: py - 14,
-                w: right_w - 16,
+                y: ry,
+                w: right_w - 18,
                 h: p_row_h,
                 title: format!(
                     "PID {} (PPID {}) | {} | user: {}{}",
@@ -3200,7 +3846,7 @@ pub mod common {
                 cmdline: p.cmdline.clone(),
                 card: None,
             });
-            py += p_row_h;
+            ry += p_row_h;
         }
     }
 
@@ -3218,9 +3864,9 @@ pub mod common {
         ui: &mut UiState,
     ) {
         let cw = c.surf.char_w().max(1);
-        let hdr_y = split_y + 44;
-        let p_row_h = 21;
-        let visible_rows = ((split_h - 60) / p_row_h).max(1) as usize;
+        let hdr_y = split_y + 47;
+        let p_row_h = 25;
+        let visible_rows = ((split_h - 62) / p_row_h).max(1) as usize;
         let q_lower = ui.search_query.trim().to_ascii_lowercase();
         let mut procs: Vec<_> = l
             .processes
@@ -3261,7 +3907,7 @@ pub mod common {
             c,
             rx + 12,
             btn_left_x,
-            split_y + 20,
+            split_y + 21,
             avail_title_px,
             ui,
             false,
@@ -3269,88 +3915,189 @@ pub mod common {
             title_clr,
         );
 
-        c.text_trunc(
-            rx + 12,
-            hdr_y,
-            "    PID USER       HOST   MEM%  SWAP   CPU%   GPU(TYPE) THR COMMAND",
-            right_w - 24,
-            MUTED,
-            true,
-        );
-        c.hline(rx + 8, hdr_y + 6, right_w - 16, BORDER);
+        let inner_x = rx + 12;
+        let inner_r = rx + right_w - 14;
+        let avail_w = (inner_r - inner_x).max(200);
+        let show_thr = avail_w >= 660;
+        let show_swap = avail_w >= 600;
+        let show_user = avail_w >= 460;
+
+        let pid_w = 7 * cw;
+        let user_w = if show_user { 8 * cw } else { 0 };
+        let thr_w = if show_thr { 4 * cw } else { 0 };
+        let gpu_w = 13 * cw;
+        let cpu_w = 7 * cw;
+        let swap_w = if show_swap { 6 * cw } else { 0 };
+        let host_w = if avail_w >= 540 { 12 * cw } else { 7 * cw };
+        let col_gap = 8;
+
+        let mut xr = inner_r;
+        let thr_x = if show_thr {
+            xr -= thr_w;
+            let x = xr;
+            xr -= col_gap;
+            Some(x)
+        } else {
+            None
+        };
+        xr -= gpu_w;
+        let gpu_x = xr;
+        xr -= col_gap + cpu_w;
+        let cpu_x = xr;
+        let swap_x = if show_swap {
+            xr -= col_gap + swap_w;
+            Some(xr)
+        } else {
+            None
+        };
+        xr -= col_gap + host_w;
+        let host_x = xr;
+
+        let pid_x = inner_x;
+        let user_x = if show_user {
+            Some(pid_x + pid_w + col_gap)
+        } else {
+            None
+        };
+        let cmd_x = if let Some(ux) = user_x {
+            ux + user_w + col_gap
+        } else {
+            pid_x + pid_w + col_gap
+        };
+        let cmd_w = (host_x - col_gap - cmd_x).max(60);
+
+        c.text_trunc(pid_x, hdr_y, "    PID", pid_w, MUTED, true);
+        if let Some(ux) = user_x {
+            c.text_trunc(ux, hdr_y, "USER", user_w, MUTED, true);
+        }
+        c.text_trunc(cmd_x, hdr_y, "COMMAND", cmd_w, MUTED, true);
+        c.text_trunc(host_x, hdr_y, "HOST", host_w, MUTED, true);
+        if let Some(sx) = swap_x {
+            c.text_trunc(sx, hdr_y, "SWAP", swap_w, MUTED, true);
+        }
+        c.text_trunc(cpu_x, hdr_y, "CPU%", cpu_w, MUTED, true);
+        c.text_trunc(gpu_x, hdr_y, "GPU (TYPE)", gpu_w, MUTED, true);
+        if let Some(tx) = thr_x {
+            c.text_trunc(tx, hdr_y, "THR", thr_w, MUTED, true);
+        }
+        c.hline(rx + 8, hdr_y + 7, right_w - 16, BORDER);
         c.scrollbar(
             rx + right_w - 8,
             hdr_y + 10,
-            split_h - 60,
+            split_h - 62,
             ui.proc_scroll,
             visible_rows,
             procs.len(),
         );
 
-        let mut py = hdr_y + 22;
-        for (idx, p) in procs.iter().skip(ui.proc_scroll).take(visible_rows).enumerate() {
+        let max_rss = l
+            .processes
+            .iter()
+            .map(|p| p.rss_kib)
+            .max()
+            .unwrap_or(1)
+            .max(1);
+
+        let mut ry = hdr_y + 10;
+        for p in procs.iter().skip(ui.proc_scroll).take(visible_rows) {
             let hover_id = 0x2000_0000_u64 | (p.pid as u64);
             let is_hovered = ui.hovered_id == Some(hover_id);
-            if is_hovered || idx % 2 == 1 {
-                c.fill(
-                    rx + 8,
-                    py - 14,
-                    right_w - 16,
-                    p_row_h,
-                    if is_hovered { ACCENT_BG } else { ROW_ALT },
+            let row_bg = if is_hovered { HOVER_BG } else { PANEL };
+            if is_hovered {
+                c.fill(rx + 8, ry, right_w - 18, p_row_h, HOVER_BG);
+            }
+            c.hline(rx + 8, ry + p_row_h - 1, right_w - 18, ROW_DIV);
+
+            let by = ry + 16;
+            let pid_s = format!("{:>7}", p.pid);
+            c.text_trunc(pid_x, by, &pid_s, pid_w, MUTED, false);
+            if let Some(ux) = user_x {
+                c.text_trunc(ux, by, &p.user, user_w, MUTED, false);
+            }
+
+            // Bold comm + muted args
+            let comm_w = ((p.comm.chars().count() as i32) * cw).min(cmd_w);
+            c.text_trunc(cmd_x, by, &p.comm, cmd_w, TEXT, true);
+            if cmd_w > comm_w + 16 && p.cmdline.len() > p.comm.len() {
+                c.text_trunc(
+                    cmd_x + comm_w + 6,
+                    by,
+                    &p.cmdline,
+                    cmd_w - comm_w - 6,
+                    MUTED,
+                    false,
                 );
             }
-            let gpu_s = if p.gpu_mem_mib > 0 {
-                let tag = if p.gpu_kind.is_empty() {
-                    fmt_mib(p.gpu_mem_mib)
-                } else {
-                    format!("{} {}", fmt_mib(p.gpu_mem_mib), p.gpu_kind)
-                };
-                format!("{:>10}", tag)
-            } else {
-                "         -".to_string()
-            };
-            let swap_s = if p.swap_kib > 0 {
-                format!("{:>5}", fmt_kib(p.swap_kib))
-            } else {
-                "    -".to_string()
-            };
-            let prefix = format!(
-                "{:>7} {:<8} {:>6} {:>5.1}% {} {:>5.1}% {} {:>3} ",
-                p.pid,
-                trunc_chars(&p.user, 8),
-                fmt_kib(p.rss_kib),
-                p.mem_pct,
-                swap_s,
-                p.cpu_pct,
-                gpu_s,
-                p.threads.min(999)
-            );
-            let row_clr = if p.mem_pct >= 15.0 || p.cpu_pct >= 80.0 {
+
+            let host_clr = if p.mem_pct >= 15.0 {
                 HOT_ROW
-            } else if p.mem_pct >= 5.0 || p.cpu_pct >= 25.0 {
+            } else if p.mem_pct >= 5.0 {
                 WARN_TEXT
-            } else if p.gpu_mem_mib > 0 {
-                GPU_TEXT
             } else {
                 TEXT
             };
-            c.text_trunc(rx + 12, py, &prefix, right_w - 24, row_clr, false);
-            let cmd_x = rx + 12 + (prefix.chars().count() as i32) * cw;
-            c.text_trunc(
-                cmd_x,
-                py,
-                &p.cmdline,
-                rx + right_w - cmd_x - 10,
-                MUTED,
-                false,
-            );
+            let rss_s = fmt_kib(p.rss_kib);
+            let rss_w = (rss_s.len() as i32) * cw;
+            c.text_bold(host_x, by - 2, &rss_s, host_clr);
+            if host_w >= 11 * cw {
+                let pct_s = format!(" {:>4.1}%", p.mem_pct);
+                c.text_trunc(
+                    host_x + rss_w,
+                    by - 2,
+                    &pct_s,
+                    (host_w - rss_w).max(0),
+                    MUTED,
+                    false,
+                );
+            }
+            let bar_pct = ((p.rss_kib as f64 / max_rss as f64) * 100.0).min(100.0);
+            c.bar(host_x, ry + 19, (host_w - 8).clamp(28, 64), 2, bar_pct, ACCENT);
+
+            if let Some(sx) = swap_x {
+                let sw_s = if p.swap_kib > 0 {
+                    fmt_kib(p.swap_kib)
+                } else {
+                    "-".to_string()
+                };
+                c.text_trunc(sx, by, &sw_s, swap_w, MUTED, false);
+            }
+
+            let cpu_clr = if p.cpu_pct >= 80.0 {
+                HOT_ROW
+            } else if p.cpu_pct >= 25.0 {
+                WARN_TEXT
+            } else {
+                TEXT
+            };
+            let cpu_s = format!("{:>5.1}", p.cpu_pct);
+            c.text_trunc(cpu_x, by, &cpu_s, cpu_w, cpu_clr, p.cpu_pct >= 25.0);
+
+            if p.gpu_mem_mib > 0 {
+                let gm_s = fmt_mib(p.gpu_mem_mib);
+                let gm_w = (gm_s.len() as i32) * cw;
+                c.text_bold(gpu_x, by, &gm_s, GPU_TEXT);
+                if !p.gpu_kind.is_empty() {
+                    let kw = (p.gpu_kind.len() as i32) * cw + 8;
+                    let kx = gpu_x + gm_w + 5;
+                    if kx + kw <= gpu_x + gpu_w {
+                        c.round_box(kx, ry + 4, kw, 16, KIND_BG, KIND_BORDER, row_bg);
+                        c.text_bold(kx + 4, ry + 15, &p.gpu_kind, GPU_CHIP_TEXT);
+                    }
+                }
+            } else {
+                c.text(gpu_x, by, "-", MUTED);
+            }
+
+            if let Some(tx) = thr_x {
+                let thr_s = format!("{:>3}", p.threads.min(999));
+                c.text_trunc(tx, by, &thr_s, thr_w, MUTED, false);
+            }
 
             c.hovers.push(HoverZone {
                 id: hover_id,
                 x: rx + 8,
-                y: py - 14,
-                w: right_w - 16,
+                y: ry,
+                w: right_w - 18,
                 h: p_row_h,
                 title: format!(
                     "PID {} (PPID {}) | {} | user: {}",
@@ -3372,7 +4119,7 @@ pub mod common {
                 cmdline: p.cmdline.clone(),
                 card: None,
             });
-            py += p_row_h;
+            ry += p_row_h;
         }
     }
 
@@ -3391,9 +4138,9 @@ pub mod common {
         ui: &mut UiState,
     ) {
         let cw = c.surf.char_w().max(1);
-        let hdr_y = split_y + 44;
-        let row_h = 24;
-        let visible_rows = ((split_h - 60) / row_h).max(1) as usize;
+        let hdr_y = split_y + 47;
+        let row_h = 28;
+        let visible_rows = ((split_h - 62) / row_h).max(1) as usize;
 
         let q_lower = ui.search_query.trim().to_ascii_lowercase();
         let mounts: Vec<&StorageMount> = l
@@ -3416,7 +4163,6 @@ pub mod common {
         }
         let range = fmt_scroll_range(ui.proc_scroll, visible_rows, mounts.len());
 
-        // Header title + local capacity summary + scroll range
         let (title_slot, range_x) = if let Some(ref r) = range {
             let r_px = (r.chars().count() as i32) * cw + 6;
             if avail_title_px >= r_px + 40 {
@@ -3449,77 +4195,89 @@ pub mod common {
                 let sum_used: u64 = sum_iter.iter().map(|m| m.used_kib).sum();
                 let sum_tot: u64 = sum_iter.iter().map(|m| m.total_kib).sum();
                 let full = format!(
-                    "STORAGE (df) | {} vols | {} / {}",
+                    "STORAGE (DF)  {} vols | {} / {}",
                     l.storage.len(),
                     fmt_kib(sum_used),
                     fmt_kib(sum_tot)
                 );
-                let med = format!("STORAGE (df) ({} vols)", l.storage.len());
+                let med = format!("STORAGE (DF) ({} vols)", l.storage.len());
                 if (full.chars().count() as i32) * cw <= title_slot {
                     full
                 } else if (med.chars().count() as i32) * cw <= title_slot {
                     med
                 } else if 12 * cw <= title_slot {
-                    "STORAGE (df)".to_string()
+                    "STORAGE (DF)".to_string()
                 } else {
                     "STORAGE".to_string()
                 }
             } else if 12 * cw <= title_slot {
-                "STORAGE (df)".to_string()
+                "STORAGE (DF)".to_string()
             } else {
                 "STORAGE".to_string()
             };
-            c.text_trunc(rx + 12, split_y + 20, &title, title_slot, title_clr, true);
+            c.text_trunc(rx + 12, split_y + 21, &title, title_slot, title_clr, true);
         }
         if let (Some(ref r), Some(rx_pos)) = (range, range_x) {
-            c.text(rx_pos, split_y + 20, r, MUTED);
+            c.text(rx_pos, split_y + 21, r, MUTED);
         }
 
-        // Responsive column geometry (right-anchored numeric columns, flexible MOUNT on left)
+        // Columns matching Web UI `ncue-storage.png`: MOUNT | FS | USAGE | USED / TOTAL | FREE | DEVICE
         let inner_x = rx + 12;
         let inner_right = rx + right_w - 14;
-        let avail_w = (inner_right - inner_x).max(160);
-        let show_type = avail_w >= 520;
-        let type_w = if show_type { (12 * cw).max(88) } else { 0 };
-        let bar_w = if avail_w >= 680 {
-            110
-        } else if avail_w >= 520 {
-            80
-        } else {
-            64
-        };
-        let pct_w = 6 * cw;
+        let avail_w = (inner_right - inner_x).max(200);
+        let show_dev = avail_w >= 660;
+        let show_fs = avail_w >= 520;
+
+        let dev_w = if show_dev { (15 * cw).max(112) } else { 0 };
         let free_w = 7 * cw;
-        let used_tot_w = 15 * cw;
+        let used_tot_w = if avail_w >= 580 { 16 * cw } else { 14 * cw };
+        let pct_w = 6 * cw;
+        let bar_w = if avail_w >= 680 {
+            92
+        } else if avail_w >= 520 {
+            68
+        } else {
+            52
+        };
+        let fs_w = if show_fs { (8 * cw).max(62) } else { 0 };
         let col_gap = 8;
 
-        let mut cx_r = inner_right;
-        let type_x = if show_type {
-            cx_r -= type_w;
-            let x = cx_r;
-            cx_r -= col_gap;
+        let mut xr = inner_right;
+        let dev_x = if show_dev {
+            xr -= dev_w;
+            let x = xr;
+            xr -= col_gap;
             Some(x)
         } else {
             None
         };
-        cx_r -= bar_w;
-        let bar_x = cx_r;
-        cx_r -= 6 + pct_w;
-        let pct_x = cx_r;
-        cx_r -= col_gap + free_w;
-        let free_x = cx_r;
-        cx_r -= col_gap + used_tot_w;
-        let used_tot_x = cx_r;
-        let mount_w = (used_tot_x - col_gap - inner_x).max(48);
+        xr -= free_w;
+        let free_x = xr;
+        xr -= col_gap + used_tot_w;
+        let used_tot_x = xr;
+        xr -= col_gap + pct_w;
+        let pct_x = xr;
+        xr -= 6 + bar_w;
+        let bar_x = xr;
+        let fs_x = if show_fs {
+            xr -= col_gap + fs_w;
+            Some(xr)
+        } else {
+            None
+        };
+        let mount_w = (xr - col_gap - inner_x).max(48);
 
         c.text_trunc(inner_x, hdr_y, "MOUNT", mount_w, MUTED, true);
+        if let Some(fx) = fs_x {
+            c.text_trunc(fx, hdr_y, "FS", fs_w, MUTED, true);
+        }
+        c.text_trunc(bar_x, hdr_y, "USAGE", bar_w + 6 + pct_w, MUTED, true);
         c.text_trunc(used_tot_x, hdr_y, "USED / TOTAL", used_tot_w, MUTED, true);
         c.text_trunc(free_x, hdr_y, "FREE", free_w, MUTED, true);
-        c.text_trunc(pct_x, hdr_y, "USE%", pct_w + 6 + bar_w, MUTED, true);
-        if let Some(tx) = type_x {
-            c.text_trunc(tx, hdr_y, "TYPE", type_w, MUTED, true);
+        if let Some(dx) = dev_x {
+            c.text_trunc(dx, hdr_y, "DEVICE", dev_w, MUTED, true);
         }
-        c.hline(rx + 8, hdr_y + 6, right_w - 16, BORDER);
+        c.hline(rx + 8, hdr_y + 7, right_w - 16, BORDER);
 
         if mounts.is_empty() {
             let msg = if remote_offline && l.storage.is_empty() {
@@ -3536,7 +4294,7 @@ pub mod common {
         c.scrollbar(
             rx + right_w - 8,
             hdr_y + 10,
-            split_h - 60,
+            split_h - 62,
             ui.proc_scroll,
             visible_rows,
             mounts.len(),
@@ -3552,33 +4310,46 @@ pub mod common {
             let row_abs = ui.proc_scroll + idx;
             let hover_id = 0x5000_0000_u64 | (row_abs as u64);
             let is_hovered = ui.hovered_id == Some(hover_id);
-            if is_hovered || idx % 2 == 1 {
-                c.fill(
-                    rx + 8,
-                    ry,
-                    right_w - 18,
-                    row_h,
-                    if is_hovered { ACCENT_BG } else { ROW_ALT },
-                );
+            let row_bg = if is_hovered { HOVER_BG } else { PANEL };
+            if is_hovered {
+                c.fill(rx + 8, ry, right_w - 18, row_h, HOVER_BG);
             }
+            c.hline(rx + 8, ry + row_h - 1, right_w - 18, ROW_DIV);
 
-            let baseline_y = ry + 16;
+            let baseline_y = ry + 18;
             let pct = m.used_pct as f64;
             let pct_clr = storage_pct_color(pct);
 
             let used_s = fmt_kib(m.used_kib);
             let tot_s = fmt_kib(m.total_kib);
             let free_s = fmt_kib(m.avail_kib);
-            let used_tot_s = format!("{used_s} / {tot_s}");
             let pct_s = format!("{pct:5.1}%");
 
             c.text_trunc(inner_x, baseline_y, &m.mount, mount_w, TEXT, true);
-            c.text_trunc(used_tot_x, baseline_y, &used_tot_s, used_tot_w, TEXT, false);
-            c.text_trunc(free_x, baseline_y, &free_s, free_w, MUTED, false);
+            if let Some(fx) = fs_x {
+                let fs_disp = trunc_chars(&m.fs_type, ((fs_w - 10) / cw).max(3) as usize);
+                let pill_w = ((fs_disp.chars().count() as i32) * cw + 10).min(fs_w);
+                c.round_box(fx, ry + 5, pill_w, 18, FS_PILL_BG, FS_PILL_BORDER, row_bg);
+                c.text_trunc(fx + 5, ry + 18, &fs_disp, pill_w - 8, FS_PILL_TEXT, false);
+            }
+            c.bordered_bar(bar_x, ry + 10, bar_w, 8, pct, pct_clr, row_bg);
             c.text_trunc(pct_x, baseline_y, &pct_s, pct_w, pct_clr, true);
-            c.bar(bar_x, ry + 8, bar_w, 8, pct, pct_clr);
-            if let Some(tx) = type_x {
-                c.text_trunc(tx, baseline_y, &m.fs_type, type_w, MUTED, false);
+
+            // Bold used + muted `/ total`
+            let used_w = (used_s.len() as i32) * cw;
+            c.text_bold(used_tot_x, baseline_y, &used_s, TEXT);
+            let slash_tot = format!(" / {tot_s}");
+            c.text_trunc(
+                used_tot_x + used_w,
+                baseline_y,
+                &slash_tot,
+                (used_tot_w - used_w).max(0),
+                MUTED,
+                false,
+            );
+            c.text_trunc(free_x, baseline_y, &free_s, free_w, MUTED, false);
+            if let Some(dx) = dev_x {
+                c.text_trunc(dx, baseline_y, &m.source, dev_w, MUTED, false);
             }
 
             let dev = if m.source.is_empty() {
@@ -3619,7 +4390,7 @@ pub mod common {
         ui: &mut UiState,
     ) {
         let cw = c.surf.char_w().max(1);
-        let left_w = ((w - gap) * 52) / 100;
+        let left_w = ((w - gap) * 48) / 100;
         let right_w = w - gap - left_w;
         c.scroll_zones.push(ScrollZone {
             x,
@@ -3637,7 +4408,7 @@ pub mod common {
         });
 
         // Left: SLURM NODES
-        let row_h = 22;
+        let row_h = 24;
         let max_nodes = ((h - 54) / row_h).max(1) as usize;
         let max_n_scroll = slurm.nodes.len().saturating_sub(max_nodes);
         if ui.slurm_node_scroll > max_n_scroll {
@@ -3655,30 +4426,30 @@ pub mod common {
         );
         let node_right = compose_panel_right(left_w, cw, &sum_lbl, node_range.as_deref());
         c.panel(x, y, left_w, h, "SLURM NODES (click -> ProxyJump)", &node_right);
-        let compact_slurm = left_w < 430;
+        let compact_slurm = left_w < 440;
         c.text_trunc(
             x + 12,
             y + 39,
             if compact_slurm {
-                "NODE     PART    STATE   CPU    MEM       GPU"
+                "NODE       PART    STATE   CPU    MEM       GPU"
             } else {
-                "NODE      PART      STATE     CPU       MEM           GPU"
+                "NODE          PART     STATE     CPU     MEM         GPU"
             },
             left_w - 24,
             MUTED,
             true,
         );
-        c.hline(x + 8, y + 44, left_w - 16, BORDER);
+        c.hline(x + 8, y + 45, left_w - 16, BORDER);
         c.scrollbar(
             x + left_w - 8,
-            y + 48,
+            y + 49,
             h - 54,
             ui.slurm_node_scroll,
             max_nodes,
             slurm.nodes.len(),
         );
 
-        let mut ny = y + 48;
+        let mut ny = y + 49;
         for (idx, sn) in slurm
             .nodes
             .iter()
@@ -3688,19 +4459,13 @@ pub mod common {
         {
             let hover_id = 0x3000_0000_u64 | (idx as u64);
             let is_hov = ui.hovered_id == Some(hover_id);
-            if is_hov || idx % 2 == 1 {
-                c.fill(
-                    x + 8,
-                    ny,
-                    left_w - 16,
-                    row_h,
-                    if is_hov { ACCENT_BG } else { ROW_ALT },
-                );
+            let row_bg = if is_hov { HOVER_BG } else { PANEL };
+            if is_hov {
+                c.fill(x + 8, ny, left_w - 16, row_h, HOVER_BG);
             }
+            c.hline(x + 8, ny + row_h - 1, left_w - 16, ROW_DIV);
 
             let st_clr = slurm_state_color(&sn.state);
-            c.fill(x + 12, ny + 7, 7, 7, st_clr);
-
             let cpu_pct = if sn.cpu_total > 0 {
                 (sn.cpu_alloc as f64 / sn.cpu_total as f64) * 100.0
             } else {
@@ -3717,28 +4482,34 @@ pub mod common {
                 sn.mem_alloc_mib as f64 / 1024.0,
                 sn.mem_total_mib as f64 / 1024.0
             );
-            let mem_x = if compact_slurm {
-                c.text_bold(x + 24, ny + 15, &trunc_chars(&sn.name, 7), TEXT);
-                c.text(x + 84, ny + 15, &trunc_chars(&sn.partitions, 7), MUTED);
-                c.text_bold(x + 144, ny + 15, &trunc_chars(&sn.state, 7), st_clr);
-                c.text(x + 204, ny + 15, &cpu_s, pct_color(cpu_pct));
-                x + 256
-            } else {
-                c.text_bold(x + 24, ny + 15, &trunc_chars(&sn.name, 8), TEXT);
-                c.text(x + 92, ny + 15, &trunc_chars(&sn.partitions, 8), MUTED);
-                c.text_bold(x + 168, ny + 15, &trunc_chars(&sn.state, 8), st_clr);
-                c.text(x + 240, ny + 15, &cpu_s, pct_color(cpu_pct));
-                if left_w >= 540 {
-                    c.bar(x + 292, ny + 8, 34, 6, cpu_pct, pct_color(cpu_pct));
-                    x + 334
-                } else {
-                    x + 300
+            let by = ny + 16;
+
+            // Node name + inline green `SSH` pill (matches `ncue-slurm.png`)
+            let name_disp = trunc_chars(&sn.name, if compact_slurm { 7 } else { 8 });
+            c.text_bold(x + 12, by, &name_disp, TEXT);
+            if sn.ssh_ok && !compact_slurm {
+                let sx = x + 12 + (name_disp.chars().count() as i32) * cw + 5;
+                if sx + 32 < x + 118 {
+                    c.round_box(sx, ny + 4, 30, 16, OK_BG, OK_BORDER, row_bg);
+                    c.text_bold(sx + 4, ny + 15, "SSH", OK_TEXT);
                 }
+            }
+
+            let mem_x = if compact_slurm {
+                c.text(x + 92, by, &trunc_chars(&sn.partitions, 7), MUTED);
+                c.text_bold(x + 152, by, &trunc_chars(&sn.state, 7), st_clr);
+                c.text(x + 212, by, &cpu_s, pct_color(cpu_pct));
+                x + 266
+            } else {
+                c.text(x + 124, by, &trunc_chars(&sn.partitions, 8), MUTED);
+                c.text_bold(x + 196, by, &trunc_chars(&sn.state, 9), st_clr);
+                c.text(x + 276, by, &cpu_s, pct_color(cpu_pct));
+                x + 336
             };
 
-            let gpu_x = (mem_x + 82).min(x + left_w - 48);
+            let gpu_x = (mem_x + 88).min(x + left_w - 48);
             let mem_max_px = (gpu_x - mem_x - 6).max(16);
-            c.text_trunc(mem_x, ny + 15, &mem_s, mem_max_px, pct_color(mem_pct), false);
+            c.text_trunc(mem_x, by, &mem_s, mem_max_px, pct_color(mem_pct), false);
 
             let gpu_s = if sn.gpu_total > 0 {
                 format!("{}/{}", sn.gpu_used, sn.gpu_total)
@@ -3747,16 +4518,12 @@ pub mod common {
             };
             c.text_trunc(
                 gpu_x,
-                ny + 15,
+                by,
                 &gpu_s,
                 (x + left_w - gpu_x - 12).max(16),
                 if sn.gpu_used > 0 { GPU_TEXT } else { MUTED },
                 true,
             );
-            let gpu_px = (gpu_s.chars().count() as i32) * cw;
-            if sn.ssh_ok && gpu_x + gpu_px + 44 < x + left_w - 12 {
-                c.text_bold(gpu_x + gpu_px + 6, ny + 15, "[SSH]", OK);
-            }
 
             c.hits.push(HitRect {
                 x: x + 8,
@@ -3799,7 +4566,7 @@ pub mod common {
 
         // Right: SLURM JOBS
         let rx = x + left_w + gap;
-        let j_row_h = 20;
+        let j_row_h = 22;
         let max_jobs = ((h - 54) / j_row_h).max(1) as usize;
         let max_j_scroll = slurm.jobs.len().saturating_sub(max_jobs);
         if ui.slurm_job_scroll > max_j_scroll {
@@ -3826,7 +4593,7 @@ pub mod common {
             MUTED,
             true,
         );
-        c.hline(rx + 8, y + 44, right_w - 16, BORDER);
+        c.hline(rx + 8, y + 45, right_w - 16, BORDER);
 
         if slurm.jobs.is_empty() {
             c.text_trunc(
@@ -3842,13 +4609,13 @@ pub mod common {
 
         c.scrollbar(
             rx + right_w - 8,
-            y + 48,
+            y + 49,
             h - 54,
             ui.slurm_job_scroll,
             max_jobs,
             slurm.jobs.len(),
         );
-        let mut jy = y + 48;
+        let mut jy = y + 49;
         for (idx, job) in slurm
             .jobs
             .iter()
@@ -3858,15 +4625,11 @@ pub mod common {
         {
             let hover_id = 0x4000_0000_u64 | (idx as u64);
             let is_hov = ui.hovered_id == Some(hover_id);
-            if is_hov || idx % 2 == 1 {
-                c.fill(
-                    rx + 8,
-                    jy,
-                    right_w - 16,
-                    j_row_h,
-                    if is_hov { ACCENT_BG } else { ROW_ALT },
-                );
+            if is_hov {
+                c.fill(rx + 8, jy, right_w - 16, j_row_h, HOVER_BG);
             }
+            c.hline(rx + 8, jy + j_row_h - 1, right_w - 16, ROW_DIV);
+
             let where_s = if job.state == "PD" {
                 format!("({})", job.reason)
             } else {
@@ -3891,13 +4654,13 @@ pub mod common {
                 job.name
             );
             let jclr = if job.state == "PD" {
-                WARN
+                WARN_TEXT
             } else if job.gpus > 0 {
                 GPU_TEXT
             } else {
                 TEXT
             };
-            c.text_trunc(rx + 12, jy + 14, &line, right_w - 24, jclr, false);
+            c.text_trunc(rx + 12, jy + 15, &line, right_w - 24, jclr, false);
 
             if job.state != "PD" {
                 if let Some(target_node) = first_slurm_node(&job.nodelist) {
@@ -3950,8 +4713,8 @@ pub mod common {
         let w = c.w;
         let h = c.h;
         let cw = c.surf.char_w().max(1);
-        let pad = 12;
-        let y = 54;
+        let pad = 14;
+        let y = 95;
         let vh = (h - y - pad).max(200);
         let vw = w - pad * 2;
 
@@ -3963,7 +4726,7 @@ pub mod common {
             target: ScrollTarget::SshNodes,
         });
 
-        let row_h = 28;
+        let row_h = 30;
         let visible = ((vh - 64) / row_h).max(1) as usize;
         let total_rows = 1 + snap.nodes.len();
         let max_scroll = total_rows.saturating_sub(visible);
@@ -3972,7 +4735,7 @@ pub mod common {
         }
         let ssh_range = fmt_scroll_range(ui.node_scroll, visible, total_rows);
         let cnt_lbl = format!(
-            "{} hosts | click any node to open full dashboard view",
+            "{} hosts | hover for hardware spec, click to inspect",
             snap.nodes.len()
         );
         let ssh_right = compose_panel_right(vw, cw, &cnt_lbl, ssh_range.as_deref());
@@ -3981,7 +4744,7 @@ pub mod common {
             y,
             vw,
             vh,
-            "ALL NODES (LOCAL + SSH) - CLICK TO INSPECT AS FULL DASHBOARD",
+            "CLUSTER OVERVIEW (LOCAL + SSH)",
             &ssh_right,
         );
         c.text_trunc(
@@ -3992,7 +4755,7 @@ pub mod common {
             MUTED,
             true,
         );
-        c.hline(pad + 8, y + 48, vw - 16, BORDER);
+        c.hline(pad + 8, y + 49, vw - 16, BORDER);
         c.scrollbar(
             pad + vw - 8,
             y + 54,
@@ -4006,27 +4769,23 @@ pub mod common {
         if ui.node_scroll == 0 {
             let is_sel = ui.host_focus.is_local();
             let is_hov = c.is_hovered(pad + 8, ny, vw - 20, row_h - 2);
-            c.fill(
+            let row_bg = if is_sel {
+                ACCENT_BG
+            } else if is_hov {
+                HOVER_BG
+            } else {
+                PANEL2
+            };
+            c.round_box(
                 pad + 8,
                 ny,
                 vw - 20,
                 row_h - 2,
-                if is_sel {
-                    ACCENT_BG
-                } else if is_hov {
-                    HOVER_BG
-                } else {
-                    PANEL2
-                },
-            );
-            c.stroke(
-                pad + 8,
-                ny,
-                vw - 20,
-                row_h - 2,
+                row_bg,
                 if is_sel || is_hov { ACCENT } else { BORDER },
+                PANEL,
             );
-            c.fill(pad + 14, ny + 9, 8, 8, OK);
+            c.dot(pad + 16, ny + 10, 8, OK, row_bg);
             let gpu_sum = if snap.gpus.is_empty() {
                 "-".to_string()
             } else {
@@ -4066,7 +4825,7 @@ pub mod common {
                 trunc_chars(&gpu_sum, 22),
                 top_cmd
             );
-            c.text_trunc(pad + 28, ny + 18, &line, vw - 48, TEXT, true);
+            c.text_trunc(pad + 30, ny + 19, &line, vw - 48, TEXT, true);
             c.hits.push(HitRect {
                 x: pad + 8,
                 y: ny,
@@ -4099,25 +4858,19 @@ pub mod common {
         for (idx, n) in snap.nodes.iter().skip(skip_nodes).take(take_nodes).enumerate() {
             let is_sel = ui.active_remote() == Some(n.alias.as_str());
             let is_hov = c.is_hovered(pad + 8, ny, vw - 110, row_h - 2);
-            c.fill(
-                pad + 8,
-                ny,
-                vw - 20,
-                row_h - 2,
-                if is_sel {
-                    ACCENT_BG
-                } else if is_hov {
-                    HOVER_BG
-                } else if idx % 2 == 1 {
-                    ROW_ALT
-                } else {
-                    PANEL
-                },
-            );
+            let row_bg = if is_sel {
+                ACCENT_BG
+            } else if is_hov {
+                HOVER_BG
+            } else {
+                PANEL
+            };
             if is_sel || is_hov {
-                c.stroke(pad + 8, ny, vw - 20, row_h - 2, ACCENT);
+                c.round_box(pad + 8, ny, vw - 20, row_h - 2, row_bg, ACCENT, PANEL);
+            } else {
+                c.hline(pad + 8, ny + row_h - 1, vw - 20, ROW_DIV);
             }
-            c.fill(pad + 14, ny + 9, 8, 8, status_color(&n.status));
+            c.dot(pad + 16, ny + 10, 8, status_color(&n.status), row_bg);
 
             let rtt = if n.latency_ms > 0 {
                 format!("{}ms", n.latency_ms)
@@ -4170,15 +4923,17 @@ pub mod common {
                 trunc_chars(&gpu_sum, 22),
                 top_cmd
             );
-            c.text_trunc(pad + 28, ny + 18, &line, vw - 134, TEXT, false);
+            c.text_trunc(pad + 30, ny + 19, &line, vw - 134, TEXT, false);
 
-            c.button(
+            c.button_on(
                 pad + vw - 94,
-                ny + 3,
+                ny + 4,
                 76,
                 20,
-                "RE-PROBE",
+                "Re-Probe",
                 false,
+                false,
+                row_bg,
                 HitAction::ProbeOne(n.alias.clone()),
             );
 
@@ -4212,8 +4967,7 @@ pub mod common {
         let bh = 328.min((h - 40).max(120));
         let bx = ((w - bw) / 2).max(0);
         let by = ((h - bh) / 2).max(0);
-        c.fill(bx, by, bw, bh, MODAL_BG);
-        c.stroke(bx, by, bw, bh, ACCENT);
+        c.round_box(bx, by, bw, bh, MODAL_BG, ACCENT, BG);
         c.text_trunc(
             bx + 16,
             by + 26,
@@ -4311,8 +5065,7 @@ pub mod common {
         }
 
         c.fill(tx + 4, ty + 4, tip_w, tip_h, SHADOW);
-        c.fill(tx, ty, tip_w, tip_h, MODAL_BG);
-        c.stroke(tx, ty, tip_w, tip_h, ACCENT);
+        c.round_box(tx, ty, tip_w, tip_h, MODAL_BG, ACCENT, BG);
 
         // Header strip with status dot, alias/hostname, and right status badge
         let badge_w = ((card.badge.chars().count() as i32) * cw + 14).min(inner_w / 2);
@@ -4450,8 +5203,7 @@ pub mod common {
         }
 
         c.fill(tx + 4, ty + 4, tip_w, tip_h, SHADOW);
-        c.fill(tx, ty, tip_w, tip_h, MODAL_BG);
-        c.stroke(tx, ty, tip_w, tip_h, ACCENT);
+        c.round_box(tx, ty, tip_w, tip_h, MODAL_BG, ACCENT, BG);
 
         let mut y = ty + 20;
         c.text_trunc(tx + 10, y, &z.title, tip_w - 20, TEXT, true);
@@ -5207,20 +5959,22 @@ mod tests {
         ui.apply_click(tree_btn.x + 2, tree_btn.y + 2, &canvas.hits, &ssh);
         assert_eq!(ui.proc_mode, ProcMode::Tree);
 
-        assert!(surf.has_text("DISK"), "expected narrow DISK tab label");
-        assert!(surf.has_text("STORAGE (df)"), "expected STORAGE (df) title");
+        assert!(surf.has_text("Disk"), "expected narrow Disk tab label");
+        assert!(surf.has_text("STORAGE (DF)"), "expected STORAGE (DF) title");
         assert!(surf.has_text("/data"));
-        assert!(surf.has_text("10.0T / 15.0T"));
+        assert!(surf.has_text("10.0T"));
+        assert!(surf.has_text("15.0T"));
         assert!(surf.has_text("3.7T"));
 
-        // Wide 1320x820: full STORAGE tab and TYPE column
+        // Wide 1320x820: full Storage tab, FS pill, and DEVICE column
         ui.proc_mode = ProcMode::Storage;
         let mut surf_wide = MockSurface::new(false);
         let mut canvas_wide = Canvas::new(&mut surf_wide, 1320, 820, -1, -1);
         render_frame(&mut canvas_wide, &snap, &mut ui);
         assert_hits_in_bounds(&canvas_wide.hits, 1320, 820);
-        assert!(surf_wide.has_text("STORAGE"), "expected wide STORAGE tab label");
-        assert!(surf_wide.has_text("TYPE"), "expected TYPE column at wide width");
+        assert!(surf_wide.has_text("Storage"), "expected wide Storage tab label");
+        assert!(surf_wide.has_text("FS"), "expected FS column at wide width");
+        assert!(surf_wide.has_text("DEVICE"), "expected DEVICE column at wide width");
         assert!(surf_wide.has_text("ext4"));
 
         // Empty local storage state
