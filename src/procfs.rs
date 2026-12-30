@@ -6,7 +6,7 @@ use std::fs;
 #[cfg(unix)]
 use std::path::PathBuf;
 #[cfg(unix)]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use crate::gpu::GpuPidUsage;
@@ -47,6 +47,32 @@ extern "C" {
 
 #[cfg(unix)]
 const STORAGE_REFRESH_SECS: u64 = 10;
+#[cfg(unix)]
+const PSS_REFRESH_SECS: u64 = 6;
+#[cfg(unix)]
+const PSS_DENIED_TTL_SECS: u64 = 30;
+#[cfg(unix)]
+const PSS_INITIAL_BUDGET_MS: u64 = 1000;
+#[cfg(unix)]
+const PSS_STEADY_BUDGET_MS: u64 = 35;
+
+#[cfg(unix)]
+struct ProcScanResult {
+    procs: Vec<ProcessInfo>,
+    ticks: HashMap<u32, u64>,
+    starttimes: HashMap<u32, u64>,
+    proc_total: u32,
+    proc_running: u32,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct PssCacheEntry {
+    starttime: u64,
+    rss_kib: u64,
+    pss_kib: u64,
+    sampled_at: Instant,
+}
 
 #[cfg(unix)]
 const SC_CLK_TCK: i32 = 2;
@@ -82,6 +108,7 @@ pub struct ProcessInfo {
     pub state: char,
     pub threads: u32,
     pub rss_kib: u64,
+    pub pss_kib: Option<u64>,
     pub swap_kib: u64,
     pub mem_pct: f64,
     pub cpu_pct: f64,
@@ -90,11 +117,21 @@ pub struct ProcessInfo {
     pub gpu_devs: String,
 }
 
+impl ProcessInfo {
+    /// Physical memory footprint: Linux kernel PSS (deduplicated shared pages) when available,
+    /// falling back safely to VmRSS.
+    #[inline]
+    pub fn host_mem_kib(&self) -> u64 {
+        self.pss_kib.unwrap_or(self.rss_kib)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CommandGroup {
     pub name: String,
     pub count: u32,
     pub rss_kib: u64,
+    pub pss_kib: Option<u64>,
     pub swap_kib: u64,
     pub mem_pct: f64,
     pub cpu_pct: f64,
@@ -104,6 +141,14 @@ pub struct CommandGroup {
     pub top_pid: u32,
     pub sample_cmd: String,
     pub sample_cwd: String,
+}
+
+impl CommandGroup {
+    /// Deduplicated group host memory (sum of PSS where available, else sum of VmRSS).
+    #[inline]
+    pub fn host_mem_kib(&self) -> u64 {
+        self.pss_kib.unwrap_or(self.rss_kib)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -220,6 +265,7 @@ impl LocalSnapshot {
             j.field_str("name", &g.name);
             j.field_u64("count", g.count as u64);
             j.field_u64("rss_kib", g.rss_kib);
+            j.field_opt_u64("pss_kib", g.pss_kib);
             j.field_u64("swap_kib", g.swap_kib);
             j.field_f64("mem_pct", g.mem_pct);
             j.field_f64("cpu_pct", g.cpu_pct);
@@ -246,6 +292,7 @@ impl LocalSnapshot {
             j.field_str("state", p.state.encode_utf8(&mut st));
             j.field_u64("threads", p.threads as u64);
             j.field_u64("rss_kib", p.rss_kib);
+            j.field_opt_u64("pss_kib", p.pss_kib);
             j.field_u64("swap_kib", p.swap_kib);
             j.field_f64("mem_pct", p.mem_pct);
             j.field_f64("cpu_pct", p.cpu_pct);
@@ -280,6 +327,9 @@ pub struct ProcCollector {
     prev_instant: Option<Instant>,
     cached_storage: Vec<StorageMount>,
     storage_refreshed_at: Option<Instant>,
+    pss_cache: HashMap<u32, PssCacheEntry>,
+    pss_denied: HashMap<u32, (u64, Instant)>,
+    pss_primed: bool,
 }
 
 #[cfg(unix)]
@@ -318,6 +368,9 @@ impl ProcCollector {
             prev_instant: None,
             cached_storage: Vec::new(),
             storage_refreshed_at: None,
+            pss_cache: HashMap::with_capacity(256),
+            pss_denied: HashMap::with_capacity(64),
+            pss_primed: false,
         }
     }
 
@@ -359,10 +412,17 @@ impl ProcCollector {
         let uptime_sec = read_uptime();
         let (load_1, load_5, load_15) = read_loadavg();
 
-        let (mut all_procs, new_ticks, proc_total, proc_running) =
-            self.scan_processes(elapsed_sec, mem.total_kib, gpu_pid_usage);
+        let ProcScanResult {
+            procs: mut all_procs,
+            ticks: new_ticks,
+            starttimes,
+            proc_total,
+            proc_running,
+        } = self.scan_processes(elapsed_sec, mem.total_kib, gpu_pid_usage);
         self.prev_proc_ticks = new_ticks;
         self.prev_instant = Some(now);
+
+        self.enrich_linux_pss(&mut all_procs, &starttimes, mem.total_kib, now);
 
         let command_groups = build_command_groups(&all_procs, mem.total_kib, 20);
         let processes = select_top_processes(&mut all_procs, 180);
@@ -399,14 +459,21 @@ impl ProcCollector {
         elapsed_sec: f64,
         mem_total_kib: u64,
         gpu_pid_usage: &HashMap<u32, GpuPidUsage>,
-    ) -> (Vec<ProcessInfo>, HashMap<u32, u64>, u32, u32) {
+    ) -> ProcScanResult {
         let mut procs = Vec::with_capacity(384);
         let mut new_ticks = HashMap::with_capacity(512);
+        let mut starttimes = HashMap::with_capacity(512);
         let mut proc_total: u32 = 0;
         let mut proc_running: u32 = 0;
 
         let Ok(entries) = fs::read_dir("/proc") else {
-            return (procs, new_ticks, 0, 0);
+            return ProcScanResult {
+                procs,
+                ticks: new_ticks,
+                starttimes,
+                proc_total: 0,
+                proc_running: 0,
+            };
         };
 
         let denom_ticks = elapsed_sec * self.clk_tck;
@@ -432,6 +499,7 @@ impl ProcCollector {
 
             let total_ticks = parsed.utime.saturating_add(parsed.stime);
             new_ticks.insert(pid, total_ticks);
+            starttimes.insert(pid, parsed.starttime);
 
             let cpu_pct = match self.prev_proc_ticks.get(&pid) {
                 Some(&prev) if total_ticks >= prev && denom_ticks > 0.0 => {
@@ -477,6 +545,7 @@ impl ProcCollector {
                 state: parsed.state,
                 threads: parsed.threads,
                 rss_kib,
+                pss_kib: None,
                 swap_kib,
                 mem_pct,
                 cpu_pct,
@@ -486,7 +555,126 @@ impl ProcCollector {
             });
         }
 
-        (procs, new_ticks, proc_total, proc_running)
+        ProcScanResult {
+            procs,
+            ticks: new_ticks,
+            starttimes,
+            proc_total,
+            proc_running,
+        }
+    }
+
+    /// Populates Linux kernel PSS (`/proc/<pid>/smaps_rollup`) for multi-process command groups
+    /// (`count >= 2`) so shared read-only binaries/libraries are not double-counted across
+    /// workers (e.g. Chrome, Electron, Lico mcp-stdio). Uses a per-PID TTL cache with live
+    /// RSS-delta discount adjustment and a per-tick time budget to keep CPU/latency minimal.
+    fn enrich_linux_pss(
+        &mut self,
+        procs: &mut [ProcessInfo],
+        starttimes: &HashMap<u32, u64>,
+        mem_total_kib: u64,
+        now: Instant,
+    ) {
+        // Identify multi-process commands and their aggregate RSS for prioritization
+        let mut comm_stats: HashMap<String, (u32, u64)> = HashMap::with_capacity(128);
+        for p in procs.iter() {
+            let e = comm_stats.entry(p.comm.clone()).or_insert((0, 0));
+            e.0 += 1;
+            e.1 = e.1.saturating_add(p.rss_kib);
+        }
+
+        // Priority queue entries: (is_stale_not_cold, sort_key_desc_or_age, proc_idx)
+        let mut pending: Vec<(bool, u64, usize)> = Vec::with_capacity(128);
+        let refresh_ttl = Duration::from_secs(PSS_REFRESH_SECS);
+        let denied_ttl = Duration::from_secs(PSS_DENIED_TTL_SECS);
+
+        for (idx, p) in procs.iter_mut().enumerate() {
+            let Some(&(count, _group_rss)) = comm_stats.get(&p.comm) else {
+                continue;
+            };
+            if count < 2 || p.rss_kib == 0 {
+                continue;
+            }
+            let st = starttimes.get(&p.pid).copied().unwrap_or(0);
+            if let Some(&entry) = self.pss_cache.get(&p.pid) {
+                if entry.starttime == st {
+                    let est = estimate_pss_from_cache(entry.pss_kib, entry.rss_kib, p.rss_kib);
+                    p.pss_kib = Some(est);
+                    if mem_total_kib > 0 {
+                        p.mem_pct = (est as f64 / mem_total_kib as f64) * 100.0;
+                    }
+                    let age = now.saturating_duration_since(entry.sampled_at);
+                    let rss_diff = p.rss_kib.abs_diff(entry.rss_kib);
+                    let drifted = rss_diff > 4096 && rss_diff.saturating_mul(4) > entry.rss_kib;
+                    if age >= refresh_ttl || drifted {
+                        pending.push((true, age.as_millis() as u64, idx));
+                    }
+                    continue;
+                }
+            }
+            if let Some(&(dst, denied_at)) = self.pss_denied.get(&p.pid) {
+                if dst == st && now.saturating_duration_since(denied_at) < denied_ttl {
+                    continue;
+                }
+            }
+            pending.push((false, p.rss_kib, idx));
+        }
+
+        // Cold (never-measured) PIDs first (smaller RSS first so fast high-duplication workers
+        // like mcp-stdio/ssh/renderers finish in milliseconds before multi-GiB processes),
+        // then oldest stale PIDs.
+        pending.sort_by(|a, b| match (a.0, b.0) {
+            (false, true) => std::cmp::Ordering::Less,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, false) => a.1.cmp(&b.1),
+            (true, true) => b.1.cmp(&a.1),
+        });
+
+        let budget = Duration::from_millis(if self.pss_primed {
+            PSS_STEADY_BUDGET_MS
+        } else {
+            PSS_INITIAL_BUDGET_MS
+        });
+        let t0 = Instant::now();
+
+        for (_, _, idx) in pending {
+            if t0.elapsed() >= budget {
+                break;
+            }
+            let p = &mut procs[idx];
+            let st = starttimes.get(&p.pid).copied().unwrap_or(0);
+            match read_proc_pss_kib(p.pid) {
+                Ok(Some(raw_pss)) => {
+                    let pss = raw_pss.min(p.rss_kib);
+                    p.pss_kib = Some(pss);
+                    if mem_total_kib > 0 {
+                        p.mem_pct = (pss as f64 / mem_total_kib as f64) * 100.0;
+                    }
+                    self.pss_cache.insert(
+                        p.pid,
+                        PssCacheEntry {
+                            starttime: st,
+                            rss_kib: p.rss_kib,
+                            pss_kib: pss,
+                            sampled_at: now,
+                        },
+                    );
+                    self.pss_denied.remove(&p.pid);
+                }
+                Ok(None) => {}
+                Err(std::io::ErrorKind::PermissionDenied) => {
+                    self.pss_denied.insert(p.pid, (st, now));
+                }
+                Err(_) => {}
+            }
+        }
+
+        self.pss_primed = true;
+        // Prune exited or recycled PIDs to keep cache memory tiny and bounded
+        self.pss_cache
+            .retain(|pid, e| starttimes.get(pid).copied() == Some(e.starttime));
+        self.pss_denied
+            .retain(|pid, (st, _)| starttimes.get(pid).copied() == Some(*st));
     }
 }
 
@@ -599,6 +787,7 @@ pub(crate) struct ParsedStat {
     utime: u64,
     stime: u64,
     threads: u32,
+    starttime: u64,
     rss_pages: u64,
 }
 
@@ -629,10 +818,12 @@ pub(crate) fn parse_proc_stat(raw: &str) -> Option<ParsedStat> {
     }
     // field 20: num_threads
     let threads = fields.next()?.parse::<u32>().ok().unwrap_or(1);
-    // skip fields 21..23 (3 fields: itrealvalue, starttime, vsize)
-    for _ in 0..3 {
-        fields.next()?;
-    }
+    // field 21: itrealvalue
+    fields.next()?;
+    // field 22: starttime (uniquely identifies PID incarnation)
+    let starttime = fields.next()?.parse::<u64>().ok().unwrap_or(0);
+    // field 23: vsize
+    fields.next()?;
     // field 24: rss (in pages)
     let rss_pages = fields.next()?.parse::<i64>().ok().unwrap_or(0).max(0) as u64;
 
@@ -643,8 +834,37 @@ pub(crate) fn parse_proc_stat(raw: &str) -> Option<ParsedStat> {
         utime,
         stime,
         threads,
+        starttime,
         rss_pages,
     })
+}
+
+#[cfg(any(unix, test))]
+pub fn parse_smaps_rollup_pss(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            return rest.split_whitespace().next()?.parse::<u64>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn estimate_pss_from_cache(cached_pss: u64, cached_rss: u64, cur_rss: u64) -> u64 {
+    let discount = cached_rss.saturating_sub(cached_pss);
+    if cur_rss > discount && cur_rss.saturating_mul(2) >= cached_rss {
+        cur_rss.saturating_sub(discount).min(cur_rss)
+    } else if cached_rss > 0 {
+        ((cur_rss as u128 * cached_pss as u128) / cached_rss as u128) as u64
+    } else {
+        cur_rss
+    }
+}
+
+#[cfg(unix)]
+fn read_proc_pss_kib(pid: u32) -> Result<Option<u64>, std::io::ErrorKind> {
+    let raw = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).map_err(|e| e.kind())?;
+    Ok(parse_smaps_rollup_pss(&raw))
 }
 
 #[cfg(unix)]
@@ -891,6 +1111,8 @@ pub fn build_command_groups(
     struct Acc<'a> {
         count: u32,
         rss_kib: u64,
+        host_kib: u64,
+        has_pss: bool,
         swap_kib: u64,
         cpu_pct: f64,
         gpu_mem_mib: u64,
@@ -906,10 +1128,13 @@ pub fn build_command_groups(
     let mut by_name: HashMap<&str, Acc<'_>> = HashMap::with_capacity(128);
 
     for p in procs {
-        let score = p.rss_kib.saturating_add(p.gpu_mem_mib.saturating_mul(1024));
+        let eff_kib = p.host_mem_kib();
+        let score = eff_kib.saturating_add(p.gpu_mem_mib.saturating_mul(1024));
         let entry = by_name.entry(p.comm.as_str()).or_insert_with(|| Acc {
             count: 0,
             rss_kib: 0,
+            host_kib: 0,
+            has_pss: false,
             swap_kib: 0,
             cpu_pct: 0.0,
             gpu_mem_mib: 0,
@@ -923,6 +1148,8 @@ pub fn build_command_groups(
         });
         entry.count += 1;
         entry.rss_kib = entry.rss_kib.saturating_add(p.rss_kib);
+        entry.host_kib = entry.host_kib.saturating_add(eff_kib);
+        entry.has_pss |= p.pss_kib.is_some();
         entry.swap_kib = entry.swap_kib.saturating_add(p.swap_kib);
         entry.cpu_pct += p.cpu_pct;
         entry.gpu_mem_mib = entry.gpu_mem_mib.saturating_add(p.gpu_mem_mib);
@@ -954,8 +1181,10 @@ pub fn build_command_groups(
     let mut groups: Vec<CommandGroup> = by_name
         .into_iter()
         .map(|(name, mut a)| {
+            let pss_kib = if a.has_pss { Some(a.host_kib) } else { None };
+            let eff_kib = pss_kib.unwrap_or(a.rss_kib);
             let mem_pct = if mem_total_kib > 0 {
-                (a.rss_kib as f64 / mem_total_kib as f64) * 100.0
+                (eff_kib as f64 / mem_total_kib as f64) * 100.0
             } else {
                 0.0
             };
@@ -971,6 +1200,7 @@ pub fn build_command_groups(
                 name: name.to_string(),
                 count: a.count,
                 rss_kib: a.rss_kib,
+                pss_kib,
                 swap_kib: a.swap_kib,
                 mem_pct,
                 cpu_pct: a.cpu_pct,
@@ -984,12 +1214,14 @@ pub fn build_command_groups(
         })
         .collect();
 
-    // Rank by combined Host RAM + GPU VRAM so GPU-heavy commands surface immediately
+    // Rank by combined deduplicated Host RAM (PSS when available) + GPU VRAM
     groups.sort_by(|a, b| {
-        let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
-        let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+        let ha = a.host_mem_kib();
+        let hb = b.host_mem_kib();
+        let ta = ha.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+        let tb = hb.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
         tb.cmp(&ta)
-            .then_with(|| b.rss_kib.cmp(&a.rss_kib))
+            .then_with(|| hb.cmp(&ha))
             .then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
     });
     groups.truncate(limit);
@@ -999,8 +1231,8 @@ pub fn build_command_groups(
 pub fn select_top_processes(procs: &mut Vec<ProcessInfo>, limit: usize) -> Vec<ProcessInfo> {
     if procs.len() <= limit {
         procs.sort_by(|a, b| {
-            let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
-            let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+            let ta = a.host_mem_kib().saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+            let tb = b.host_mem_kib().saturating_add(b.gpu_mem_mib.saturating_mul(1024));
             tb.cmp(&ta).then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
         });
         return std::mem::take(procs);
@@ -1027,8 +1259,8 @@ pub fn select_top_processes(procs: &mut Vec<ProcessInfo>, limit: usize) -> Vec<P
 
     // Fill remainder with top combined (Host + GPU) memory processes
     procs.sort_by(|a, b| {
-        let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
-        let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+        let ta = a.host_mem_kib().saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+        let tb = b.host_mem_kib().saturating_add(b.gpu_mem_mib.saturating_mul(1024));
         tb.cmp(&ta).then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
     });
     for p in procs.iter() {
@@ -1059,8 +1291,8 @@ pub fn select_top_processes(procs: &mut Vec<ProcessInfo>, limit: usize) -> Vec<P
         .filter(|p| keep_pids.contains(&p.pid))
         .collect();
     out.sort_by(|a, b| {
-        let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
-        let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+        let ta = a.host_mem_kib().saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+        let tb = b.host_mem_kib().saturating_add(b.gpu_mem_mib.saturating_mul(1024));
         tb.cmp(&ta).then_with(|| b.cpu_pct.total_cmp(&a.cpu_pct))
     });
     out
@@ -1369,6 +1601,7 @@ SwapFree:        3500000 kB
                 state: 'S',
                 threads: 4,
                 rss_kib: 500_000,
+                pss_kib: None,
                 swap_kib: 0,
                 mem_pct: 5.0,
                 cpu_pct: 12.0,
@@ -1386,6 +1619,7 @@ SwapFree:        3500000 kB
                 state: 'S',
                 threads: 2,
                 rss_kib: 300_000,
+                pss_kib: None,
                 swap_kib: 10,
                 mem_pct: 3.0,
                 cpu_pct: 8.0,
@@ -1403,6 +1637,7 @@ SwapFree:        3500000 kB
                 state: 'R',
                 threads: 8,
                 rss_kib: 1_200_000,
+                pss_kib: None,
                 swap_kib: 0,
                 mem_pct: 12.0,
                 cpu_pct: 95.0,
@@ -1415,12 +1650,88 @@ SwapFree:        3500000 kB
         assert_eq!(groups.len(), 2);
         assert_eq!(groups[0].name, "python3");
         assert_eq!(groups[0].rss_kib, 1_200_000);
+        assert_eq!(groups[0].pss_kib, None);
+        assert_eq!(groups[0].host_mem_kib(), 1_200_000);
         assert_eq!(groups[0].gpu_kind, "C");
         assert_eq!(groups[1].name, "chrome");
         assert_eq!(groups[1].count, 2);
         assert_eq!(groups[1].rss_kib, 800_000);
+        assert_eq!(groups[1].pss_kib, None);
         assert_eq!(groups[1].gpu_mem_mib, 350);
         assert_eq!(groups[1].gpu_kind, "C+G");
+    }
+
+    #[test]
+    fn parses_smaps_rollup_pss_and_estimates_from_cache() {
+        let sample = "\
+558c00000000-7fff99999000 ---p 00000000 00:00 0                          [rollup]
+Rss:                6912 kB
+Pss:                1270 kB
+Pss_Dirty:           768 kB
+Pss_Anon:            768 kB
+Pss_File:            502 kB
+";
+        assert_eq!(parse_smaps_rollup_pss(sample), Some(1270));
+        assert_eq!(parse_smaps_rollup_pss("Rss: 4096 kB\n"), None);
+
+        // Exact cache hit preserves measured PSS
+        assert_eq!(estimate_pss_from_cache(1270, 6912, 6912), 1270);
+        // Private heap growth (+1000 KiB) passes straight through
+        assert_eq!(estimate_pss_from_cache(1270, 6912, 7912), 2270);
+        // Sharp drop below shared discount uses safe proportional scaling (never 0)
+        assert_eq!(estimate_pss_from_cache(1270, 6912, 2000), 367);
+        assert_eq!(estimate_pss_from_cache(1000, 1000, 0), 0);
+    }
+
+    #[test]
+    fn aggregates_command_groups_preferring_pss_over_rss() {
+        let mk = |pid: u32, comm: &str, rss: u64, pss: Option<u64>| ProcessInfo {
+            pid,
+            ppid: 1,
+            user: "u".into(),
+            comm: comm.into(),
+            cmdline: comm.into(),
+            cwd: "/work".into(),
+            state: 'S',
+            threads: 1,
+            rss_kib: rss,
+            pss_kib: pss,
+            swap_kib: 0,
+            mem_pct: 1.0,
+            cpu_pct: 1.0,
+            gpu_mem_mib: 0,
+            gpu_kind: String::new(),
+            gpu_devs: String::new(),
+        };
+        // Multi-proc command sharing read-only code pages: Sum(RSS)=200_000, Sum(PSS)=138_000
+        let procs = vec![
+            mk(1, "app", 110_000, Some(100_000)),
+            mk(2, "app", 48_000, Some(34_000)),
+            mk(3, "app", 14_000, Some(2_000)),
+            mk(4, "app", 14_000, Some(1_000)),
+            mk(5, "app", 14_000, Some(1_000)),
+            // Unreadable root daemon: falls back cleanly to RSS=160_000 -> ranks above app(138_000 PSS)
+            mk(10, "daemon", 160_000, None),
+            // Mixed group (1 readable PSS + 1 unreadable RSS fallback)
+            mk(20, "mixed", 30_000, Some(10_000)),
+            mk(21, "mixed", 20_000, None),
+        ];
+        let groups = build_command_groups(&procs, 1_000_000, 10);
+        assert_eq!(groups[0].name, "daemon");
+        assert_eq!(groups[0].pss_kib, None);
+        assert_eq!(groups[0].host_mem_kib(), 160_000);
+
+        assert_eq!(groups[1].name, "app");
+        assert_eq!(groups[1].count, 5);
+        assert_eq!(groups[1].rss_kib, 200_000);
+        assert_eq!(groups[1].pss_kib, Some(138_000));
+        assert_eq!(groups[1].host_mem_kib(), 138_000);
+        assert!((groups[1].mem_pct - 13.8).abs() < 0.01);
+
+        assert_eq!(groups[2].name, "mixed");
+        assert_eq!(groups[2].rss_kib, 50_000);
+        assert_eq!(groups[2].pss_kib, Some(30_000));
+        assert_eq!(groups[2].host_mem_kib(), 30_000);
     }
 
     #[test]

@@ -598,6 +598,7 @@ impl ProcCollector {
                             state: if cpu_pct >= 0.5 { 'R' } else { 'S' },
                             threads,
                             rss_kib,
+                            pss_kib: None,
                             swap_kib,
                             mem_pct,
                             cpu_pct,

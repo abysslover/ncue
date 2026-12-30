@@ -14,6 +14,7 @@ fn mk_proc(pid: u32, ppid: u32, comm: &str, rss_kib: u64) -> ProcessInfo {
         state: 'S',
         threads: 1,
         rss_kib,
+        pss_kib: None,
         swap_kib: 0,
         mem_pct: 1.0,
         cpu_pct: 1.0,
@@ -76,6 +77,28 @@ fn tree_collapsed_rollup_and_gpu_kind_merge() {
     assert_eq!(pids_and_depths, vec![(100, 0), (101, 1), (102, 1)]);
     assert_eq!(expanded[0].display_rss_kib, 100_000);
     assert_eq!(expanded[0].display_gpu_mib, 0);
+}
+
+#[test]
+fn tree_prefers_pss_for_self_and_collapsed_subtree() {
+    let mut parent = mk_proc(500, 1, "browser", 400_000);
+    parent.pss_kib = Some(250_000);
+    let mut child1 = mk_proc(501, 500, "browser", 300_000);
+    child1.pss_kib = Some(120_000);
+    // Fallback child with unreadable PSS uses RSS
+    let child2 = mk_proc(502, 500, "browser", 80_000);
+    let procs = vec![parent, child1, child2];
+
+    // Collapsed subtree sums PSS (250k + 120k) + RSS fallback (80k) = 450k (not inflated 780k)
+    let collapsed = build_process_tree(&procs, TreeSort::Mem, &HashSet::new(), false, None);
+    assert_eq!(collapsed.len(), 1);
+    assert_eq!(collapsed[0].display_rss_kib, 450_000);
+
+    // Expanded rows display own PSS (and RSS fallback for child2)
+    let expanded = build_process_tree(&procs, TreeSort::Mem, &HashSet::from([500]), false, None);
+    assert_eq!(expanded[0].display_rss_kib, 250_000);
+    assert_eq!(expanded[1].display_rss_kib, 120_000);
+    assert_eq!(expanded[2].display_rss_kib, 80_000);
 }
 
 #[test]

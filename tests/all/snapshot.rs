@@ -15,6 +15,7 @@ fn sample_dashboard() -> DashboardSnapshot {
         state: 'R',
         threads: 8,
         rss_kib: 1_500_000,
+        pss_kib: Some(1_200_000),
         swap_kib: 0,
         mem_pct: 9.2,
         cpu_pct: 145.5,
@@ -26,6 +27,7 @@ fn sample_dashboard() -> DashboardSnapshot {
         name: "python3".to_string(),
         count: 1,
         rss_kib: 1_500_000,
+        pss_kib: Some(1_200_000),
         swap_kib: 0,
         mem_pct: 9.2,
         cpu_pct: 145.5,
@@ -142,6 +144,7 @@ fn dashboard_snapshot_to_json_emits_escaped_fields_and_storage() {
     assert!(json.starts_with("{\"ts\":1700000000000,\"interval_ms\":1000,\"self_rss_kib\":2048,"));
     assert!(json.ends_with('}'));
     assert!(json.contains("\"hostname\":\"dev-box\""));
+    assert!(json.contains("\"rss_kib\":1500000,\"pss_kib\":1200000"));
     assert!(json.contains(r#"python3 \"train\"\t--dir C:\\work"#));
     assert!(json.contains("\"storage\":[{\"mount\":\"/data\",\"source\":\"/dev/sda1\",\"fs_type\":\"xfs\""));
     assert!(json.contains("\"name\":\"NVIDIA RTX A6000\""));

@@ -480,8 +480,12 @@ fn sorted_flat_procs<'a>(
         .collect();
     match sort {
         SortBy::Mem => out.sort_by(|a, b| {
-            let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
-            let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+            let ta = a
+                .host_mem_kib()
+                .saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+            let tb = b
+                .host_mem_kib()
+                .saturating_add(b.gpu_mem_mib.saturating_mul(1024));
             tb.cmp(&ta).then_with(|| a.pid.cmp(&b.pid))
         }),
         SortBy::Cpu => out.sort_by(|a, b| {
@@ -492,7 +496,7 @@ fn sorted_flat_procs<'a>(
         SortBy::Gpu => out.sort_by(|a, b| {
             b.gpu_mem_mib
                 .cmp(&a.gpu_mem_mib)
-                .then_with(|| b.rss_kib.cmp(&a.rss_kib))
+                .then_with(|| b.host_mem_kib().cmp(&a.host_mem_kib()))
                 .then_with(|| a.pid.cmp(&b.pid))
         }),
         SortBy::Pid => out.sort_by_key(|a| a.pid),
@@ -788,9 +792,14 @@ pub(crate) fn render_tui_frame_sized(
             "\n{b}TOP MEMORY COMMANDS (HOST | GPU){rst}  {dim}C=Compute G=Graphics{rst}"
         );
     }
+    let host_hdr = if l.command_groups.iter().any(|g| g.pss_kib.is_some()) {
+        "  PSS"
+    } else {
+        " HOST"
+    };
     let _ = writeln!(
         out,
-        "{dim}COMMAND          CNT     HOST  MEM% |   GPU (TYPE)    CPU%  SAMPLE{rst}"
+        "{dim}COMMAND          CNT   {host_hdr}  MEM% |   GPU (TYPE)    CPU%  SAMPLE{rst}"
     );
     let max_sample = cols.saturating_sub(62).max(16);
     let grp_limit = if compact { 4 } else { 8 };
@@ -812,7 +821,7 @@ pub(crate) fn render_tui_frame_sized(
             "{:<16} {:>3}  {:>7} {:>4.1}% | {:>12}  {:>5.1}%  {dim}{}{rst}",
             g.name.chars().take(16).collect::<String>(),
             g.count,
-            fmt_kib(g.rss_kib),
+            fmt_kib(g.host_mem_kib()),
             g.mem_pct,
             gpu_col,
             g.cpu_pct,
@@ -1046,7 +1055,7 @@ pub(crate) fn render_tui_frame_sized(
                     "{:>7} {:<10} {:>7} {:>4.1}% | {:>10} {:>5.1}%  {}",
                     p.pid,
                     trunc_chars(&p.user, 10),
-                    fmt_kib(p.rss_kib),
+                    fmt_kib(p.host_mem_kib()),
                     p.mem_pct,
                     gpu_col,
                     p.cpu_pct,
@@ -1140,10 +1149,18 @@ pub fn render_top_cli(snap: &DashboardSnapshot, limit: usize) -> String {
         fmt_kib(l.mem.swap_used_kib),
         fmt_kib(l.mem.swap_total_kib),
     );
-    let _ = writeln!(out, "\nTOP MEMORY COMMANDS (HOST | GPU)  [C=Compute, G=Graphics, C+G=Both]");
+    let top_host_hdr = if l.command_groups.iter().any(|g| g.pss_kib.is_some()) {
+        "  PSS"
+    } else {
+        " HOST"
+    };
     let _ = writeln!(
         out,
-        "COMMAND          CNT     HOST  MEM% |    GPU (TYPE)    CPU%  SAMPLE"
+        "\nTOP MEMORY COMMANDS (HOST | GPU)  [C=Compute, G=Graphics, C+G=Both]"
+    );
+    let _ = writeln!(
+        out,
+        "COMMAND          CNT   {top_host_hdr}  MEM% |    GPU (TYPE)    CPU%  SAMPLE"
     );
     for g in l.command_groups.iter().take(limit) {
         let gpu_col = if g.gpu_mem_mib > 0 {
@@ -1165,7 +1182,7 @@ pub fn render_top_cli(snap: &DashboardSnapshot, limit: usize) -> String {
             "{:<16} {:>3}  {:>7} {:>4.1}% | {:>13}  {:>5.1}%  {}",
             g.name.chars().take(16).collect::<String>(),
             g.count,
-            fmt_kib(g.rss_kib),
+            fmt_kib(g.host_mem_kib()),
             g.mem_pct,
             gpu_col.trim(),
             g.cpu_pct,
@@ -1854,6 +1871,7 @@ mod tests {
             state: 'S',
             threads: 1,
             rss_kib,
+            pss_kib: None,
             swap_kib: 0,
             mem_pct: (rss_kib as f64 / (16.0 * 1024.0 * 1024.0)) * 100.0,
             cpu_pct,

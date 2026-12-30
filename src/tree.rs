@@ -216,7 +216,7 @@ fn compute_stats(
     }
     let p = &procs[idx];
     let mut st = SubtreeStats {
-        rss_kib: p.rss_kib,
+        rss_kib: p.host_mem_kib(),
         gpu_mib: p.gpu_mem_mib,
         cpu_pct: p.cpu_pct,
         has_c: p.gpu_kind.contains('C'),
@@ -291,7 +291,7 @@ fn emit_node<'a>(
             .to_string();
             (st.rss_kib, st.gpu_mib, kind, st.cpu_pct)
         } else {
-            (p.rss_kib, p.gpu_mem_mib, p.gpu_kind.clone(), p.cpu_pct)
+            (p.host_mem_kib(), p.gpu_mem_mib, p.gpu_kind.clone(), p.cpu_pct)
         };
 
     out.push(TreeRow {
@@ -352,6 +352,7 @@ mod tests {
             state: 'S',
             threads: 1,
             rss_kib: rss,
+            pss_kib: None,
             swap_kib: 0,
             mem_pct: 1.0,
             cpu_pct: 1.0,

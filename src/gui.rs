@@ -2245,7 +2245,7 @@ pub mod common {
         );
         let foot_y = kpi_y + 98;
         if let Some(top) = l.command_groups.first() {
-            let hog = format!("Top: {} ({})", top.name, fmt_kib(top.rss_kib));
+            let hog = format!("Top: {} ({})", top.name, fmt_kib(top.host_mem_kib()));
             let hog_px = ((hog.chars().count() as i32) * cw).min((mem_w - 24) / 2);
             let swap_px = (mem_w - 24 - hog_px - 8).max(40);
             if mem_w >= 300 {
@@ -2659,9 +2659,11 @@ pub mod common {
             ui.group_scroll = max_grp_scroll;
         }
         let grp_range = fmt_scroll_range(ui.group_scroll, max_grp_rows, l.command_groups.len());
+        let has_pss = l.command_groups.iter().any(|g| g.pss_kib.is_some());
         let grp_base_hint = match &ui.group_filter {
             Some(f) => format!("filter: {f} | click"),
-            None => "HOST|GPU | click".to_string(),
+            None if has_pss => "PSS|GPU | click".to_string(),
+            None => "RSS|GPU | click".to_string(),
         };
         let grp_right = compose_panel_right(left_w, cw, &grp_base_hint, grp_range.as_deref());
         c.panel(lx, split_y, left_w, split_h, "TOP MEMORY (HOST | GPU)", &grp_right);
@@ -2669,7 +2671,7 @@ pub mod common {
         let max_host_kib = l
             .command_groups
             .iter()
-            .map(|g| g.rss_kib)
+            .map(|g| g.host_mem_kib())
             .max()
             .unwrap_or(1)
             .max(1);
@@ -2742,7 +2744,8 @@ pub mod common {
             if right_x > lx + 80 {
                 c.text(right_x, ry + 16, " | ", MUTED);
             }
-            let host_s = format!("H:{}", fmt_kib(g.rss_kib));
+            let host_kib = g.host_mem_kib();
+            let host_s = format!("H:{}", fmt_kib(host_kib));
             let hw = (host_s.chars().count() as i32) * cw;
             right_x -= hw;
             if right_x > lx + 64 {
@@ -2768,7 +2771,7 @@ pub mod common {
             let bw = card_w - 16;
             let half = (bw - 8) / 2;
             let by = ry + 24;
-            let host_pct = (g.rss_kib as f64 / max_host_kib as f64) * 100.0;
+            let host_pct = (host_kib as f64 / max_host_kib as f64) * 100.0;
             let gpu_pct = if g.gpu_mem_mib > 0 {
                 (g.gpu_mem_mib as f64 / max_gpu_mib as f64) * 100.0
             } else {
@@ -2809,20 +2812,30 @@ pub mod common {
                 h: card_h,
                 action: HitAction::SelectGroup(g.name.clone()),
             });
+            let host_stat = match g.pss_kib {
+                Some(pss) if g.rss_kib > pss => format!(
+                    "HOST {} PSS (sum RSS {}, {:.1}%)",
+                    fmt_kib(pss),
+                    fmt_kib(g.rss_kib),
+                    g.mem_pct
+                ),
+                Some(pss) => format!("HOST {} PSS ({:.1}%)", fmt_kib(pss), g.mem_pct),
+                None => format!("HOST {} RSS ({:.1}%)", fmt_kib(g.rss_kib), g.mem_pct),
+            };
             c.hovers.push(HoverZone {
                 id: g_hov_id,
                 x: lx + 10,
                 y: ry,
                 w: card_w,
                 h: card_h,
-                title: format!("{} (x{}, top PID {})", g.name, g.count, g.top_pid),
-                stats: format!(
-                    "HOST {} ({:.1}%) | GPU {} | CPU {:.1}%",
-                    fmt_kib(g.rss_kib),
-                    g.mem_pct,
-                    gpu_part,
-                    g.cpu_pct
+                title: format!(
+                    "{} (x{} {}, top PID {})",
+                    g.name,
+                    g.count,
+                    if g.count == 1 { "proc" } else { "procs" },
+                    g.top_pid
                 ),
+                stats: format!("{host_stat} | GPU {gpu_part} | CPU {:.1}%", g.cpu_pct),
                 cwd: g.sample_cwd.clone(),
                 cmdline: g.sample_cmd.clone(),
                 card: None,
@@ -3467,6 +3480,26 @@ pub mod common {
         }
     }
 
+    fn fmt_proc_host_tip(
+        p: &crate::procfs::ProcessInfo,
+        tree_kib: Option<u64>,
+        descendants: usize,
+    ) -> String {
+        let self_s = match p.pss_kib {
+            Some(pss) if p.rss_kib > pss => {
+                format!("{} PSS ({} RSS)", fmt_kib(pss), fmt_kib(p.rss_kib))
+            }
+            Some(pss) => format!("{} PSS", fmt_kib(pss)),
+            None => format!("{} RSS", fmt_kib(p.rss_kib)),
+        };
+        if let Some(tk) = tree_kib {
+            if descendants > 0 {
+                return format!("HOST {self_s} | tree {} (+{descendants})", fmt_kib(tk));
+            }
+        }
+        format!("HOST {self_s} ({:.1}%)", p.mem_pct)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn draw_proc_header_title<D: DrawSurface>(
         c: &mut Canvas<'_, D>,
@@ -3474,6 +3507,7 @@ pub mod common {
         btn_left_x: i32,
         y: i32,
         avail_px: i32,
+        l: &LocalSnapshot,
         ui: &UiState,
         is_tree: bool,
         range: Option<&str>,
@@ -3498,6 +3532,19 @@ pub mod common {
                 format!("SEARCH: /{}|", ui.search_query)
             } else if !ui.search_query.is_empty() {
                 format!("FILTER: /{}", ui.search_query)
+            } else if let Some(ref gf) = ui.group_filter {
+                let mode = if is_tree { "TREE" } else { "FLAT" };
+                if let Some(g) = l.command_groups.iter().find(|g| g.name == *gf) {
+                    let metric = if g.pss_kib.is_some() { "PSS" } else { "RSS" };
+                    format!(
+                        "{mode} [{} x{} | {} {metric}]",
+                        g.name,
+                        g.count,
+                        fmt_kib(g.host_mem_kib())
+                    )
+                } else {
+                    format!("{mode} [{gf}]")
+                }
             } else if is_tree {
                 let full = "PROCESS TREE (CLICK TO EXPAND)";
                 let med = "PROCESS TREE";
@@ -3562,6 +3609,7 @@ pub mod common {
             btn_left_x,
             split_y + 21,
             avail_title_px,
+            l,
             ui,
             true,
             proc_range.as_deref(),
@@ -3625,7 +3673,12 @@ pub mod common {
             c.text_trunc(ux, hdr_y, "USER", user_w, MUTED, true);
         }
         c.text_trunc(cmd_x, hdr_y, "COMMAND", cmd_w, MUTED, true);
-        c.text_trunc(host_x, hdr_y, "HOST", host_w, MUTED, true);
+        let host_hdr = if l.processes.iter().any(|p| p.pss_kib.is_some()) && host_w >= 9 * cw {
+            "HOST(PSS)"
+        } else {
+            "HOST"
+        };
+        c.text_trunc(host_x, hdr_y, host_hdr, host_w, MUTED, true);
         if let Some(sx) = swap_x {
             c.text_trunc(sx, hdr_y, "SWAP", swap_w, MUTED, true);
         }
@@ -3647,7 +3700,7 @@ pub mod common {
         let max_rss = l
             .processes
             .iter()
-            .map(|p| p.rss_kib)
+            .map(|p| p.host_mem_kib())
             .max()
             .unwrap_or(1)
             .max(1);
@@ -3835,9 +3888,8 @@ pub mod common {
                     }
                 ),
                 stats: format!(
-                    "HOST {} (tree {}) | GPU {} | CPU {:.1}% | THR {}",
-                    fmt_kib(p.rss_kib),
-                    fmt_kib(row.display_rss_kib),
+                    "{} | GPU {} | CPU {:.1}% | THR {}",
+                    fmt_proc_host_tip(p, Some(row.display_rss_kib), row.descendants),
                     gpu_tip.trim(),
                     p.cpu_pct,
                     p.threads
@@ -3881,19 +3933,23 @@ pub mod common {
             .collect();
         match ui.sort {
             SortKey::Mem => procs.sort_by(|a, b| {
-                let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
-                let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+                let ta = a
+                    .host_mem_kib()
+                    .saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+                let tb = b
+                    .host_mem_kib()
+                    .saturating_add(b.gpu_mem_mib.saturating_mul(1024));
                 tb.cmp(&ta)
             }),
             SortKey::Cpu => procs.sort_by(|a, b| {
                 b.cpu_pct
                     .total_cmp(&a.cpu_pct)
-                    .then_with(|| b.rss_kib.cmp(&a.rss_kib))
+                    .then_with(|| b.host_mem_kib().cmp(&a.host_mem_kib()))
             }),
             SortKey::Gpu => procs.sort_by(|a, b| {
                 b.gpu_mem_mib
                     .cmp(&a.gpu_mem_mib)
-                    .then_with(|| b.rss_kib.cmp(&a.rss_kib))
+                    .then_with(|| b.host_mem_kib().cmp(&a.host_mem_kib()))
             }),
             SortKey::Pid => procs.sort_by_key(|p| p.pid),
         }
@@ -3909,6 +3965,7 @@ pub mod common {
             btn_left_x,
             split_y + 21,
             avail_title_px,
+            l,
             ui,
             false,
             proc_range.as_deref(),
@@ -3971,7 +4028,12 @@ pub mod common {
             c.text_trunc(ux, hdr_y, "USER", user_w, MUTED, true);
         }
         c.text_trunc(cmd_x, hdr_y, "COMMAND", cmd_w, MUTED, true);
-        c.text_trunc(host_x, hdr_y, "HOST", host_w, MUTED, true);
+        let host_hdr = if l.processes.iter().any(|p| p.pss_kib.is_some()) && host_w >= 9 * cw {
+            "HOST(PSS)"
+        } else {
+            "HOST"
+        };
+        c.text_trunc(host_x, hdr_y, host_hdr, host_w, MUTED, true);
         if let Some(sx) = swap_x {
             c.text_trunc(sx, hdr_y, "SWAP", swap_w, MUTED, true);
         }
@@ -3993,7 +4055,7 @@ pub mod common {
         let max_rss = l
             .processes
             .iter()
-            .map(|p| p.rss_kib)
+            .map(|p| p.host_mem_kib())
             .max()
             .unwrap_or(1)
             .max(1);
@@ -4036,7 +4098,8 @@ pub mod common {
             } else {
                 TEXT
             };
-            let rss_s = fmt_kib(p.rss_kib);
+            let host_kib = p.host_mem_kib();
+            let rss_s = fmt_kib(host_kib);
             let rss_w = (rss_s.len() as i32) * cw;
             c.text_bold(host_x, by - 2, &rss_s, host_clr);
             if host_w >= 11 * cw {
@@ -4050,7 +4113,7 @@ pub mod common {
                     false,
                 );
             }
-            let bar_pct = ((p.rss_kib as f64 / max_rss as f64) * 100.0).min(100.0);
+            let bar_pct = ((host_kib as f64 / max_rss as f64) * 100.0).min(100.0);
             c.bar(host_x, ry + 19, (host_w - 8).clamp(28, 64), 2, bar_pct, ACCENT);
 
             if let Some(sx) = swap_x {
@@ -4104,9 +4167,8 @@ pub mod common {
                     p.pid, p.ppid, p.comm, p.user
                 ),
                 stats: format!(
-                    "HOST {} ({:.1}%) | GPU {} | CPU {:.1}% | THR {}",
-                    fmt_kib(p.rss_kib),
-                    p.mem_pct,
+                    "{} | GPU {} | CPU {:.1}% | THR {}",
+                    fmt_proc_host_tip(p, None, 0),
                     if p.gpu_mem_mib > 0 {
                         format!("{} {}", fmt_mib(p.gpu_mem_mib), p.gpu_kind)
                     } else {
@@ -4801,7 +4863,7 @@ pub mod common {
                     format!(
                         "{} H:{} G:{}",
                         g.name,
-                        fmt_kib(g.rss_kib),
+                        fmt_kib(g.host_mem_kib()),
                         if g.gpu_mem_mib > 0 {
                             fmt_mib(g.gpu_mem_mib)
                         } else {
@@ -4897,7 +4959,7 @@ pub mod common {
                         "{} (x{}) H:{} | G:{}",
                         g.name,
                         g.count,
-                        fmt_kib(g.rss_kib),
+                        fmt_kib(g.host_mem_kib()),
                         if g.gpu_mem_mib > 0 {
                             format!("{} {}", fmt_mib(g.gpu_mem_mib), g.gpu_kind)
                         } else {
@@ -5350,6 +5412,7 @@ mod tests {
                 state: 'R',
                 threads: 4,
                 rss_kib: (512 + i as u64 * 64) * 1024,
+                pss_kib: None,
                 swap_kib: 0,
                 mem_pct: 2.5,
                 cpu_pct: 12.5,
@@ -5365,6 +5428,7 @@ mod tests {
                 name: format!("command-group-long-{i:02}"),
                 count: 2 + (i % 5),
                 rss_kib: (2048 - i as u64 * 48) * 1024,
+                pss_kib: None,
                 swap_kib: 0,
                 mem_pct: 4.0,
                 cpu_pct: 18.0,

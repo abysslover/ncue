@@ -362,6 +362,7 @@ impl RemoteNodeSnapshot {
             j.field_str("name", &g.name);
             j.field_u64("count", g.count as u64);
             j.field_u64("rss_kib", g.rss_kib);
+            j.field_opt_u64("pss_kib", g.pss_kib);
             j.field_u64("swap_kib", g.swap_kib);
             j.field_f64("mem_pct", g.mem_pct);
             j.field_f64("cpu_pct", g.cpu_pct);
@@ -388,6 +389,7 @@ impl RemoteNodeSnapshot {
             j.field_str("state", p.state.encode_utf8(&mut st));
             j.field_u64("threads", p.threads as u64);
             j.field_u64("rss_kib", p.rss_kib);
+            j.field_opt_u64("pss_kib", p.pss_kib);
             j.field_u64("swap_kib", p.swap_kib);
             j.field_f64("mem_pct", p.mem_pct);
             j.field_f64("cpu_pct", p.cpu_pct);
@@ -1343,6 +1345,7 @@ fn parse_remote_probe_output_with_state(
                         state,
                         threads,
                         rss_kib,
+                        pss_kib: None,
                         swap_kib: 0,
                         mem_pct,
                         cpu_pct,
@@ -1377,6 +1380,7 @@ fn parse_remote_probe_output_with_state(
                         state: 'S',
                         threads: 1,
                         rss_kib,
+                        pss_kib: None,
                         swap_kib: 0,
                         mem_pct,
                         cpu_pct,

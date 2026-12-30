@@ -480,7 +480,7 @@ fn render_kpi_grid(
     let top_cmd = l
         .command_groups
         .first()
-        .map(|g| format!("Top: {} ({})", g.name, fmt_kib(g.rss_kib)))
+        .map(|g| format!("Top: {} ({})", g.name, fmt_kib(g.host_mem_kib())))
         .unwrap_or_default();
 
     out.push_str("<section class=\"kpi\">");
@@ -726,15 +726,21 @@ fn render_bottom_split(
     out.push_str("<section class=\"split\">");
 
     // Left: TOP MEMORY (HOST | GPU)
+    let has_pss = l.command_groups.iter().any(|g| g.pss_kib.is_some());
+    let grp_hint = if has_pss {
+        "PSS | click to filter"
+    } else {
+        "RSS | click to filter"
+    };
     let _ = write!(
         out,
         "<div class=\"panel\"><div class=\"head\"><span>TOP MEMORY (HOST | GPU)</span>\
-         <span class=\"muted\">click to filter</span></div><div class=\"groups\">"
+         <span class=\"muted\">{grp_hint}</span></div><div class=\"groups\">"
     );
     let max_host = l
         .command_groups
         .iter()
-        .map(|g| g.rss_kib)
+        .map(|g| g.host_mem_kib())
         .max()
         .unwrap_or(1)
         .max(1);
@@ -749,7 +755,8 @@ fn render_bottom_split(
         let is_sel = q.filter == g.name;
         let next_f = if is_sel { "" } else { g.name.as_str() };
         let href = q.href(node, &q.view, &q.sort, next_f, q.refresh);
-        let hp = ((g.rss_kib as f64 / max_host as f64) * 100.0).clamp(0.0, 100.0);
+        let host_kib = g.host_mem_kib();
+        let hp = ((host_kib as f64 / max_host as f64) * 100.0).clamp(0.0, 100.0);
         let gp = if g.gpu_mem_mib > 0 {
             ((g.gpu_mem_mib as f64 / max_gpu as f64) * 100.0).clamp(0.0, 100.0)
         } else {
@@ -765,9 +772,36 @@ fn render_bottom_split(
         } else {
             String::new()
         };
+        let tip = match g.pss_kib {
+            Some(pss) if g.rss_kib > pss => format!(
+                "{} (x{}) | HOST {} PSS (sum RSS {}, {:.1}%) | CPU {:.1}%",
+                g.name,
+                g.count,
+                fmt_kib(pss),
+                fmt_kib(g.rss_kib),
+                g.mem_pct,
+                g.cpu_pct
+            ),
+            Some(pss) => format!(
+                "{} (x{}) | HOST {} PSS ({:.1}%) | CPU {:.1}%",
+                g.name,
+                g.count,
+                fmt_kib(pss),
+                g.mem_pct,
+                g.cpu_pct
+            ),
+            None => format!(
+                "{} (x{}) | HOST {} RSS ({:.1}%) | CPU {:.1}%",
+                g.name,
+                g.count,
+                fmt_kib(g.rss_kib),
+                g.mem_pct,
+                g.cpu_pct
+            ),
+        };
         let _ = write!(
             out,
-            "<a class=\"grp{}\" href=\"{}\"><div class=\"grp-top\">\
+            "<a class=\"grp{}\" href=\"{}\" title=\"{}\"><div class=\"grp-top\">\
              <span><b>{}</b> <span class=\"muted mono\">x{}</span></span>\
              <span class=\"mono\"><span class=\"host-val\">H:{}</span> <span class=\"muted\">|</span> \
              <span class=\"gpu-val\">G:{gpu_s}</span>{kind_html}</span></div>\
@@ -777,9 +811,10 @@ fn render_bottom_split(
              <div class=\"muted mono\" style=\"font-size:10px;margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap\">CPU {:.1}% | {}</div></a>",
             if is_sel { " sel" } else { "" },
             esc(&href),
+            esc(&tip),
             esc(&g.name),
             g.count,
-            fmt_kib(g.rss_kib),
+            fmt_kib(host_kib),
             g.cpu_pct,
             esc(&g.sample_cmd)
         );
@@ -864,11 +899,17 @@ fn render_tree_table(out: &mut String, l: &LocalSnapshot, sort: &str, filter: &s
     };
     let expanded = std::collections::HashSet::new();
     let rows = build_process_tree_filtered(&l.processes, tsort, &expanded, true, None, filter);
-    out.push_str(
+    let host_col = if l.processes.iter().any(|p| p.pss_kib.is_some()) {
+        "HOST(PSS)"
+    } else {
+        "HOST"
+    };
+    let _ = write!(
+        out,
         "<div class=\"twrap\"><table><thead><tr><th class=\"num\">PID</th><th>USER</th>\
-         <th>COMMAND</th><th class=\"num\">HOST</th><th class=\"num\">SWAP</th>\
+         <th>COMMAND</th><th class=\"num\">{host_col}</th><th class=\"num\">SWAP</th>\
          <th class=\"num\">CPU%</th><th class=\"num\">GPU (TYPE)</th><th class=\"num\">THR</th>\
-         </tr></thead><tbody>",
+         </tr></thead><tbody>"
     );
     for r in rows.iter().take(120) {
         let p = r.proc;
@@ -909,13 +950,18 @@ fn render_tree_table(out: &mut String, l: &LocalSnapshot, sort: &str, filter: &s
         } else {
             String::new()
         };
+        let host_tip = match p.pss_kib {
+            Some(pss) if p.rss_kib > pss => format!("PSS {} (RSS {})", fmt_kib(pss), fmt_kib(p.rss_kib)),
+            Some(pss) => format!("PSS {}", fmt_kib(pss)),
+            None => format!("RSS {}", fmt_kib(p.rss_kib)),
+        };
         let _ = write!(
             out,
             "<tr class=\"mono\"><td class=\"num muted\">{}</td><td class=\"muted\">{}</td>\
              <td><details><summary><span class=\"muted\">{}</span><b>{}</b>{cnt_badge}</summary>\
              <div class=\"muted\" style=\"font-size:10px;padding:3px 0;word-break:break-all\">\
-             cwd: {}<br>cmd: {}</div></details></td>\
-             <td class=\"num {host_cls}\">{} <span class=\"muted\">{mem_pct:.1}%</span></td>\
+             mem: {}<br>cwd: {}<br>cmd: {}</div></details></td>\
+             <td class=\"num {host_cls}\" title=\"{}\">{} <span class=\"muted\">{mem_pct:.1}%</span></td>\
              <td class=\"num muted\">{}</td>\
              <td class=\"num {cpu_cls}\">{:.1}</td>\
              <td class=\"num\">{gpu_cell}</td>\
@@ -924,8 +970,10 @@ fn render_tree_table(out: &mut String, l: &LocalSnapshot, sort: &str, filter: &s
             esc(&p.user),
             esc(&r.prefix),
             esc(&p.comm),
+            esc(&host_tip),
             if p.cwd.is_empty() { "(unavailable)".into() } else { esc(&p.cwd) },
             esc(&p.cmdline),
+            esc(&host_tip),
             fmt_kib(r.display_rss_kib),
             if p.swap_kib > 0 { fmt_kib(p.swap_kib) } else { "-".into() },
             r.display_cpu_pct,
@@ -953,17 +1001,27 @@ fn render_flat_table(out: &mut String, l: &LocalSnapshot, sort: &str, filter: &s
         "gpu" => procs.sort_by_key(|p| std::cmp::Reverse(p.gpu_mem_mib)),
         "pid" => procs.sort_by_key(|p| p.pid),
         _ => procs.sort_by(|a, b| {
-            let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
-            let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+            let ta = a
+                .host_mem_kib()
+                .saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+            let tb = b
+                .host_mem_kib()
+                .saturating_add(b.gpu_mem_mib.saturating_mul(1024));
             tb.cmp(&ta)
         }),
     }
 
-    out.push_str(
+    let host_col = if l.processes.iter().any(|p| p.pss_kib.is_some()) {
+        "HOST(PSS)"
+    } else {
+        "HOST"
+    };
+    let _ = write!(
+        out,
         "<div class=\"twrap\"><table><thead><tr><th class=\"num\">PID</th><th>USER</th>\
-         <th>COMMAND</th><th class=\"num\">HOST</th><th class=\"num\">SWAP</th>\
+         <th>COMMAND</th><th class=\"num\">{host_col}</th><th class=\"num\">SWAP</th>\
          <th class=\"num\">CPU%</th><th class=\"num\">GPU (TYPE)</th><th class=\"num\">THR</th>\
-         </tr></thead><tbody>",
+         </tr></thead><tbody>"
     );
     for p in procs.iter().take(120) {
         let gpu_cell = if p.gpu_mem_mib > 0 {
@@ -975,11 +1033,16 @@ fn render_flat_table(out: &mut String, l: &LocalSnapshot, sort: &str, filter: &s
         } else {
             "<span class=\"muted\">-</span>".to_string()
         };
+        let host_tip = match p.pss_kib {
+            Some(pss) if p.rss_kib > pss => format!("PSS {} (RSS {})", fmt_kib(pss), fmt_kib(p.rss_kib)),
+            Some(pss) => format!("PSS {}", fmt_kib(pss)),
+            None => format!("RSS {}", fmt_kib(p.rss_kib)),
+        };
         let _ = write!(
             out,
             "<tr class=\"mono\"><td class=\"num muted\">{}</td><td class=\"muted\">{}</td>\
              <td title=\"{}\"><b>{}</b> <span class=\"muted\">{}</span></td>\
-             <td class=\"num\">{} <span class=\"muted\">{:.1}%</span></td>\
+             <td class=\"num\" title=\"{}\">{} <span class=\"muted\">{:.1}%</span></td>\
              <td class=\"num muted\">{}</td>\
              <td class=\"num\">{:.1}</td>\
              <td class=\"num\">{gpu_cell}</td>\
@@ -989,7 +1052,8 @@ fn render_flat_table(out: &mut String, l: &LocalSnapshot, sort: &str, filter: &s
             esc(&p.cmdline),
             esc(&p.comm),
             esc(&p.cmdline.chars().take(72).collect::<String>()),
-            fmt_kib(p.rss_kib),
+            esc(&host_tip),
+            fmt_kib(p.host_mem_kib()),
             p.mem_pct,
             if p.swap_kib > 0 { fmt_kib(p.swap_kib) } else { "-".into() },
             p.cpu_pct,
@@ -1070,7 +1134,7 @@ fn render_cluster_overview(out: &mut String, snap: &DashboardSnapshot, q: &PageQ
         .local
         .command_groups
         .first()
-        .map(|g| format!("{} H:{}", g.name, fmt_kib(g.rss_kib)))
+        .map(|g| format!("{} H:{}", g.name, fmt_kib(g.host_mem_kib())))
         .unwrap_or_else(|| "-".into());
     let _ = write!(
         out,
@@ -1109,7 +1173,7 @@ fn render_cluster_overview(out: &mut String, snap: &DashboardSnapshot, q: &PageQ
         let top_s = n
             .command_groups
             .first()
-            .map(|g| format!("{} H:{}", g.name, fmt_kib(g.rss_kib)))
+            .map(|g| format!("{} H:{}", g.name, fmt_kib(g.host_mem_kib())))
             .or_else(|| n.error.clone())
             .unwrap_or_else(|| "-".into());
         let _ = write!(
