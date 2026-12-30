@@ -7,6 +7,9 @@
     "build": "bun run scripts/build.ts",
     "test": "bun test tests/web",
     "typecheck": "bunx tsc --noEmit",
-    "release": "bun run scripts/release.ts"
+    "budget": "bun run scripts/budget.ts",
+    "gate": "bun run scripts/gate.ts",
+    "release": "bun run scripts/release.ts",
+    "release:fast": "bun run scripts/release.ts --fast"
   }
 }

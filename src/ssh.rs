@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -10,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::gpu::{GpuInfo, GpuPidUsage, GpuProcess};
 use crate::json::Json;
 use crate::procfs::{
-    build_command_groups, compute_storage_used_pct, finalize_storage_mounts,
+    build_command_groups, clean_cpu_model, compute_storage_used_pct, finalize_storage_mounts,
     is_ignored_storage_mount, resolve_real_home, CommandGroup, LocalSnapshot, MemInfo,
     ProcessInfo, StorageMount,
 };
@@ -31,7 +32,15 @@ pub struct SshHostConfig {
     pub hostname: Option<String>,
     pub user: Option<String>,
     pub port: Option<u16>,
+    pub proxy_jump: Option<String>,
     pub source: String, // "active", "config", "cli"
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ActiveSshSession {
+    pub host: String,
+    pub user: Option<String>,
+    pub jump_host: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -165,6 +174,7 @@ pub struct RemoteNodeSnapshot {
     pub latency_ms: u64,
     pub hostname: String,
     pub kernel: String,
+    pub cpu_model: String,
     pub uptime_sec: u64,
     pub load_1: f64,
     pub load_5: f64,
@@ -202,6 +212,7 @@ impl RemoteNodeSnapshot {
             latency_ms: 0,
             hostname: String::new(),
             kernel: String::new(),
+            cpu_model: String::new(),
             uptime_sec: 0,
             load_1: 0.0,
             load_5: 0.0,
@@ -239,6 +250,7 @@ impl RemoteNodeSnapshot {
             latency_ms: 0,
             hostname: String::new(),
             kernel: String::new(),
+            cpu_model: String::new(),
             uptime_sec: 0,
             load_1: 0.0,
             load_5: 0.0,
@@ -274,6 +286,7 @@ impl RemoteNodeSnapshot {
                 format!("{} ({})", self.alias, self.hostname)
             },
             kernel: self.kernel.clone(),
+            cpu_model: self.cpu_model.clone(),
             uptime_sec: self.uptime_sec,
             load_1: self.load_1,
             load_5: self.load_5,
@@ -313,6 +326,7 @@ impl RemoteNodeSnapshot {
         j.field_u64("latency_ms", self.latency_ms);
         j.field_str("hostname", &self.hostname);
         j.field_str("kernel", &self.kernel);
+        j.field_str("cpu_model", &self.cpu_model);
         j.field_u64("uptime_sec", self.uptime_sec);
         j.field_f64_2("load_1", self.load_1);
         j.field_f64_2("load_5", self.load_5);
@@ -409,61 +423,132 @@ impl RemoteNodeSnapshot {
     }
 }
 
-/// Unified POSIX sh probe executed over SSH on remote Linux nodes.
-/// Collects full host metrics, GPU + per-PID C/G VRAM (`pmon`), and top processes with
-/// `ppid`, `cwd`, and `cmdline` so remote nodes render the exact same dashboard view as local.
-const REMOTE_PROBE_SCRIPT: &str = r#"sh -c '
+const REMOTE_DF_REFRESH_MS: u64 = 30_000;
+const MAX_POOLED_SSH_SESSIONS: usize = 8;
+const SSH_SESSION_IDLE_TTL: Duration = Duration::from_secs(90);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeMode {
+    Summary,
+    Full,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct HostProbeState {
+    prev_cpu_ticks: Option<(u64, u64)>,
+    last_df_at_ms: u64,
+}
+
+/// Persistent POSIX sh probe loop executed over a single long-lived SSH session.
+/// Protocol:
+///   stdin  <- "<F|S> <0|1>\n"  (Full or Summary mode, 1=collect df storage, 0=skip df)
+///          <- "Q\n"            (clean exit)
+///   stdout -> META2 / CPUSTAT / CPUMODEL (once) / DF_BEGIN+DF / GPU+PMON / SLURM_* / PROC2 / END_PROBE
+///
+/// Key latency & bandwidth optimizations:
+/// - Reuses one SSH session (eliminates TCP/KEX/PAM handshake + 3KB script re-send per tick)
+/// - Zero `sleep`: reads `/proc/stat` before & after parallel jobs and emits raw `CPUSTAT` ticks
+/// - Runs `nvidia-smi` (--query-gpu & pmon), `df`, `scontrol`+`squeue`, and `ps` in parallel
+/// - Replaces ~120 per-PID `readlink` forks with 1-fork `ls -ld` + 0-fork awk `/proc/PID/comm`
+/// - Caps remote `cmdline` length and skips `cwd` / full proc list in Summary (`S`) mode
+/// - Reuses SSH ControlMaster for Slurm head -> GPU compute node sub-probes
+const REMOTE_SESSION_SCRIPT: &str = r#"sh -c '
 export LC_ALL=C
 SEP=$(printf "\037")
 H=$(hostname 2>/dev/null || echo unknown)
 K=$(uname -r 2>/dev/null || echo linux)
-U=$(awk "{print int(\$1)}" /proc/uptime 2>/dev/null || echo 0)
-L=$(awk "{print \$1\"|\"\$2\"|\"\$3}" /proc/loadavg 2>/dev/null || echo "0|0|0")
 NCPU=$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)
-read _ a1 b1 c1 d1 e1 f1 g1 h1 _ < /proc/stat
-sleep 0.15
-read _ a2 b2 c2 d2 e2 f2 g2 h2 _ < /proc/stat
-CPU=$(awk -v a1="$a1" -v b1="$b1" -v c1="$c1" -v d1="$d1" -v e1="$e1" -v f1="$f1" -v g1="$g1" -v h1="$h1" \
-          -v a2="$a2" -v b2="$b2" -v c2="$c2" -v d2="$d2" -v e2="$e2" -v f2="$f2" -v g2="$g2" -v h2="$h2" \
-          "BEGIN{act1=a1+b1+c1+f1+g1+h1;tot1=act1+d1+e1;act2=a2+b2+c2+f2+g2+h2;tot2=act2+d2+e2;dt=tot2-tot1;printf \"%.1f\", (dt>0?((act2-act1)/dt)*100:0)}")
-MEM=$(awk "/^MemTotal:/{t=\$2} /^MemAvailable:/{a=\$2} /^MemFree:/{f=\$2} /^Buffers:/{b=\$2} /^Cached:/{c=\$2} /^SwapTotal:/{st=\$2} /^SwapFree:/{sf=\$2} END{if(a==0)a=f; printf \"%d|%d|%d|%d|%d|%d\", t-a, t, a, b+c, st-sf, st}" /proc/meminfo 2>/dev/null || echo "0|0|0|0|0|0")
-echo "META2|$H|$K|$U|$L|$CPU|$MEM|$NCPU"
-DF_T=$(df -P -T -k 2>/dev/null)
-if [ -n "$DF_T" ]; then
-  printf "%s\n" "$DF_T" | awk '\''NR>1 && NF>=7 && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ && $5~/^[0-9]+$/ {
-    src=$1; fst=$2; tot=$3; usd=$4; avl=$5; line=$0
-    sub(/^[ \t]+/, "", line)
-    for (i=1; i<=6; i++) sub(/^[^ \t]+[ \t]+/, "", line)
-    gsub(/\037/, " ", src); gsub(/\037/, " ", fst); gsub(/\037/, " ", line)
-    printf "DF\037%s\037%s\037%s\037%s\037%s\037%s\n", src, fst, tot, usd, avl, line
-  }'\''
-else
-  df -P -k 2>/dev/null | awk '\''NR>1 && NF>=6 && $2~/^[0-9]+$/ && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ {
-    src=$1; tot=$2; usd=$3; avl=$4; line=$0
-    sub(/^[ \t]+/, "", line)
-    for (i=1; i<=5; i++) sub(/^[^ \t]+[ \t]+/, "", line)
-    gsub(/\037/, " ", src); gsub(/\037/, " ", line)
-    printf "DF\037%s\037\037%s\037%s\037%s\037%s\n", src, tot, usd, avl, line
-  }'\''
-fi
-HAS_LOCAL_GPU=0
-PMON_PIDS=""
-if command -v nvidia-smi >/dev/null 2>&1; then
-  GPU_OUT=$(nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed --format=csv,noheader,nounits 2>/dev/null)
-  if [ -n "$GPU_OUT" ]; then
+CPUM=$(awk -F: "/^(model name|Hardware)[ \t]*:/{sub(/^[ \t]+/,\"\",\$2); gsub(/\|/,\" \",\$2); print \$2; exit}" /proc/cpuinfo 2>/dev/null)
+TD=$(mktemp -d "${TMPDIR:-/tmp}/.ncue.XXXXXX" 2>/dev/null || echo "/tmp/.ncue.$$")
+mkdir -p "$TD" 2>/dev/null || true
+trap '\''for s in "$TD"/c*; do [ -S "$s" ] && ssh -S "$s" -O exit _ 2>/dev/null; done; rm -rf "$TD"'\'' EXIT INT TERM HUP
+FIRST=1
+while IFS=" " read -r MODE WANT_DF; do
+  [ "$MODE" = "Q" ] && break
+  [ -z "$MODE" ] && continue
+  read _ a1 b1 c1 d1 e1 f1 g1 h1 _ < /proc/stat
+  : > "$TD/gpu"; : > "$TD/pmon"; : > "$TD/df"; : > "$TD/sn"; : > "$TD/sj"; : > "$TD/ps"
+  (
+    if command -v nvidia-smi >/dev/null 2>&1; then
+      nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed --format=csv,noheader,nounits 2>/dev/null > "$TD/gpu" &
+      nvidia-smi pmon -c 1 -s m 2>/dev/null > "$TD/pmon" &
+      wait
+    fi
+  ) &
+  P_GPU=$!
+  (
+    if [ "$WANT_DF" = "1" ]; then
+      DF_T=$(df -P -T -k 2>/dev/null)
+      if [ -n "$DF_T" ]; then
+        printf "%s\n" "$DF_T" | awk '\''NR>1 && NF>=7 && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ && $5~/^[0-9]+$/ {
+          src=$1; fst=$2; tot=$3; usd=$4; avl=$5; line=$0
+          sub(/^[ \t]+/, "", line)
+          for (i=1; i<=6; i++) sub(/^[^ \t]+[ \t]+/, "", line)
+          gsub(/\037/, " ", src); gsub(/\037/, " ", fst); gsub(/\037/, " ", line)
+          printf "DF\037%s\037%s\037%s\037%s\037%s\037%s\n", src, fst, tot, usd, avl, line
+        }'\'' > "$TD/df"
+      else
+        df -P -k 2>/dev/null | awk '\''NR>1 && NF>=6 && $2~/^[0-9]+$/ && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ {
+          src=$1; tot=$2; usd=$3; avl=$4; line=$0
+          sub(/^[ \t]+/, "", line)
+          for (i=1; i<=5; i++) sub(/^[^ \t]+[ \t]+/, "", line)
+          gsub(/\037/, " ", src); gsub(/\037/, " ", line)
+          printf "DF\037%s\037\037%s\037%s\037%s\037%s\n", src, tot, usd, avl, line
+        }'\'' > "$TD/df"
+      fi
+    fi
+  ) &
+  P_DF=$!
+  (
+    if command -v scontrol >/dev/null 2>&1 && command -v squeue >/dev/null 2>&1; then
+      scontrol -o -d show node 2>/dev/null > "$TD/sn" &
+      squeue -h -o "%i${SEP}%u${SEP}%P${SEP}%T${SEP}%M${SEP}%l${SEP}%C${SEP}%m${SEP}%b${SEP}%N${SEP}%r${SEP}%j${SEP}%Z" 2>/dev/null | tr "|" " " | tr "$SEP" "|" > "$TD/sj" &
+      wait
+    fi
+  ) &
+  P_SL=$!
+  if [ "$MODE" = "S" ]; then
+    ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,args= --sort=-rss 2>/dev/null | head -n 12 > "$TD/ps" &
+  else
+    {
+      ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,args= --sort=-rss 2>/dev/null | head -n 65
+      ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,args= --sort=-pcpu 2>/dev/null | head -n 25
+    } > "$TD/ps" &
+  fi
+  P_PS=$!
+  wait "$P_GPU" "$P_DF" "$P_SL" "$P_PS"
+  read _ a2 b2 c2 d2 e2 f2 g2 h2 _ < /proc/stat
+  U=$(awk "{print int(\$1)}" /proc/uptime 2>/dev/null || echo 0)
+  L=$(awk "{print \$1\"|\"\$2\"|\"\$3}" /proc/loadavg 2>/dev/null || echo "0|0|0")
+  CPU_LINE=$(awk -v a1="$a1" -v b1="$b1" -v c1="$c1" -v d1="$d1" -v e1="$e1" -v f1="$f1" -v g1="$g1" -v h1="$h1" \
+    -v a2="$a2" -v b2="$b2" -v c2="$c2" -v d2="$d2" -v e2="$e2" -v f2="$f2" -v g2="$g2" -v h2="$h2" \
+    "BEGIN{act1=a1+b1+c1+f1+g1+h1;tot1=act1+d1+e1;act2=a2+b2+c2+f2+g2+h2;tot2=act2+d2+e2;dt=tot2-tot1;printf \"%.1f|%d|%d\",(dt>0?((act2-act1)/dt)*100:0),act2,tot2}")
+  CPU=${CPU_LINE%%|*}
+  CPU_TICKS=${CPU_LINE#*|}
+  MEM=$(awk "/^MemTotal:/{t=\$2} /^MemAvailable:/{a=\$2} /^MemFree:/{f=\$2} /^Buffers:/{b=\$2} /^Cached:/{c=\$2} /^SwapTotal:/{st=\$2} /^SwapFree:/{sf=\$2} END{if(a==0)a=f; printf \"%d|%d|%d|%d|%d|%d\", t-a, t, a, b+c, st-sf, st}" /proc/meminfo 2>/dev/null || echo "0|0|0|0|0|0")
+  echo "META2|$H|$K|$U|$L|$CPU|$MEM|$NCPU"
+  echo "CPUSTAT|$CPU_TICKS"
+  if [ "$FIRST" = "1" ] && [ -n "$CPUM" ]; then
+    echo "CPUMODEL|$CPUM"
+  fi
+  FIRST=0
+  if [ "$WANT_DF" = "1" ]; then
+    echo "DF_BEGIN"
+    [ -s "$TD/df" ] && cat "$TD/df"
+  fi
+  HAS_LOCAL_GPU=0
+  PMON_PIDS=""
+  if [ -s "$TD/gpu" ]; then
     HAS_LOCAL_GPU=1
-    printf "%s\n" "$GPU_OUT" | sed "s/^/GPU|/"
-    PMON_OUT=$(nvidia-smi pmon -c 1 -s m 2>/dev/null | awk "!/^#/ && NF>=5 && \$2~/^[0-9]+$/ {printf \"PMON|%s|%s|%s|%s\n\", \$1, \$2, \$3, \$4}")
+    sed "s/^/GPU|/" "$TD/gpu"
+    PMON_OUT=$(awk "!/^#/ && NF>=5 && \$2~/^[0-9]+$/ {printf \"PMON|%s|%s|%s|%s\n\", \$1, \$2, \$3, \$4}" "$TD/pmon")
     if [ -n "$PMON_OUT" ]; then
       printf "%s\n" "$PMON_OUT"
       PMON_PIDS=$(printf "%s\n" "$PMON_OUT" | awk -F"|" '\''!u[$3]++{s=(s==""?$3:s","$3)} END{print s}'\'')
     fi
   fi
-fi
-if command -v scontrol >/dev/null 2>&1 && command -v squeue >/dev/null 2>&1; then
-  SNODES=$(scontrol -o -d show node 2>/dev/null)
-  if [ -n "$SNODES" ]; then
-    printf "%s\n" "$SNODES" | awk '\''
+  if [ -s "$TD/sn" ]; then
+    awk '\''
       function gnum(s,   a, b, n, i, k, t) {
         if (s == "" || s ~ /null/) return 0
         gsub(/\([^)]*\)/, "", s); t = 0
@@ -477,21 +562,24 @@ if command -v scontrol >/dev/null 2>&1 && command -v squeue >/dev/null 2>&1; the
         if (f["NodeName"] == "") next
         ct = (f["CPUEfctv"] != "" ? f["CPUEfctv"] : f["CPUTot"]) + 0
         printf "SLURM_NODE|%s|%s|%s|%d|%d|%s|%d|%d|%d|%d|%d|%s\n", f["NodeName"], f["Partitions"], f["State"], f["CPUAlloc"]+0, ct, (f["CPULoad"] != "" ? f["CPULoad"] : "0"), f["AllocMem"]+0, f["RealMemory"]+0, f["FreeMem"]+0, gnum(f["GresUsed"]), gnum(f["Gres"]), f["Gres"]
-      }'\''
-    SJOBS=$(squeue -h -o "%i${SEP}%u${SEP}%P${SEP}%T${SEP}%M${SEP}%l${SEP}%C${SEP}%m${SEP}%b${SEP}%N${SEP}%r${SEP}%j${SEP}%Z" 2>/dev/null | tr "|" " " | tr "$SEP" "|")
-    if [ -n "$SJOBS" ]; then
-      printf "%s\n" "$SJOBS" | awk -F"|" '\''{if($4=="PENDING")p++; else r++} END{printf "SLURM_JOB_SUM|%d|%d\n", r+0, p+0}'\''
-      printf "%s\n" "$SJOBS" | head -n 80 | sed "s/^/SLURM_JOB|/"
+      }'\'' "$TD/sn"
+    if [ -s "$TD/sj" ]; then
+      awk -F"|" '\''{if($4=="PENDING")p++; else r++} END{printf "SLURM_JOB_SUM|%d|%d\n", r+0, p+0}'\'' "$TD/sj"
+      if [ "$MODE" = "S" ]; then
+        head -n 20 "$TD/sj" | sed "s/^/SLURM_JOB|/"
+      else
+        head -n 80 "$TD/sj" | sed "s/^/SLURM_JOB|/"
+      fi
     fi
     if [ "$HAS_LOCAL_GPU" -eq 0 ]; then
-      GPU_NODES=$(printf "%s\n" "$SNODES" | awk "/Gres=[^ ]*gpu/ { sub(/^NodeName=/, \"\", \$1); print \$1 }" | head -n 8)
-      RCMD='\''nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed --format=csv,noheader,nounits 2>/dev/null | awk "{print \"G|\" \$0}"; nvidia-smi pmon -c 1 -s m 2>/dev/null | awk "!/^#/ && NF>=5 && \$2~/^[0-9]+$/ {printf \"P|%s|%s|%s|%s|%s\n\", \$1, \$2, \$3, \$4, \$NF}"'\''
+      GPU_NODES=$(awk "/Gres=[^ ]*gpu/ { sub(/^NodeName=/, \"\", \$1); print \$1 }" "$TD/sn" | head -n 8)
+      RCMD='\''nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed --format=csv,noheader,nounits 2>/dev/null | sed "s/^/G|/" & nvidia-smi pmon -c 1 -s m 2>/dev/null | awk "!/^#/ && NF>=5 && \$2~/^[0-9]+$/ {printf \"P|%s|%s|%s|%s|%s\n\", \$1, \$2, \$3, \$4, \$NF}" & wait'\''
       for gn in $GPU_NODES; do
         case "$gn" in
           ""|-*|*[!A-Za-z0-9._-]*) continue ;;
         esac
         (
-          GOUT=$(ssh -n -o BatchMode=yes -o ConnectTimeout=2 -o ServerAliveInterval=2 -o ServerAliveCountMax=1 -- "$gn" "$RCMD" 2>/dev/null)
+          GOUT=$(ssh -n -T -o BatchMode=yes -o ConnectTimeout=2 -o ServerAliveInterval=2 -o ServerAliveCountMax=1 -o ControlMaster=auto -o ControlPath="$TD/c%C" -o ControlPersist=60 -- "$gn" "$RCMD" 2>/dev/null)
           if [ -n "$GOUT" ]; then
             printf "SLURM_SSH_OK|%s\n" "$gn"
             printf "%s\n" "$GOUT" | awk -v n="$gn" '\''/^G\|/{print "SGPU|" n "|" substr($0,3)} /^P\|/{print "SPMON|" n "|" substr($0,3)}'\''
@@ -501,33 +589,47 @@ if command -v scontrol >/dev/null 2>&1 && command -v squeue >/dev/null 2>&1; the
       wait
     fi
   fi
-fi
-{
-  ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,args= --sort=-rss 2>/dev/null | head -n 90
-  ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,args= --sort=-pcpu 2>/dev/null | head -n 40
   if [ -n "$PMON_PIDS" ]; then
-    ps -p "$PMON_PIDS" -o pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,args= 2>/dev/null
+    ps -p "$PMON_PIDS" -o pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,args= 2>/dev/null >> "$TD/ps"
   fi
-} | awk '\''!seen[$1]++ && $1~/^[0-9]+$/ {
-  pid=$1; ppid=$2; usr=$3; st=$4; thr=$5; cpu=$6; rss=$7
-  sub(/^[ \t]+/, "")
-  for (i=1; i<=7; i++) sub(/^[^ \t]+[ \t]*/, "")
-  gsub(/\|/, " ", usr)
-  gsub(/\037/, " ")
-  printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n", pid, ppid, usr, st, thr, cpu, rss, $0
-}'\'' | while IFS="$SEP" read -r pid ppid usr st thr cpu rss args; do
-  comm=""
-  if [ -r "/proc/$pid/comm" ]; then
-    { IFS= read -r comm < "/proc/$pid/comm"; } 2>/dev/null || comm=""
+  if [ "$MODE" = "F" ]; then
+    CWDS=$(awk '\''!seen[$1]++ && $1~/^[0-9]+$/ {printf "/proc/%s/cwd ", $1}'\'' "$TD/ps")
+    if [ -n "$CWDS" ]; then
+      ls -ld $CWDS 2>/dev/null > "$TD/cwds" || true
+    else
+      : > "$TD/cwds"
+    fi
+  else
+    : > "$TD/cwds"
   fi
-  if [ -z "$comm" ]; then
-    comm=${args%% *}
-    comm=${comm##*/}
-  fi
-  cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
-  case "$comm" in *\|*) comm=$(printf "%s" "$comm" | tr "|" " ") ;; esac
-  case "$cwd" in *\|*) cwd=$(printf "%s" "$cwd" | tr "|" " ") ;; esac
-  printf "PROC2|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$pid" "$ppid" "$usr" "$st" "$thr" "$cpu" "$rss" "$comm" "$cwd" "$args"
+  awk -v mode="$MODE" -v cwdf="$TD/cwds" '\''FILENAME == cwdf {
+    idx = index($0, " -> ")
+    if (idx > 0) {
+      left = substr($0, 1, idx - 1)
+      tgt = substr($0, idx + 4)
+      gsub(/\|/, " ", tgt)
+      if (match(left, /\/proc\/[0-9]+\/cwd$/)) {
+        pid = substr(left, RSTART + 6, RLENGTH - 10)
+        cwd[pid] = tgt
+      }
+    }
+    next
+  }
+  !seen[$1]++ && $1~/^[0-9]+$/ {
+    pid=$1; ppid=$2; usr=$3; st=$4; thr=$5; cpu=$6; rss=$7
+    sub(/^[ \t]+/, "")
+    for (i=1; i<=7; i++) sub(/^[^ \t]+[ \t]*/, "")
+    gsub(/\|/, " ", usr)
+    args = substr($0, 1, (mode == "S" ? 120 : 240))
+    comm = ""
+    f = "/proc/" pid "/comm"
+    if ((getline c < f) > 0) comm = c
+    close(f)
+    if (comm == "") { split(args, a, " "); comm = a[1]; sub(/^.*\//, "", comm) }
+    gsub(/\|/, " ", comm)
+    printf "PROC2|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n", pid, ppid, usr, st, thr, cpu, rss, comm, (pid in cwd ? cwd[pid] : ""), args
+  }'\'' "$TD/cwds" "$TD/ps"
+  echo "END_PROBE"
 done
 '"#;
 
@@ -549,10 +651,26 @@ pub fn is_valid_ssh_host(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':'))
 }
 
+/// Validates an SSH ProxyJump chain (`bastion` or `hop1,hop2`).
+pub fn is_valid_ssh_jump(s: &str) -> bool {
+    if s.is_empty() || s.len() > 256 || s.starts_with('-') {
+        return false;
+    }
+    s.split(',').all(is_valid_ssh_host)
+}
+
+fn is_valid_ssh_user(s: &str) -> bool {
+    if s.is_empty() || s.len() > 64 || s.starts_with('-') {
+        return false;
+    }
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 /// Validates a direct SSH host alias or ProxyJump `head/compute` target.
 pub fn is_valid_probe_target(s: &str) -> bool {
     if let Some((head, compute)) = s.split_once('/') {
-        !compute.contains('/') && is_valid_ssh_host(head) && is_valid_ssh_host(compute)
+        !compute.contains('/') && is_valid_ssh_jump(head) && is_valid_ssh_host(compute)
     } else {
         is_valid_ssh_host(s)
     }
@@ -597,6 +715,7 @@ pub fn parse_ssh_config(content: &str) -> Vec<SshHostConfig> {
                         hostname: None,
                         user: None,
                         port: None,
+                        proxy_jump: None,
                         source: "config".to_string(),
                     });
                     current_indices.push(idx);
@@ -610,6 +729,13 @@ pub fn parse_ssh_config(content: &str) -> Vec<SshHostConfig> {
                     "hostname" => hosts[idx].hostname = Some(val.to_string()),
                     "user" => hosts[idx].user = Some(val.to_string()),
                     "port" => hosts[idx].port = val.parse().ok(),
+                    "proxyjump" => {
+                        if val.eq_ignore_ascii_case("none") {
+                            hosts[idx].proxy_jump = None;
+                        } else if is_valid_ssh_jump(val) {
+                            hosts[idx].proxy_jump = Some(val.to_string());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -619,8 +745,65 @@ pub fn parse_ssh_config(content: &str) -> Vec<SshHostConfig> {
     hosts
 }
 
-/// Extracts the destination host alias from an `ssh` / `ssh.exe` client command-line argv.
-pub fn extract_ssh_target(argv: &[String]) -> Option<String> {
+fn parse_ssh_option(opt: &str) -> Option<(&str, &str)> {
+    let s = opt.trim();
+    if let Some((k, v)) = s.split_once('=') {
+        Some((k.trim(), v.trim().trim_matches('"').trim_matches('\'')))
+    } else {
+        let mut it = s.split_whitespace();
+        let k = it.next()?;
+        let v = it.next()?;
+        Some((k, v.trim_matches('"').trim_matches('\'')))
+    }
+}
+
+fn strip_user_port(token: &str) -> &str {
+    let no_user = token.rsplit('@').next().unwrap_or(token);
+    no_user.split(':').next().unwrap_or(no_user)
+}
+
+fn hop_matches_config(a: &str, b: &str, configs: &[SshHostConfig]) -> bool {
+    let ca = strip_user_port(a.trim());
+    let cb = strip_user_port(b.trim());
+    if ca.eq_ignore_ascii_case(cb) {
+        return true;
+    }
+    configs.iter().any(|c| {
+        let Some(ref hn) = c.hostname else {
+            return false;
+        };
+        (c.alias.eq_ignore_ascii_case(ca) && hn.eq_ignore_ascii_case(cb))
+            || (c.alias.eq_ignore_ascii_case(cb) && hn.eq_ignore_ascii_case(ca))
+    })
+}
+
+fn jump_matches(a: Option<&str>, b: Option<&str>, configs: &[SshHostConfig]) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            if x.eq_ignore_ascii_case(y) {
+                return true;
+            }
+            let mut ix = x.split(',');
+            let mut iy = y.split(',');
+            loop {
+                match (ix.next(), iy.next()) {
+                    (None, None) => return true,
+                    (Some(hx), Some(hy)) => {
+                        if !hop_matches_config(hx, hy, configs) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Extracts destination host, optional user, and optional `-J`/`ProxyJump` from an `ssh` client argv.
+pub fn extract_ssh_session(argv: &[String]) -> Option<ActiveSshSession> {
     let bin = argv.first()?;
     let exe = bin.rsplit(['/', '\\']).next().unwrap_or(bin);
     if !exe.eq_ignore_ascii_case("ssh") && !exe.eq_ignore_ascii_case("ssh.exe") {
@@ -634,6 +817,9 @@ pub fn extract_ssh_target(argv: &[String]) -> Option<String> {
 
     let mut i = 1;
     let mut target: Option<String> = None;
+    let mut jump_host: Option<String> = None;
+    let mut user_flag: Option<String> = None;
+
     while i < argv.len() {
         let arg = &argv[i];
         if arg == "--" {
@@ -643,6 +829,67 @@ pub fn extract_ssh_target(argv: &[String]) -> Option<String> {
             break;
         }
         if arg.starts_with('-') && arg.len() > 1 {
+            if arg == "-J" {
+                if let Some(val) = argv.get(i + 1) {
+                    if val.eq_ignore_ascii_case("none") {
+                        jump_host = None;
+                    } else if is_valid_ssh_jump(val) {
+                        jump_host = Some(val.clone());
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("-J") {
+                if val.eq_ignore_ascii_case("none") {
+                    jump_host = None;
+                } else if is_valid_ssh_jump(val) {
+                    jump_host = Some(val.to_string());
+                }
+                i += 1;
+                continue;
+            }
+            if arg == "-l" {
+                if let Some(val) = argv.get(i + 1) {
+                    if is_valid_ssh_user(val) {
+                        user_flag = Some(val.clone());
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(val) = arg.strip_prefix("-l") {
+                if is_valid_ssh_user(val) {
+                    user_flag = Some(val.to_string());
+                }
+                i += 1;
+                continue;
+            }
+            if arg == "-o" || arg.starts_with("-o") {
+                let opt_val = if arg == "-o" {
+                    let v = argv.get(i + 1).map(String::as_str);
+                    i += 2;
+                    v
+                } else {
+                    let v = Some(&arg[2..]);
+                    i += 1;
+                    v
+                };
+                if let Some(opt_str) = opt_val {
+                    if let Some((k, v)) = parse_ssh_option(opt_str) {
+                        if k.eq_ignore_ascii_case("proxyjump") {
+                            if v.eq_ignore_ascii_case("none") {
+                                jump_host = None;
+                            } else if is_valid_ssh_jump(v) {
+                                jump_host = Some(v.to_string());
+                            }
+                        } else if k.eq_ignore_ascii_case("user") && is_valid_ssh_user(v) {
+                            user_flag = Some(v.to_string());
+                        }
+                    }
+                }
+                continue;
+            }
             if VAL_FLAGS.contains(&arg.as_str()) {
                 i += 2;
             } else {
@@ -667,18 +914,75 @@ pub fn extract_ssh_target(argv: &[String]) -> Option<String> {
         .split('/')
         .next()
         .unwrap_or(&raw);
-    let host_part = cleaned.rsplit('@').next().unwrap_or(cleaned);
+    let (target_user, host_part) = match cleaned.rsplit_once('@') {
+        Some((u, h)) => (
+            if is_valid_ssh_user(u) {
+                Some(u.to_string())
+            } else {
+                None
+            },
+            h,
+        ),
+        None => (None, cleaned),
+    };
     let host = host_part.split(':').next().unwrap_or(host_part);
     if is_ignored_host(host) {
         None
     } else {
-        Some(host.to_string())
+        Some(ActiveSshSession {
+            host: host.to_string(),
+            user: target_user.or(user_flag),
+            jump_host,
+        })
     }
 }
 
+/// Extracts the destination host alias from an `ssh` / `ssh.exe` client command-line argv.
+pub fn extract_ssh_target(argv: &[String]) -> Option<String> {
+    extract_ssh_session(argv).map(|s| s.host)
+}
+
+/// Matches a running SSH session against configured `~/.ssh/config` host blocks.
+/// Prevents `ssh -J <jump> user@<ip>` from being detached into a broken direct-IP probe
+/// when a matching `Host <alias>` (`HostName <ip>`, `ProxyJump <jump>`) already exists.
+pub fn resolve_active_session_alias(
+    session: &ActiveSshSession,
+    configs: &[SshHostConfig],
+) -> Option<String> {
+    if let Some(cfg) = configs.iter().find(|c| {
+        c.alias == session.host
+            && (session.jump_host.is_none()
+                || jump_matches(session.jump_host.as_deref(), c.proxy_jump.as_deref(), configs))
+    }) {
+        return Some(cfg.alias.clone());
+    }
+
+    let mut fallback: Option<&SshHostConfig> = None;
+    for cfg in configs {
+        let Some(ref hn) = cfg.hostname else {
+            continue;
+        };
+        if !hn.eq_ignore_ascii_case(&session.host) {
+            continue;
+        }
+        if !jump_matches(session.jump_host.as_deref(), cfg.proxy_jump.as_deref(), configs) {
+            continue;
+        }
+        if let Some(ref su) = session.user {
+            if cfg.user.as_deref() == Some(su.as_str()) {
+                return Some(cfg.alias.clone());
+            }
+        }
+        if fallback.is_none() {
+            fallback = Some(cfg);
+        }
+    }
+    fallback.map(|c| c.alias.clone())
+}
+
 #[cfg(unix)]
-pub fn scan_active_ssh_sessions() -> HashMap<String, u32> {
-    let mut counts: HashMap<String, u32> = HashMap::new();
+pub fn scan_active_ssh_sessions_detailed() -> HashMap<ActiveSshSession, u32> {
+    let mut counts: HashMap<ActiveSshSession, u32> = HashMap::new();
     let Ok(entries) = fs::read_dir("/proc") else {
         return counts;
     };
@@ -711,16 +1015,16 @@ pub fn scan_active_ssh_sessions() -> HashMap<String, u32> {
         {
             continue;
         }
-        if let Some(target) = extract_ssh_target(&argv) {
-            *counts.entry(target).or_insert(0) += 1;
+        if let Some(session) = extract_ssh_session(&argv) {
+            *counts.entry(session).or_insert(0) += 1;
         }
     }
     counts
 }
 
 #[cfg(windows)]
-pub fn scan_active_ssh_sessions() -> HashMap<String, u32> {
-    let mut counts: HashMap<String, u32> = HashMap::new();
+pub fn scan_active_ssh_sessions_detailed() -> HashMap<ActiveSshSession, u32> {
+    let mut counts: HashMap<ActiveSshSession, u32> = HashMap::new();
     for cmdline in crate::win_proc::scan_windows_ssh_cmdlines() {
         if cmdline.contains("META|$H|") || cmdline.contains("META2|$H|") {
             continue;
@@ -729,9 +1033,17 @@ pub fn scan_active_ssh_sessions() -> HashMap<String, u32> {
             .split_whitespace()
             .map(|s| s.trim_matches('"').to_string())
             .collect();
-        if let Some(target) = extract_ssh_target(&argv) {
-            *counts.entry(target).or_insert(0) += 1;
+        if let Some(session) = extract_ssh_session(&argv) {
+            *counts.entry(session).or_insert(0) += 1;
         }
+    }
+    counts
+}
+
+pub fn scan_active_ssh_sessions() -> HashMap<String, u32> {
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    for (session, n) in scan_active_ssh_sessions_detailed() {
+        *counts.entry(session.host).or_insert(0) += n;
     }
     counts
 }
@@ -758,13 +1070,26 @@ pub fn resolve_ssh_config_path(override_path: Option<&Path>) -> Option<PathBuf> 
 }
 
 pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Result<(), String> {
+    let mut prev_ticks = None;
+    let mut last_df = 0;
+    parse_remote_probe_output_with_state(out, snap, &mut prev_ticks, 0, &mut last_df)
+}
+
+fn parse_remote_probe_output_with_state(
+    out: &str,
+    snap: &mut RemoteNodeSnapshot,
+    prev_cpu_ticks: &mut Option<(u64, u64)>,
+    now_ms: u64,
+    last_df_at_ms: &mut u64,
+) -> Result<(), String> {
     let mut got_meta = false;
+    let mut saw_df_section = false;
+    let mut new_cpu_ticks: Option<(u64, u64)> = None;
     snap.gpus.clear();
     snap.slurm = None;
     snap.command_groups.clear();
     snap.processes.clear();
     snap.top_procs.clear();
-    snap.storage.clear();
 
     let mut gpu_pid_usage: HashMap<u32, GpuPidUsage> = HashMap::new();
     let mut raw_pmon: Vec<(u32, u32, String, u64)> = Vec::new();
@@ -814,6 +1139,20 @@ pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Re
                 snap.mem_available_kib = snap.mem_total_kib.saturating_sub(snap.mem_used_kib);
                 got_meta = true;
             }
+        } else if let Some(rest) = line.strip_prefix("CPUSTAT|") {
+            let parts: Vec<&str> = rest.split('|').collect();
+            if parts.len() >= 2 {
+                if let (Ok(act), Ok(tot)) = (
+                    parts[0].trim().parse::<u64>(),
+                    parts[1].trim().parse::<u64>(),
+                ) {
+                    new_cpu_ticks = Some((act, tot));
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("CPUMODEL|") {
+            snap.cpu_model = clean_cpu_model(rest);
+        } else if line == "DF_BEGIN" {
+            saw_df_section = true;
         } else if let Some(rest) = line.strip_prefix("GPU|") {
             let cols: Vec<&str> = rest.split(',').map(|s| s.trim()).collect();
             if cols.len() >= 10 {
@@ -1075,7 +1414,23 @@ pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Re
         return Err("unexpected probe output".to_string());
     }
 
-    snap.storage = finalize_storage_mounts(raw_storage);
+    if let Some((act, tot)) = new_cpu_ticks {
+        if let Some((p_act, p_tot)) = *prev_cpu_ticks {
+            if tot > p_tot {
+                let dt = (tot - p_tot) as f64;
+                let da = act.saturating_sub(p_act) as f64;
+                snap.cpu_pct = ((da / dt) * 100.0).clamp(0.0, 100.0);
+            }
+        }
+        *prev_cpu_ticks = Some((act, tot));
+    }
+
+    if saw_df_section || !raw_storage.is_empty() {
+        snap.storage = finalize_storage_mounts(raw_storage);
+        if now_ms > 0 {
+            *last_df_at_ms = now_ms;
+        }
+    }
 
     // Merge GPU PMON usage into processes and GPU cards
     let mut pid_meta: HashMap<u32, (String, String)> = HashMap::with_capacity(raw_procs.len());
@@ -1195,13 +1550,224 @@ pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Re
     Ok(())
 }
 
-pub fn probe_ssh_host(
+struct PersistentSshSession {
+    child: Child,
+    stdin: ChildStdin,
+    stdout_rx: Receiver<Option<String>>,
+    stderr_last: Arc<Mutex<String>>,
+    last_used: Instant,
+}
+
+impl PersistentSshSession {
+    fn spawn(
+        alias: &str,
+        ssh_config: Option<&Path>,
+        existing: &RemoteNodeSnapshot,
+    ) -> Result<Self, String> {
+        let target_token = if existing.jump_host.is_some() {
+            existing.target.as_str()
+        } else {
+            alias
+        };
+        let mut cmd = Command::new("ssh");
+        hide_console(&mut cmd);
+        cmd.args([
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=2",
+            "-o",
+            "ConnectionAttempts=1",
+            "-o",
+            "ServerAliveInterval=5",
+            "-o",
+            "ServerAliveCountMax=2",
+            "-o",
+            "Compression=yes",
+            "-o",
+            "LogLevel=ERROR",
+        ]);
+        if let Some(cfg) = ssh_config {
+            cmd.arg("-F").arg(cfg);
+        }
+        if let Some(ref jump) = existing.jump_host {
+            cmd.arg("-J").arg(jump);
+        }
+        if (existing.jump_host.is_some()
+            || (existing.source == "active" && existing.alias == existing.target))
+            && !target_token.contains('@')
+        {
+            if let Some(ref user) = existing.user {
+                if is_valid_ssh_user(user) {
+                    cmd.arg("-l").arg(user);
+                }
+            }
+        }
+        cmd.arg("--").arg(target_token).arg(REMOTE_SESSION_SCRIPT);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "failed to open ssh stdin".to_string())?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "failed to open ssh stdout".to_string())?;
+        let stderr = child.stderr.take();
+
+        let (tx, rx) = mpsc::channel::<Option<String>>();
+        let _ = thread::Builder::new()
+            .name("ncue-ssh-out".into())
+            .stack_size(128 * 1024)
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                        Ok(_) => {
+                            let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
+                            if tx.send(Some(trimmed)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = tx.send(None);
+                            break;
+                        }
+                    }
+                }
+            });
+
+        let stderr_last = Arc::new(Mutex::new(String::new()));
+        let err_slot = Arc::clone(&stderr_last);
+        if let Some(mut err_pipe) = stderr {
+            let _ = thread::Builder::new()
+                .name("ncue-ssh-err".into())
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    let mut buf = Vec::new();
+                    let _ = err_pipe.read_to_end(&mut buf);
+                    let txt = String::from_utf8_lossy(&buf).trim().to_string();
+                    if !txt.is_empty() {
+                        *err_slot.lock().unwrap() = txt.chars().take(160).collect();
+                    }
+                });
+        }
+
+        Ok(Self {
+            child,
+            stdin,
+            stdout_rx: rx,
+            stderr_last,
+            last_used: Instant::now(),
+        })
+    }
+
+    fn request(&mut self, mode: ProbeMode, want_df: bool, timeout: Duration) -> Result<String, String> {
+        let m = match mode {
+            ProbeMode::Full => "F",
+            ProbeMode::Summary => "S",
+        };
+        let d = if want_df { "1" } else { "0" };
+        let req = format!("{m} {d}\n");
+        self.stdin
+            .write_all(req.as_bytes())
+            .and_then(|()| self.stdin.flush())
+            .map_err(|e| format!("ssh write failed: {e}"))?;
+
+        let deadline = Instant::now() + timeout;
+        let mut out = String::with_capacity(4096);
+        loop {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return Err("probe timed out after 6s".to_string());
+            };
+            match self.stdout_rx.recv_timeout(rem) {
+                Ok(Some(line)) => {
+                    if line == "END_PROBE" {
+                        self.last_used = Instant::now();
+                        return Ok(out);
+                    }
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+                Ok(None) => {
+                    let _ = self.child.try_wait();
+                    // Give stderr reader a brief moment to capture SSH auth/connect reason
+                    thread::sleep(Duration::from_millis(15));
+                    let err = self.stderr_last.lock().unwrap().clone();
+                    return Err(if err.is_empty() {
+                        "ssh session closed".to_string()
+                    } else {
+                        err
+                    });
+                }
+                Err(_) => {
+                    return Err("probe timed out after 6s".to_string());
+                }
+            }
+        }
+    }
+
+    fn close(mut self) {
+        let _ = self.stdin.write_all(b"Q\n");
+        let _ = self.stdin.flush();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn evict_stale_sessions(pool: &mut HashMap<String, PersistentSshSession>) {
+    let now = Instant::now();
+    let expired: Vec<String> = pool
+        .iter()
+        .filter(|(_, s)| now.duration_since(s.last_used) > SSH_SESSION_IDLE_TTL)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in expired {
+        if let Some(sess) = pool.remove(&k) {
+            sess.close();
+        }
+    }
+}
+
+fn return_session(pool: &Arc<Mutex<HashMap<String, PersistentSshSession>>>, alias: String, sess: PersistentSshSession) {
+    let mut guard = pool.lock().unwrap();
+    evict_stale_sessions(&mut guard);
+    if !guard.contains_key(&alias) && guard.len() >= MAX_POOLED_SSH_SESSIONS {
+        if let Some(oldest) = guard
+            .iter()
+            .min_by_key(|(_, s)| s.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            if let Some(evicted) = guard.remove(&oldest) {
+                evicted.close();
+            }
+        }
+    }
+    if let Some(old) = guard.insert(alias, sess) {
+        old.close();
+    }
+}
+
+fn probe_ssh_host_pooled(
     alias: &str,
     ssh_config: Option<&Path>,
     existing: &RemoteNodeSnapshot,
+    mode: ProbeMode,
+    pool: &Arc<Mutex<HashMap<String, PersistentSshSession>>>,
+    probe_state: &Arc<Mutex<HashMap<String, HostProbeState>>>,
 ) -> RemoteNodeSnapshot {
     let mut snap = existing.clone();
-    let started = Instant::now();
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1216,7 +1782,7 @@ pub fn probe_ssh_host(
         || existing
             .jump_host
             .as_deref()
-            .is_some_and(|j| !is_valid_ssh_host(j))
+            .is_some_and(|j| !is_valid_ssh_jump(j))
     {
         snap.updated_ms = now_ms;
         snap.status = "offline".to_string();
@@ -1224,122 +1790,97 @@ pub fn probe_ssh_host(
         return snap;
     }
 
-    let mut cmd = Command::new("ssh");
-    hide_console(&mut cmd);
-    cmd.args([
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=2",
-        "-o",
-        "ConnectionAttempts=1",
-        "-o",
-        "ServerAliveInterval=2",
-        "-o",
-        "ServerAliveCountMax=2",
-        "-o",
-        "LogLevel=ERROR",
-    ]);
-    if let Some(cfg) = ssh_config {
-        cmd.arg("-F").arg(cfg);
-    }
-    if let Some(ref jump) = existing.jump_host {
-        cmd.arg("-J").arg(jump);
-    }
-    cmd.arg("--").arg(target_token).arg(REMOTE_PROBE_SCRIPT);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    let mut st = probe_state
+        .lock()
+        .unwrap()
+        .get(alias)
+        .copied()
+        .unwrap_or_default();
+    let want_df = snap.storage.is_empty()
+        || snap.status != "online"
+        || st.last_df_at_ms == 0
+        || now_ms.saturating_sub(st.last_df_at_ms) >= REMOTE_DF_REFRESH_MS;
 
-    match cmd.spawn() {
-        Ok(mut child) => {
-            let mut out_pipe = child.stdout.take();
-            let mut err_pipe = child.stderr.take();
-            let out_h = thread::Builder::new()
-                .name("ncue-ssh-out".into())
-                .stack_size(128 * 1024)
-                .spawn(move || {
-                    let mut buf = Vec::new();
-                    if let Some(ref mut p) = out_pipe {
-                        let _ = p.read_to_end(&mut buf);
-                    }
-                    buf
-                })
-                .ok();
-            let err_h = thread::Builder::new()
-                .name("ncue-ssh-err".into())
-                .stack_size(128 * 1024)
-                .spawn(move || {
-                    let mut buf = Vec::new();
-                    if let Some(ref mut p) = err_pipe {
-                        let _ = p.read_to_end(&mut buf);
-                    }
-                    buf
-                })
-                .ok();
+    let cached_sess = {
+        let mut guard = pool.lock().unwrap();
+        evict_stale_sessions(&mut guard);
+        guard.remove(alias)
+    };
 
-            let deadline = Instant::now() + Duration::from_secs(6);
-            let mut timed_out = false;
-            let status = loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => break Some(st),
-                    Ok(None) => {
-                        if Instant::now() >= deadline {
-                            timed_out = true;
-                            let _ = child.kill();
-                            let _ = child.wait();
-                            break None;
-                        }
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                    Err(_) => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break None;
-                    }
-                }
-            };
-            let stdout_bytes = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
-            let stderr_bytes = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let timeout = Duration::from_secs(6);
+    let started = Instant::now();
 
-            snap.latency_ms = started.elapsed().as_millis() as u64;
-            snap.updated_ms = now_ms;
-            if timed_out {
-                snap.status = "offline".to_string();
-                snap.error = Some("probe timed out after 6s".to_string());
-            } else if let Some(st) = status {
-                if st.success() {
-                    let stdout = String::from_utf8_lossy(&stdout_bytes);
-                    match parse_remote_probe_output(&stdout, &mut snap) {
-                        Ok(()) => {
-                            snap.status = "online".to_string();
-                            snap.error = None;
-                        }
+    let outcome: Result<(String, PersistentSshSession), String> = match cached_sess {
+        Some(mut sess) => match sess.request(mode, want_df, timeout) {
+            Ok(out) => Ok((out, sess)),
+            Err(_) => {
+                // Cached session dropped or timed out; reconnect once cleanly
+                sess.close();
+                PersistentSshSession::spawn(alias, ssh_config, existing).and_then(|mut fresh| {
+                    match fresh.request(mode, true, timeout) {
+                        Ok(out) => Ok((out, fresh)),
                         Err(e) => {
-                            snap.status = "offline".to_string();
-                            snap.error = Some(e);
+                            fresh.close();
+                            Err(e)
                         }
                     }
-                } else {
-                    snap.status = "offline".to_string();
-                    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-                    snap.error = Some(if stderr.is_empty() {
-                        format!("ssh exited {st}")
-                    } else {
-                        stderr.chars().take(120).collect()
-                    });
+                })
+            }
+        },
+        None => PersistentSshSession::spawn(alias, ssh_config, existing).and_then(|mut fresh| {
+            match fresh.request(mode, want_df, timeout) {
+                Ok(out) => Ok((out, fresh)),
+                Err(e) => {
+                    fresh.close();
+                    Err(e)
                 }
-            } else {
-                snap.status = "offline".to_string();
-                snap.error = Some("ssh wait failed".to_string());
+            }
+        }),
+    };
+
+    snap.latency_ms = started.elapsed().as_millis() as u64;
+    snap.updated_ms = now_ms;
+
+    match outcome {
+        Ok((stdout, sess)) => {
+            match parse_remote_probe_output_with_state(
+                &stdout,
+                &mut snap,
+                &mut st.prev_cpu_ticks,
+                now_ms,
+                &mut st.last_df_at_ms,
+            ) {
+                Ok(()) => {
+                    snap.status = "online".to_string();
+                    snap.error = None;
+                    probe_state.lock().unwrap().insert(alias.to_string(), st);
+                    return_session(pool, alias.to_string(), sess);
+                }
+                Err(e) => {
+                    snap.status = "offline".to_string();
+                    snap.error = Some(e);
+                    sess.close();
+                }
             }
         }
         Err(e) => {
-            snap.latency_ms = started.elapsed().as_millis() as u64;
-            snap.updated_ms = now_ms;
             snap.status = "offline".to_string();
-            snap.error = Some(e.to_string());
+            snap.error = Some(e);
         }
+    }
+    snap
+}
+
+pub fn probe_ssh_host(
+    alias: &str,
+    ssh_config: Option<&Path>,
+    existing: &RemoteNodeSnapshot,
+) -> RemoteNodeSnapshot {
+    let pool = Arc::new(Mutex::new(HashMap::new()));
+    let state = Arc::new(Mutex::new(HashMap::new()));
+    let snap = probe_ssh_host_pooled(alias, ssh_config, existing, ProbeMode::Full, &pool, &state);
+    for (_, sess) in pool.lock().unwrap().drain() {
+        sess.close();
     }
     snap
 }
@@ -1349,6 +1890,18 @@ pub struct SshManager {
     extra_nodes: Vec<String>,
     nodes: Arc<Mutex<BTreeMap<String, RemoteNodeSnapshot>>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
+    pool: Arc<Mutex<HashMap<String, PersistentSshSession>>>,
+    probe_state: Arc<Mutex<HashMap<String, HostProbeState>>>,
+}
+
+impl Drop for SshManager {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.pool.lock() {
+            for (_, sess) in guard.drain() {
+                sess.close();
+            }
+        }
+    }
 }
 
 impl SshManager {
@@ -1359,13 +1912,15 @@ impl SshManager {
             extra_nodes,
             nodes: Arc::new(Mutex::new(BTreeMap::new())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            pool: Arc::new(Mutex::new(HashMap::new())),
+            probe_state: Arc::new(Mutex::new(HashMap::new())),
         };
         mgr.refresh_discovery();
         mgr
     }
 
     pub fn refresh_discovery(&self) {
-        let active = scan_active_ssh_sessions();
+        let active_detailed = scan_active_ssh_sessions_detailed();
         let mut discovered: Vec<SshHostConfig> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
@@ -1376,6 +1931,7 @@ impl SshManager {
                     hostname: None,
                     user: None,
                     port: None,
+                    proxy_jump: None,
                     source: "cli".to_string(),
                 });
             }
@@ -1391,21 +1947,34 @@ impl SshManager {
             }
         }
 
-        for host in active.keys() {
-            if seen.insert(host.clone()) {
-                discovered.push(SshHostConfig {
-                    alias: host.clone(),
-                    hostname: None,
-                    user: None,
-                    port: None,
-                    source: "active".to_string(),
-                });
+        let mut active_counts: HashMap<String, u32> = HashMap::new();
+        let mut active_jump_nodes: HashMap<String, ActiveSshSession> = HashMap::new();
+
+        for (sess, count) in active_detailed {
+            if let Some(matched_alias) = resolve_active_session_alias(&sess, &discovered) {
+                *active_counts.entry(matched_alias).or_insert(0) += count;
+            } else if let Some(ref jump) = sess.jump_host {
+                let alias = format!("{jump}/{}", sess.host);
+                *active_counts.entry(alias.clone()).or_insert(0) += count;
+                active_jump_nodes.entry(alias).or_insert(sess);
+            } else {
+                *active_counts.entry(sess.host.clone()).or_insert(0) += count;
+                if seen.insert(sess.host.clone()) {
+                    discovered.push(SshHostConfig {
+                        alias: sess.host.clone(),
+                        hostname: None,
+                        user: sess.user.clone(),
+                        port: None,
+                        proxy_jump: None,
+                        source: "active".to_string(),
+                    });
+                }
             }
         }
 
         let mut map = self.nodes.lock().unwrap();
         for cfg in discovered {
-            let sess = active.get(&cfg.alias).copied().unwrap_or(0);
+            let sess = active_counts.get(&cfg.alias).copied().unwrap_or(0);
             map.entry(cfg.alias.clone())
                 .and_modify(|n| {
                     n.active_sessions = sess;
@@ -1415,8 +1984,29 @@ impl SshManager {
                 })
                 .or_insert_with(|| RemoteNodeSnapshot::new_idle(&cfg, sess));
         }
+        for (alias, sess_info) in active_jump_nodes {
+            let sess = active_counts.get(&alias).copied().unwrap_or(0);
+            let jump = sess_info.jump_host.as_deref().unwrap_or("");
+            map.entry(alias)
+                .and_modify(|n| {
+                    n.active_sessions = sess;
+                    if n.user.is_none() {
+                        n.user = sess_info.user.clone();
+                    }
+                    if sess > 0 && n.source == "slurm" {
+                        n.source = "active".to_string();
+                    }
+                })
+                .or_insert_with(|| {
+                    let mut snap = RemoteNodeSnapshot::new_jump(jump, &sess_info.host);
+                    snap.user = sess_info.user.clone();
+                    snap.source = "active".to_string();
+                    snap.active_sessions = sess;
+                    snap
+                });
+        }
         for (alias, node) in map.iter_mut() {
-            node.active_sessions = active.get(alias).copied().unwrap_or(0);
+            node.active_sessions = active_counts.get(alias).copied().unwrap_or(0);
         }
     }
 
@@ -1450,6 +2040,7 @@ impl SshManager {
                     hostname: None,
                     user: None,
                     port: None,
+                    proxy_jump: None,
                     source: "cli".to_string(),
                 },
                 0,
@@ -1484,7 +2075,7 @@ impl SshManager {
     /// node map and returns its canonical alias.
     pub fn ensure_jump_node(&self, jump_host: &str, compute_node: &str) -> String {
         let alias = format!("{jump_host}/{compute_node}");
-        if !is_valid_ssh_host(jump_host) || !is_valid_ssh_host(compute_node) {
+        if !is_valid_ssh_jump(jump_host) || !is_valid_ssh_host(compute_node) {
             return alias;
         }
         let mut map = self.nodes.lock().unwrap();
@@ -1494,6 +2085,10 @@ impl SshManager {
     }
 
     pub fn probe_one_async(&self, alias: &str) {
+        self.probe_one_async_mode(alias, ProbeMode::Full);
+    }
+
+    fn probe_one_async_mode(&self, alias: &str, mode: ProbeMode) {
         if !is_valid_probe_target(alias) {
             return;
         }
@@ -1518,13 +2113,22 @@ impl SshManager {
 
         let nodes = Arc::clone(&self.nodes);
         let in_flight = Arc::clone(&self.in_flight);
+        let pool = Arc::clone(&self.pool);
+        let probe_state = Arc::clone(&self.probe_state);
         let ssh_config = self.ssh_config.clone();
 
         let _ = thread::Builder::new()
             .name("ncue-ssh".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                let updated = probe_ssh_host(&alias, ssh_config.as_deref(), &existing);
+                let updated = probe_ssh_host_pooled(
+                    &alias,
+                    ssh_config.as_deref(),
+                    &existing,
+                    mode,
+                    &pool,
+                    &probe_state,
+                );
                 {
                     let mut map = nodes.lock().unwrap();
                     if let Some(slot) = map.get_mut(&alias) {
@@ -1546,7 +2150,7 @@ impl SshManager {
                 .collect()
         };
         for alias in targets {
-            self.probe_one_async(&alias);
+            self.probe_one_async_mode(&alias, ProbeMode::Summary);
         }
     }
 
@@ -1560,6 +2164,8 @@ impl SshManager {
         };
         let nodes = Arc::clone(&self.nodes);
         let in_flight = Arc::clone(&self.in_flight);
+        let pool = Arc::clone(&self.pool);
+        let probe_state = Arc::clone(&self.probe_state);
         let ssh_config = self.ssh_config.clone();
 
         let _ = thread::Builder::new()
@@ -1577,6 +2183,8 @@ impl SshManager {
                 for bucket in chunks {
                     let nodes = Arc::clone(&nodes);
                     let in_flight = Arc::clone(&in_flight);
+                    let pool = Arc::clone(&pool);
+                    let probe_state = Arc::clone(&probe_state);
                     let ssh_config = ssh_config.clone();
                     if let Ok(h) = thread::Builder::new()
                         .name("ncue-ssh-w".into())
@@ -1597,8 +2205,14 @@ impl SshManager {
                                     }
                                     entry.clone()
                                 };
-                                let updated =
-                                    probe_ssh_host(&alias, ssh_config.as_deref(), &existing);
+                                let updated = probe_ssh_host_pooled(
+                                    &alias,
+                                    ssh_config.as_deref(),
+                                    &existing,
+                                    ProbeMode::Summary,
+                                    &pool,
+                                    &probe_state,
+                                );
                                 {
                                     let mut map = nodes.lock().unwrap();
                                     if let Some(slot) = map.get_mut(&alias) {
@@ -1624,13 +2238,20 @@ impl SshManager {
         let targets: Vec<String> = {
             let map = self.nodes.lock().unwrap();
             map.values()
-                .filter(|n| n.jump_host.is_none() && (all || n.active_sessions > 0 || n.source == "cli"))
+                .filter(|n| {
+                    n.active_sessions > 0 || n.source == "cli" || (all && n.jump_host.is_none())
+                })
                 .map(|n| n.alias.clone())
                 .collect()
         };
         if targets.is_empty() {
             return;
         }
+        let mode = if all {
+            ProbeMode::Summary
+        } else {
+            ProbeMode::Full
+        };
         let workers = targets.len().min(8);
         let mut buckets: Vec<Vec<String>> = vec![Vec::new(); workers];
         for (i, t) in targets.into_iter().enumerate() {
@@ -1640,6 +2261,8 @@ impl SshManager {
         for bucket in buckets {
             let nodes = Arc::clone(&self.nodes);
             let in_flight = Arc::clone(&self.in_flight);
+            let pool = Arc::clone(&self.pool);
+            let probe_state = Arc::clone(&self.probe_state);
             let ssh_config = self.ssh_config.clone();
             if let Ok(h) = thread::Builder::new()
                 .name("ncue-ssh-blk".into())
@@ -1655,7 +2278,14 @@ impl SshManager {
                             }
                             v.clone()
                         };
-                        let updated = probe_ssh_host(&alias, ssh_config.as_deref(), &existing);
+                        let updated = probe_ssh_host_pooled(
+                            &alias,
+                            ssh_config.as_deref(),
+                            &existing,
+                            mode,
+                            &pool,
+                            &probe_state,
+                        );
                         {
                             let mut map = nodes.lock().unwrap();
                             if let Some(slot) = map.get_mut(&alias) {
@@ -1799,6 +2429,7 @@ Host devbox
             hostname: None,
             user: None,
             port: None,
+            proxy_jump: None,
             source: "config".into(),
         };
         let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 1);
@@ -1832,6 +2463,7 @@ PROC2|100|1|alice|Ss|1|0.1|12000|bash|/home/alice|bash
             hostname: None,
             user: None,
             port: None,
+            proxy_jump: None,
             source: "config".into(),
         };
         let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 1);
@@ -1878,6 +2510,7 @@ PROC2|100|1|root|Ss|1|0.1|12000|sshd|/root|/usr/sbin/sshd
             hostname: None,
             user: None,
             port: None,
+            proxy_jump: None,
             source: "config".into(),
         };
         let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 0);
@@ -1905,6 +2538,7 @@ PROC2|4242|100|alice|Sl|12|5.2|512000|Web Content|/home/alice/my dir|/usr/lib/fi
             hostname: None,
             user: None,
             port: None,
+            proxy_jump: None,
             source: "config".into(),
         };
         let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 1);
@@ -1929,6 +2563,7 @@ SLURM_JOB|102|bob|compute|PENDING|0:00|1:00:00|8|16G|N/A||Resources|job_b|/home/
             hostname: None,
             user: None,
             port: None,
+            proxy_jump: None,
             source: "config".into(),
         };
         let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 0);
@@ -1959,6 +2594,7 @@ SLURM_NODE|inval-node|gpu|INVAL|0|16|0.0|0|64000|64000|0|2|gpu:2
             hostname: None,
             user: None,
             port: None,
+            proxy_jump: None,
             source: "config".into(),
         };
         let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 1);
@@ -1993,5 +2629,60 @@ SLURM_NODE|inval-node|gpu|INVAL|0|16|0.0|0|64000|64000|0|2|gpu:2
         let json = j.finish();
         assert!(json.contains("\"storage\":[{"), "json: {json}");
         assert!(json.contains("\"mount\":\"/mnt/team share\""), "json: {json}");
+    }
+
+    #[test]
+    fn cpustat_delta_and_cached_cpu_model_and_df_preserve_across_warm_ticks() {
+        let cfg = SshHostConfig {
+            alias: "warm-node".into(),
+            hostname: None,
+            user: None,
+            port: None,
+            proxy_jump: None,
+            source: "config".into(),
+        };
+        let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 1);
+        let mut prev_ticks = None;
+        let mut last_df = 0;
+
+        // Tick 1 (cold): carries CPUMODEL, CPUSTAT baseline, and DF_BEGIN + DF
+        let tick1 = concat!(
+            "META2|warm-01|6.8.0|1000|0.20|0.20|0.20|5.0|4000000|64000000|60000000|1000000|0|0|16\n",
+            "CPUSTAT|1000|10000\n",
+            "CPUMODEL|AMD EPYC 7352 24-Core Processor\n",
+            "DF_BEGIN\n",
+            "DF\x1f/dev/nvme0n1p1\x1fext4\x1f500000000\x1f100000000\x1f400000000\x1f/\n",
+        );
+        parse_remote_probe_output_with_state(tick1, &mut snap, &mut prev_ticks, 10_000, &mut last_df)
+            .expect("tick1");
+        assert_eq!(snap.cpu_pct, 5.0);
+        assert_eq!(snap.cpu_model, "AMD EPYC 7352 24-Core");
+        assert_eq!(snap.storage.len(), 1);
+        assert_eq!(last_df, 10_000);
+        assert_eq!(prev_ticks, Some((1000, 10000)));
+
+        // Tick 2 (warm, WANT_DF=0, no CPUMODEL): CPUSTAT delta computes exact 37.5%, preserves model & df
+        let tick2 = concat!(
+            "META2|warm-01|6.8.0|1003|0.50|0.30|0.20|0.0|4100000|64000000|59900000|1000000|0|0|16\n",
+            "CPUSTAT|1300|10800\n",
+        );
+        parse_remote_probe_output_with_state(tick2, &mut snap, &mut prev_ticks, 13_000, &mut last_df)
+            .expect("tick2");
+        assert!((snap.cpu_pct - 37.5).abs() < 1e-6);
+        assert_eq!(snap.cpu_model, "AMD EPYC 7352 24-Core");
+        assert_eq!(snap.storage.len(), 1);
+        assert_eq!(last_df, 10_000);
+
+        // Tick 3 (DF refresh with empty mounts): DF_BEGIN clears stale mounts cleanly
+        let tick3 = concat!(
+            "META2|warm-01|6.8.0|1033|0.10|0.10|0.10|0.0|4100000|64000000|59900000|1000000|0|0|16\n",
+            "CPUSTAT|1400|11800\n",
+            "DF_BEGIN\n",
+        );
+        parse_remote_probe_output_with_state(tick3, &mut snap, &mut prev_ticks, 45_000, &mut last_df)
+            .expect("tick3");
+        assert!((snap.cpu_pct - 10.0).abs() < 1e-6);
+        assert!(snap.storage.is_empty());
+        assert_eq!(last_df, 45_000);
     }
 }

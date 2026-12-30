@@ -500,6 +500,36 @@ pub mod common {
     }
 
     #[derive(Clone, Debug)]
+    pub struct NodeSpecBar {
+        pub tag: String,
+        pub spec: String,
+        pub value: String,
+        pub pct: f64,
+        pub secondary_pct: f64,
+        pub color: u32,
+        pub secondary_color: u32,
+        pub tag_color: u32,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct NodeGpuChip {
+        pub label: String,
+        pub vram_pct: f64,
+        pub bar_color: u32,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct NodeSpecCard {
+        pub header: String,
+        pub badge: String,
+        pub badge_color: u32,
+        pub meta: String,
+        pub bars: Vec<NodeSpecBar>,
+        pub gpu_chips: Vec<NodeGpuChip>,
+        pub footer: Vec<(String, u32)>,
+    }
+
+    #[derive(Clone, Debug)]
     pub struct HoverZone {
         pub id: u64,
         pub x: i32,
@@ -510,6 +540,7 @@ pub mod common {
         pub stats: String,
         pub cwd: String,
         pub cmdline: String,
+        pub card: Option<NodeSpecCard>,
     }
 
     impl HoverZone {
@@ -578,6 +609,8 @@ pub mod common {
         pub gpus: &'a [GpuInfo],
         pub nodes: &'a [RemoteNodeSnapshot],
         pub remote_meta: Option<&'a RemoteNodeSnapshot>,
+        pub host_local: &'a LocalSnapshot,
+        pub host_local_gpus: &'a [GpuInfo],
     }
 
     pub struct UiState {
@@ -1341,6 +1374,8 @@ pub mod common {
                         gpus: &rn.gpus,
                         nodes: &snap.nodes,
                         remote_meta: Some(rn),
+                        host_local: &snap.local,
+                        host_local_gpus: &snap.gpus,
                     };
                     render_host_dashboard(c, &host, ui);
                 } else {
@@ -1349,6 +1384,8 @@ pub mod common {
                         gpus: &snap.gpus,
                         nodes: &snap.nodes,
                         remote_meta: None,
+                        host_local: &snap.local,
+                        host_local_gpus: &snap.gpus,
                     };
                     render_host_dashboard(c, &host, ui);
                 }
@@ -1619,7 +1656,17 @@ pub mod common {
             remote_offline,
             ui,
         );
-        render_footer_strip(c, pad, h - footer_h - pad, w - pad * 2, footer_h, host.nodes, ui);
+        render_footer_strip(
+            c,
+            pad,
+            h - footer_h - pad,
+            w - pad * 2,
+            footer_h,
+            host.host_local,
+            host.host_local_gpus,
+            host.nodes,
+            ui,
+        );
     }
 
     fn render_kpi_row<D: DrawSurface>(
@@ -2117,6 +2164,7 @@ pub mod common {
                 ),
                 cwd: g.sample_cwd.clone(),
                 cmdline: g.sample_cmd.clone(),
+                card: None,
             });
             ry += row_h;
         }
@@ -2130,12 +2178,463 @@ pub mod common {
         );
     }
 
+    fn summarize_gpu_models(gpus: &[GpuInfo]) -> String {
+        let mut counts: Vec<(String, u32, u64)> = Vec::new();
+        for g in gpus {
+            let clean = g
+                .name
+                .split_once(':')
+                .map(|(_, rest)| rest.trim())
+                .unwrap_or(g.name.trim())
+                .replace("NVIDIA GeForce ", "RTX/GTX ")
+                .replace("RTX/GTX RTX ", "RTX ")
+                .replace("RTX/GTX GTX ", "GTX ")
+                .replace("NVIDIA ", "");
+            if let Some(entry) = counts
+                .iter_mut()
+                .find(|(n, _, tot)| n == &clean && *tot == g.mem_total_mib)
+            {
+                entry.1 += 1;
+            } else {
+                counts.push((clean, 1, g.mem_total_mib));
+            }
+        }
+        counts
+            .into_iter()
+            .map(|(name, cnt, mem_mib)| {
+                let per = if mem_mib > 0 {
+                    format!(" ({})", fmt_mib(mem_mib))
+                } else {
+                    String::new()
+                };
+                if cnt > 1 {
+                    format!("{cnt}x {name}{per}")
+                } else {
+                    format!("{name}{per}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn format_storage_summary(mounts: &[StorageMount]) -> Option<String> {
+        if mounts.is_empty() {
+            return None;
+        }
+        let parts: Vec<String> = mounts
+            .iter()
+            .take(3)
+            .map(|m| {
+                format!(
+                    "{} {:.0}% ({}/{})",
+                    m.mount,
+                    m.used_pct,
+                    fmt_kib(m.used_kib),
+                    fmt_kib(m.total_kib)
+                )
+            })
+            .collect();
+        let extra = if mounts.len() > 3 {
+            format!(" +{}", mounts.len() - 3)
+        } else {
+            String::new()
+        };
+        Some(format!("DISK  {}{}", parts.join("  |  "), extra))
+    }
+
+    fn append_gpu_spec_sections(
+        gpus: &[GpuInfo],
+        bars: &mut Vec<NodeSpecBar>,
+        gpu_chips: &mut Vec<NodeGpuChip>,
+        footer: &mut Vec<(String, u32)>,
+    ) {
+        if gpus.is_empty() {
+            footer.push(("GPU   None (CPU-only host)".to_string(), MUTED));
+            return;
+        }
+        if gpus.len() <= 4 {
+            for g in gpus {
+                let vram_pct = if g.mem_total_mib > 0 {
+                    (g.mem_used_mib as f64 / g.mem_total_mib as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let bar_clr = if vram_pct >= 90.0 {
+                    HOT
+                } else if vram_pct >= 75.0 {
+                    WARN
+                } else {
+                    GPU
+                };
+                let pwr = if g.power_limit_w > 0.0 {
+                    format!(" {:.0}/{:.0}W", g.power_w, g.power_limit_w)
+                } else if g.power_w > 0.0 {
+                    format!(" {:.0}W", g.power_w)
+                } else {
+                    String::new()
+                };
+                let temp = if g.temp_c > 0 {
+                    format!(" {}C", g.temp_c)
+                } else {
+                    String::new()
+                };
+                let spec_cap = if g.mem_total_mib > 0 {
+                    format!(" ({})", fmt_mib(g.mem_total_mib))
+                } else {
+                    String::new()
+                };
+                bars.push(NodeSpecBar {
+                    tag: format!("GPU{}", g.index),
+                    spec: format!("{}{}", g.name, spec_cap),
+                    value: format!(
+                        "{}/{}  U:{}%{}{}",
+                        fmt_mib(g.mem_used_mib),
+                        fmt_mib(g.mem_total_mib),
+                        g.util_pct,
+                        temp,
+                        pwr
+                    ),
+                    pct: vram_pct,
+                    secondary_pct: 0.0,
+                    color: bar_clr,
+                    secondary_color: 0,
+                    tag_color: GPU_TEXT,
+                });
+            }
+        } else {
+            let total_used: u64 = gpus.iter().map(|g| g.mem_used_mib).sum();
+            let total_cap: u64 = gpus.iter().map(|g| g.mem_total_mib).sum();
+            let vram_pct = if total_cap > 0 {
+                (total_used as f64 / total_cap as f64) * 100.0
+            } else {
+                0.0
+            };
+            let avg_util = gpus.iter().map(|g| g.util_pct as u64).sum::<u64>() / gpus.len() as u64;
+            let max_temp = gpus.iter().map(|g| g.temp_c).max().unwrap_or(0);
+            let sum_pwr: f64 = gpus.iter().map(|g| g.power_w).sum();
+            let bar_clr = if vram_pct >= 90.0 {
+                HOT
+            } else if vram_pct >= 75.0 {
+                WARN
+            } else {
+                GPU
+            };
+            let models = summarize_gpu_models(gpus);
+            bars.push(NodeSpecBar {
+                tag: "GPUS".to_string(),
+                spec: format!("{models}  (total {})", fmt_mib(total_cap)),
+                value: format!(
+                    "{}/{} ({:.0}%)  avgU:{}%  max{}C  {:.0}W",
+                    fmt_mib(total_used),
+                    fmt_mib(total_cap),
+                    vram_pct,
+                    avg_util,
+                    max_temp,
+                    sum_pwr
+                ),
+                pct: vram_pct,
+                secondary_pct: 0.0,
+                color: bar_clr,
+                secondary_color: 0,
+                tag_color: GPU_TEXT,
+            });
+            for g in gpus.iter().take(8) {
+                let gpct = if g.mem_total_mib > 0 {
+                    (g.mem_used_mib as f64 / g.mem_total_mib as f64) * 100.0
+                } else {
+                    0.0
+                };
+                let c_clr = if gpct >= 90.0 {
+                    HOT
+                } else if gpct >= 75.0 {
+                    WARN
+                } else if g.util_pct > 0 || g.mem_used_mib > 0 {
+                    GPU
+                } else {
+                    MUTED
+                };
+                gpu_chips.push(NodeGpuChip {
+                    label: format!("#{} {:>2}% {}", g.index, g.util_pct, fmt_mib(g.mem_used_mib)),
+                    vram_pct: gpct,
+                    bar_color: c_clr,
+                });
+            }
+            if gpus.len() > 8 {
+                footer.push((format!("GPU   +{} more GPUs", gpus.len() - 8), GPU_TEXT));
+            }
+        }
+    }
+
+    pub fn build_local_node_card(local: &LocalSnapshot, gpus: &[GpuInfo]) -> NodeSpecCard {
+        let cores = local.cpu_cores_pct.len().max(1);
+        let cpu_spec = if local.cpu_model.is_empty() {
+            format!("{cores} cores")
+        } else {
+            format!("{} ({cores}c)", local.cpu_model)
+        };
+        let mem_pct = if local.mem.total_kib > 0 {
+            (local.mem.used_kib as f64 / local.mem.total_kib as f64) * 100.0
+        } else {
+            0.0
+        };
+        let cache_kib = local.mem.cached_kib.saturating_add(local.mem.buffers_kib);
+        let cache_pct = if local.mem.total_kib > 0 {
+            ((cache_kib as f64 / local.mem.total_kib as f64) * 100.0).min(100.0 - mem_pct)
+        } else {
+            0.0
+        };
+        let mut bars = vec![
+            NodeSpecBar {
+                tag: "CPU".to_string(),
+                spec: cpu_spec,
+                value: format!(
+                    "{:.1}%  load {:.2} {:.2}",
+                    local.cpu_total_pct, local.load_1, local.load_5
+                ),
+                pct: local.cpu_total_pct,
+                secondary_pct: 0.0,
+                color: pct_color(local.cpu_total_pct),
+                secondary_color: 0,
+                tag_color: ACCENT,
+            },
+            NodeSpecBar {
+                tag: "RAM".to_string(),
+                spec: format!(
+                    "{} total  |  avail {}  |  cache {}",
+                    fmt_kib(local.mem.total_kib),
+                    fmt_kib(local.mem.available_kib),
+                    fmt_kib(cache_kib)
+                ),
+                value: format!(
+                    "{}/{} ({:.0}%)",
+                    fmt_kib(local.mem.used_kib),
+                    fmt_kib(local.mem.total_kib),
+                    mem_pct
+                ),
+                pct: mem_pct,
+                secondary_pct: cache_pct.max(0.0),
+                color: if mem_pct >= 85.0 {
+                    HOT
+                } else if mem_pct >= 70.0 {
+                    WARN
+                } else {
+                    ACCENT
+                },
+                secondary_color: CACHED,
+                tag_color: OK_TEXT,
+            },
+        ];
+        if local.mem.swap_total_kib > 0 {
+            let sw_pct =
+                (local.mem.swap_used_kib as f64 / local.mem.swap_total_kib as f64) * 100.0;
+            bars.push(NodeSpecBar {
+                tag: "SWAP".to_string(),
+                spec: format!("{} total", fmt_kib(local.mem.swap_total_kib)),
+                value: format!(
+                    "{}/{} ({:.0}%)",
+                    fmt_kib(local.mem.swap_used_kib),
+                    fmt_kib(local.mem.swap_total_kib),
+                    sw_pct
+                ),
+                pct: sw_pct,
+                secondary_pct: 0.0,
+                color: if sw_pct >= 75.0 { WARN } else { MUTED },
+                secondary_color: 0,
+                tag_color: MUTED,
+            });
+        }
+        let mut gpu_chips = Vec::new();
+        let mut footer = Vec::new();
+        append_gpu_spec_sections(gpus, &mut bars, &mut gpu_chips, &mut footer);
+        if let Some(disk) = format_storage_summary(&local.storage) {
+            footer.push((disk, OK_TEXT));
+        }
+        NodeSpecCard {
+            header: format!("{}  [LOCAL]", local.hostname),
+            badge: format!("ONLINE  up {}", fmt_uptime(local.uptime_sec)),
+            badge_color: OK,
+            meta: format!(
+                "kernel {}  |  {} tasks ({} run)",
+                local.kernel, local.proc_total, local.proc_running
+            ),
+            bars,
+            gpu_chips,
+            footer,
+        }
+    }
+
+    pub fn build_remote_node_card(n: &RemoteNodeSnapshot) -> NodeSpecCard {
+        let host_part = if !n.hostname.is_empty() && n.hostname != n.alias {
+            format!("{} ({})", n.alias, n.hostname)
+        } else if n.target != n.alias {
+            format!("{} ({})", n.alias, n.target)
+        } else {
+            n.alias.clone()
+        };
+        let badge = if n.status == "online" {
+            let rtt = if n.latency_ms > 0 {
+                format!(" {}ms", n.latency_ms)
+            } else {
+                String::new()
+            };
+            format!("ONLINE{}  up {}", rtt, fmt_uptime(n.uptime_sec))
+        } else {
+            n.status.to_ascii_uppercase()
+        };
+
+        let mut meta_parts: Vec<String> = Vec::new();
+        if n.target != n.alias {
+            meta_parts.push(format!("addr {}", n.target));
+        }
+        if let Some(ref jump) = n.jump_host {
+            meta_parts.push(format!("via {jump}"));
+        }
+        if let Some(ref user) = n.user {
+            meta_parts.push(format!("user {user}"));
+        }
+        if !n.kernel.is_empty() {
+            meta_parts.push(format!("kernel {}", n.kernel));
+        }
+        if n.active_sessions > 0 {
+            meta_parts.push(format!("SSHx{}", n.active_sessions));
+        }
+        let meta = if meta_parts.is_empty() {
+            format!("source: {}", n.source)
+        } else {
+            meta_parts.join("  |  ")
+        };
+
+        let mut bars = Vec::new();
+        let mut gpu_chips = Vec::new();
+        let mut footer = Vec::new();
+
+        if n.status == "online" {
+            let cores = n.cpu_count.max(1);
+            let cpu_spec = if n.cpu_model.is_empty() {
+                format!("{cores} cores")
+            } else {
+                format!("{} ({cores}c)", n.cpu_model)
+            };
+            bars.push(NodeSpecBar {
+                tag: "CPU".to_string(),
+                spec: cpu_spec,
+                value: format!("{:.1}%  load {:.2} {:.2}", n.cpu_pct, n.load_1, n.load_5),
+                pct: n.cpu_pct,
+                secondary_pct: 0.0,
+                color: pct_color(n.cpu_pct),
+                secondary_color: 0,
+                tag_color: ACCENT,
+            });
+            if n.mem_total_kib > 0 {
+                let mem_pct = (n.mem_used_kib as f64 / n.mem_total_kib as f64) * 100.0;
+                let cache_pct = ((n.mem_cached_kib as f64 / n.mem_total_kib as f64) * 100.0)
+                    .min(100.0 - mem_pct);
+                let avail = if n.mem_available_kib > 0 {
+                    n.mem_available_kib
+                } else {
+                    n.mem_total_kib.saturating_sub(n.mem_used_kib)
+                };
+                bars.push(NodeSpecBar {
+                    tag: "RAM".to_string(),
+                    spec: format!(
+                        "{} total  |  avail {}  |  cache {}",
+                        fmt_kib(n.mem_total_kib),
+                        fmt_kib(avail),
+                        fmt_kib(n.mem_cached_kib)
+                    ),
+                    value: format!(
+                        "{}/{} ({:.0}%)",
+                        fmt_kib(n.mem_used_kib),
+                        fmt_kib(n.mem_total_kib),
+                        mem_pct
+                    ),
+                    pct: mem_pct,
+                    secondary_pct: cache_pct.max(0.0),
+                    color: if mem_pct >= 85.0 {
+                        HOT
+                    } else if mem_pct >= 70.0 {
+                        WARN
+                    } else {
+                        ACCENT
+                    },
+                    secondary_color: CACHED,
+                    tag_color: OK_TEXT,
+                });
+            }
+            if n.swap_total_kib > 0 {
+                let sw_pct = (n.swap_used_kib as f64 / n.swap_total_kib as f64) * 100.0;
+                bars.push(NodeSpecBar {
+                    tag: "SWAP".to_string(),
+                    spec: format!("{} total", fmt_kib(n.swap_total_kib)),
+                    value: format!(
+                        "{}/{} ({:.0}%)",
+                        fmt_kib(n.swap_used_kib),
+                        fmt_kib(n.swap_total_kib),
+                        sw_pct
+                    ),
+                    pct: sw_pct,
+                    secondary_pct: 0.0,
+                    color: if sw_pct >= 75.0 { WARN } else { MUTED },
+                    secondary_color: 0,
+                    tag_color: MUTED,
+                });
+            }
+            append_gpu_spec_sections(&n.gpus, &mut bars, &mut gpu_chips, &mut footer);
+            if let Some(ref sl) = n.slurm {
+                footer.push((
+                    format!(
+                        "SLURM {}N ({}R/{}PD)  |  CPU {}/{}  |  MEM {:.0}/{:.0}G  |  GPU {}/{}",
+                        sl.nodes.len(),
+                        sl.running_jobs,
+                        sl.pending_jobs,
+                        sl.alloc_cpus,
+                        sl.total_cpus,
+                        sl.alloc_mem_mib as f64 / 1024.0,
+                        sl.total_mem_mib as f64 / 1024.0,
+                        sl.used_gpus,
+                        sl.total_gpus
+                    ),
+                    ACCENT,
+                ));
+            }
+            if let Some(disk) = format_storage_summary(&n.storage) {
+                footer.push((disk, OK_TEXT));
+            }
+        } else {
+            if let Some(ref err) = n.error {
+                footer.push((format!("ERROR  {err}"), HOT_TEXT));
+            }
+            footer.push((
+                if n.status == "probing" {
+                    "Probing SSH host for live CPU, GPU, memory & disk specs...".to_string()
+                } else {
+                    "Not probed yet - click node to inspect live CPU, GPU, memory & disk specs"
+                        .to_string()
+                },
+                MUTED,
+            ));
+        }
+
+        NodeSpecCard {
+            header: host_part,
+            badge,
+            badge_color: status_color(&n.status),
+            meta,
+            bars,
+            gpu_chips,
+            footer,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn render_footer_strip<D: DrawSurface>(
         c: &mut Canvas<'_, D>,
         x: i32,
         fy: i32,
         strip_w: i32,
         footer_h: i32,
+        host_local: &LocalSnapshot,
+        host_local_gpus: &[GpuInfo],
         nodes: &[RemoteNodeSnapshot],
         ui: &UiState,
     ) {
@@ -2181,6 +2680,18 @@ pub mod common {
             w: local_pill_w,
             h: 28,
             action: HitAction::FocusLocal,
+        });
+        c.hovers.push(HoverZone {
+            id: 0x0600_0000,
+            x: nx,
+            y: fy + 9,
+            w: local_pill_w,
+            h: 28,
+            title: String::new(),
+            stats: String::new(),
+            cwd: String::new(),
+            cmdline: String::new(),
+            card: Some(build_local_node_card(host_local, host_local_gpus)),
         });
         nx += local_pill_w + 8;
 
@@ -2261,6 +2772,18 @@ pub mod common {
                     w: pw,
                     h: 28,
                     action: HitAction::FocusRemote(n.alias.clone()),
+                });
+                c.hovers.push(HoverZone {
+                    id: 0x0600_0001_u64 + (idx as u64),
+                    x: nx,
+                    y: fy + 9,
+                    w: pw,
+                    h: 28,
+                    title: String::new(),
+                    stats: String::new(),
+                    cwd: String::new(),
+                    cmdline: String::new(),
+                    card: Some(build_remote_node_card(n)),
                 });
                 nx += pw + 8;
                 shown += 1;
@@ -2675,6 +3198,7 @@ pub mod common {
                 ),
                 cwd: p.cwd.clone(),
                 cmdline: p.cmdline.clone(),
+                card: None,
             });
             py += p_row_h;
         }
@@ -2846,6 +3370,7 @@ pub mod common {
                 ),
                 cwd: p.cwd.clone(),
                 cmdline: p.cmdline.clone(),
+                card: None,
             });
             py += p_row_h;
         }
@@ -3074,6 +3599,7 @@ pub mod common {
                 ),
                 cwd: dev.clone(),
                 cmdline: format!("device={dev}  fs={}  mount={}", m.fs_type, m.mount),
+                card: None,
             });
 
             ry += row_h;
@@ -3266,6 +3792,7 @@ pub mod common {
                 },
                 cmdline: "Click row to open full local-style dashboard for this compute node"
                     .to_string(),
+                card: None,
             });
             ny += row_h;
         }
@@ -3409,6 +3936,7 @@ pub mod common {
                 } else {
                     format!("Click row to inspect node {} via ProxyJump", job.nodelist)
                 },
+                card: None,
             });
             jy += j_row_h;
         }
@@ -3546,6 +4074,18 @@ pub mod common {
                 h: row_h - 2,
                 action: HitAction::FocusLocal,
             });
+            c.hovers.push(HoverZone {
+                id: 0x0700_0000,
+                x: pad + 8,
+                y: ny,
+                w: vw - 20,
+                h: row_h - 2,
+                title: String::new(),
+                stats: String::new(),
+                cwd: String::new(),
+                cmdline: String::new(),
+                card: Some(build_local_node_card(&snap.local, &snap.gpus)),
+            });
             ny += row_h;
         }
 
@@ -3649,6 +4189,18 @@ pub mod common {
                 h: row_h - 2,
                 action: HitAction::FocusRemote(n.alias.clone()),
             });
+            c.hovers.push(HoverZone {
+                id: 0x0700_0001_u64 + ((skip_nodes + idx) as u64),
+                x: pad + 8,
+                y: ny,
+                w: vw - 110,
+                h: row_h - 2,
+                title: String::new(),
+                stats: String::new(),
+                cwd: String::new(),
+                cmdline: String::new(),
+                card: Some(build_remote_node_card(n)),
+            });
             ny += row_h;
         }
     }
@@ -3712,12 +4264,165 @@ pub mod common {
         });
     }
 
+    fn draw_node_spec_card<D: DrawSurface>(
+        c: &mut Canvas<'_, D>,
+        card: &NodeSpecCard,
+        mx: i32,
+        my: i32,
+    ) {
+        let win_w = c.w;
+        let win_h = c.h;
+        let cw = c.surf.char_w().max(1);
+        let tip_w = 540.min((win_w - 28).max(240));
+        let inner_w = tip_w - 24;
+
+        let chip_cols = if tip_w >= 460 { 4 } else { 2 };
+        let chip_rows = if card.gpu_chips.is_empty() {
+            0
+        } else {
+            card.gpu_chips.len().div_ceil(chip_cols)
+        };
+
+        let header_h = 46;
+        let bar_block_h = 34;
+        let bars_h = (card.bars.len() as i32) * bar_block_h;
+        let chips_h = if chip_rows > 0 {
+            (chip_rows as i32) * 28 + 6
+        } else {
+            0
+        };
+        let footer_h = if card.footer.is_empty() {
+            0
+        } else {
+            8 + (card.footer.len() as i32) * 17
+        };
+        let tip_h = (header_h + bars_h + chips_h + footer_h + 12).min((win_h - 24).max(80));
+
+        let mut tx = mx + 16;
+        if tx + tip_w > win_w - 12 {
+            tx = (mx - tip_w - 16).max(12);
+        }
+        let mut ty = my + 18;
+        if ty + tip_h > win_h - 12 {
+            ty = (my - tip_h - 14).max(48);
+        }
+        if ty + tip_h > win_h - 8 {
+            ty = (win_h - tip_h - 8).max(8);
+        }
+
+        c.fill(tx + 4, ty + 4, tip_w, tip_h, SHADOW);
+        c.fill(tx, ty, tip_w, tip_h, MODAL_BG);
+        c.stroke(tx, ty, tip_w, tip_h, ACCENT);
+
+        // Header strip with status dot, alias/hostname, and right status badge
+        let badge_w = ((card.badge.chars().count() as i32) * cw + 14).min(inner_w / 2);
+        let badge_x = tx + tip_w - 12 - badge_w;
+        c.fill(tx + 12, ty + 13, 8, 8, card.badge_color);
+        c.text_trunc(
+            tx + 26,
+            ty + 21,
+            &card.header,
+            (badge_x - (tx + 32)).max(24),
+            TEXT,
+            true,
+        );
+        c.fill(badge_x, ty + 8, badge_w, 18, PANEL2);
+        c.stroke(badge_x, ty + 8, badge_w, 18, card.badge_color);
+        c.text_trunc(
+            badge_x + 6,
+            ty + 20,
+            &card.badge,
+            (badge_w - 12).max(12),
+            card.badge_color,
+            true,
+        );
+        c.text_trunc(tx + 12, ty + 37, &card.meta, inner_w, MUTED, false);
+        c.hline(tx + 10, ty + 44, tip_w - 20, BORDER);
+
+        let mut y = ty + 52;
+        let max_y = ty + tip_h - 8;
+
+        // Visual hardware spec bars (CPU / RAM / SWAP / GPU)
+        for b in &card.bars {
+            if y + bar_block_h > max_y + 4 {
+                break;
+            }
+            let tag_w = 42;
+            c.text_bold(tx + 12, y + 12, &b.tag, b.tag_color);
+
+            let val_w = ((b.value.chars().count() as i32) * cw + 6).min(inner_w * 52 / 100);
+            let val_x = tx + tip_w - 12 - val_w;
+            let spec_x = tx + 12 + tag_w;
+            let spec_w = (val_x - spec_x - 8).max(20);
+            c.text_trunc(spec_x, y + 12, &b.spec, spec_w, TEXT, false);
+            c.text_trunc(val_x, y + 12, &b.value, val_w, MUTED, false);
+
+            // Visual bar track + primary (+ optional secondary cached) fill
+            let bar_x = tx + 12;
+            let bar_y = y + 18;
+            let bar_w = inner_w;
+            let bar_h = 8;
+            c.fill(bar_x, bar_y, bar_w, bar_h, TRACK);
+            let p1 = b.pct.clamp(0.0, 100.0);
+            let w1 = (((bar_w as f64) * p1) / 100.0) as i32;
+            if w1 > 0 {
+                c.fill(bar_x, bar_y, w1, bar_h, b.color);
+            }
+            if b.secondary_pct > 0.0 && b.secondary_color != 0 {
+                let p2 = b.secondary_pct.clamp(0.0, 100.0 - p1);
+                let w2 = (((bar_w as f64) * p2) / 100.0) as i32;
+                if w2 > 0 {
+                    c.fill(bar_x + w1, bar_y, w2.min(bar_w - w1), bar_h, b.secondary_color);
+                }
+            }
+            c.stroke(bar_x, bar_y, bar_w, bar_h, BORDER);
+            y += bar_block_h;
+        }
+
+        // Compact visual multi-GPU grid (for 5..8 GPUs)
+        if !card.gpu_chips.is_empty() && y + 26 <= max_y {
+            let gap = 6;
+            let cell_w = ((inner_w - gap * (chip_cols as i32 - 1)) / chip_cols as i32).max(40);
+            for (idx, chip) in card.gpu_chips.iter().enumerate() {
+                let col = (idx % chip_cols) as i32;
+                let row = (idx / chip_cols) as i32;
+                let cx = tx + 12 + col * (cell_w + gap);
+                let cy = y + row * 28;
+                if cy + 24 > max_y {
+                    break;
+                }
+                c.fill(cx, cy, cell_w, 23, PANEL2);
+                c.stroke(cx, cy, cell_w, 23, BORDER);
+                c.text_trunc(cx + 5, cy + 13, &chip.label, cell_w - 10, TEXT, false);
+                c.bar(cx + 4, cy + 17, cell_w - 8, 4, chip.vram_pct, chip.bar_color);
+            }
+            y += (chip_rows as i32) * 28 + 4;
+        }
+
+        // Footer summary lines (Slurm / Storage / Errors / Hints)
+        if !card.footer.is_empty() && y + 16 <= max_y {
+            c.hline(tx + 10, y, tip_w - 20, BORDER_SUBTLE);
+            y += 15;
+            for (line, clr) in &card.footer {
+                if y > max_y {
+                    break;
+                }
+                c.text_trunc(tx + 12, y, line, inner_w, *clr, false);
+                y += 17;
+            }
+        }
+    }
+
     pub fn draw_tooltip<D: DrawSurface>(
         c: &mut Canvas<'_, D>,
         z: &HoverZone,
         mx: i32,
         my: i32,
     ) {
+        if let Some(ref card) = z.card {
+            draw_node_spec_card(c, card, mx, my);
+            return;
+        }
         let win_w = c.w;
         let win_h = c.h;
         let cw = c.surf.char_w().max(1);
@@ -3987,6 +4692,7 @@ mod tests {
             latency_ms: 14,
             hostname: "compute-gpu-node-042.cluster.internal".to_string(),
             kernel: "6.8.0-generic".to_string(),
+            cpu_model: "AMD EPYC 7543".to_string(),
             uptime_sec: 123456,
             load_1: 4.2,
             load_5: 3.9,
@@ -4023,6 +4729,7 @@ mod tests {
                 latency_ms: 8,
                 hostname: format!("ssh-worker-{i:02}"),
                 kernel: "6.8.0".to_string(),
+                cpu_model: "Intel Xeon Gold 6330".to_string(),
                 uptime_sec: 9999,
                 load_1: 1.0,
                 load_5: 1.0,
@@ -4055,6 +4762,7 @@ mod tests {
             local: LocalSnapshot {
                 hostname: "workstation-96c".to_string(),
                 kernel: "6.8.0-linux".to_string(),
+                cpu_model: "AMD Ryzen Threadripper PRO 5995WX".to_string(),
                 uptime_sec: 86400 + 3660,
                 load_1: 6.4,
                 load_5: 5.2,
@@ -4213,9 +4921,75 @@ mod tests {
             stats: "HOST 10M".to_string(),
             cwd: String::new(),
             cmdline: "/usr/bin/worker".to_string(),
+            card: None,
         };
         draw_tooltip(&mut tip_canvas, &zone, 100, 100);
         assert!(tip_surf.has_text("(permission denied or unavailable)"));
+    }
+
+    #[test]
+    fn ssh_node_hover_renders_visual_spec_card_in_footer_and_ssh_tab() {
+        let mut snap = stress_snapshot();
+        // Add an 8-GPU node to verify multi-GPU grouped summary + mini-chip grid
+        let mut multi_gpu = snap.nodes[0].clone();
+        multi_gpu.alias = "gpu8-box".to_string();
+        multi_gpu.jump_host = None;
+        multi_gpu.slurm = None;
+        multi_gpu.cpu_model = "AMD EPYC 7763".to_string();
+        multi_gpu.gpus = (0..8u32)
+            .map(|i| GpuInfo {
+                index: i,
+                name: "NVIDIA GeForce RTX 3090".to_string(),
+                util_pct: 80 + i,
+                mem_util_pct: 75,
+                mem_used_mib: 20_000,
+                mem_total_mib: 24_576,
+                temp_c: 68,
+                power_w: 260.0,
+                power_limit_w: 350.0,
+                fan_pct: Some(55),
+                processes: Vec::new(),
+            })
+            .collect();
+        snap.nodes.insert(0, multi_gpu);
+
+        // 1) Footer strip node pill hover
+        let mut ui = UiState::new(false);
+        let mut surf = MockSurface::new(false);
+        let mut canvas = Canvas::new(&mut surf, 1320, 820, -1, -1);
+        render_frame(&mut canvas, &snap, &mut ui);
+        let gpu8_hover = canvas
+            .hovers
+            .iter()
+            .find(|h| h.card.as_ref().is_some_and(|c| c.header.contains("gpu8-box")))
+            .expect("footer pill must emit NodeSpecCard hover zone")
+            .clone();
+
+        let mut tip_surf = MockSurface::new(false);
+        let mut tip_canvas = Canvas::new(&mut tip_surf, 1320, 820, gpu8_hover.x + 10, gpu8_hover.y + 10);
+        draw_tooltip(&mut tip_canvas, &gpu8_hover, gpu8_hover.x + 10, gpu8_hover.y + 10);
+        assert!(tip_surf.has_text("AMD EPYC 7763"));
+        assert!(tip_surf.has_text("8x RTX 3090"));
+        assert!(tip_surf.has_text("RAM"));
+        assert!(tip_surf.has_text("#0"));
+        assert!(tip_surf.has_text("#7"));
+
+        // 2) SSH overview tab row hover (including idle node)
+        ui.tab = ViewTab::Ssh;
+        let mut ssh_surf = MockSurface::new(false);
+        let mut ssh_canvas = Canvas::new(&mut ssh_surf, 1320, 820, -1, -1);
+        render_frame(&mut ssh_canvas, &snap, &mut ui);
+        let idle_hover = ssh_canvas
+            .hovers
+            .iter()
+            .find(|h| h.card.as_ref().is_some_and(|c| c.badge == "IDLE"))
+            .expect("SSH overview tab must emit NodeSpecCard hover for idle nodes")
+            .clone();
+        let mut idle_tip_surf = MockSurface::new(false);
+        let mut idle_tip_canvas = Canvas::new(&mut idle_tip_surf, 760, 480, 120, 200);
+        draw_tooltip(&mut idle_tip_canvas, &idle_hover, 120, 200);
+        assert!(idle_tip_surf.has_text("IDLE"));
+        assert!(idle_tip_surf.has_text("Not probed yet"));
     }
 
     #[test]

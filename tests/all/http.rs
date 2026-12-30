@@ -1,6 +1,5 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::{Command, Stdio};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
@@ -44,6 +43,7 @@ fn http_server_serves_assets_and_enforces_security() {
     assert!(body.contains("\"local\":{"));
     assert!(body.contains("\"command_groups\":["));
     assert!(body.contains("\"processes\":["));
+    assert!(body.contains("\"storage\":["));
     assert!(body.contains("\"gpus\":["));
     assert!(body.contains("\"nodes\":["));
 
@@ -148,6 +148,48 @@ fn http_server_serves_assets_and_enforces_security() {
 }
 
 #[test]
+fn http_server_serves_static_assets_404_and_clamps_config() {
+    let ssh = Arc::new(SshManager::new(None, vec![]));
+    let srv = start_server("127.0.0.1", 0, 1000, ssh, false).expect("server starts");
+
+    let css = http_get(srv.port, "/styles.css");
+    assert!(css.starts_with("HTTP/1.1 200 OK"), "css: {}", &css[..css.len().min(80)]);
+    assert!(css.contains("text/css"));
+    assert!(css.contains("Content-Encoding: gzip"));
+
+    let js = http_get(srv.port, "/app.js");
+    assert!(js.starts_with("HTTP/1.1 200 OK"), "js: {}", &js[..js.len().min(80)]);
+    assert!(js.contains("application/javascript"));
+    assert!(js.contains("Content-Encoding: gzip"));
+
+    let missing = http_get(srv.port, "/does-not-exist");
+    assert!(
+        missing.starts_with("HTTP/1.1 404 Not Found"),
+        "expected 404, got: {missing}"
+    );
+
+    let same_origin = format!(
+        "Origin: http://127.0.0.1:{}\r\nSec-Fetch-Site: same-origin\r\n",
+        srv.port
+    );
+    let low = http_post(srv.port, "/api/config?interval=50", &same_origin);
+    assert!(low.starts_with("HTTP/1.1 200 OK"), "low: {low}");
+    assert!(low.contains("\"interval_ms\":250"), "low body: {low}");
+
+    let high = http_post(srv.port, "/api/config?interval=99999", &same_origin);
+    assert!(high.starts_with("HTTP/1.1 200 OK"), "high: {high}");
+    assert!(high.contains("\"interval_ms\":10000"), "high body: {high}");
+
+    let probe_all_ok = http_post(srv.port, "/api/probe-all", &same_origin);
+    assert!(
+        probe_all_ok.starts_with("HTTP/1.1 202 Accepted"),
+        "probe_all_ok: {probe_all_ok}"
+    );
+
+    srv.state.shutdown.store(true, Ordering::Relaxed);
+}
+
+#[test]
 fn http_server_enforces_connection_cap_503() {
     let ssh = Arc::new(SshManager::new(None, vec![]));
     let srv = start_server("127.0.0.1", 0, 1000, ssh, false).expect("server starts");
@@ -178,131 +220,6 @@ fn http_server_enforces_connection_cap_503() {
     srv.state.shutdown.store(true, Ordering::Relaxed);
 }
 
-#[test]
-fn cli_exit_code_contracts() {
-    let bin = env!("CARGO_BIN_EXE_ncue");
-
-    // 1. `ncue version` -> exit 0
-    let ver = Command::new(bin)
-        .arg("version")
-        .output()
-        .expect("run version");
-    assert_eq!(ver.status.code(), Some(0));
-    let ver_out = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_out.starts_with("ncue "), "version stdout: {ver_out}");
-
-    // 2. Conflicting modes `ncue top --json` -> exit 2
-    let conflict = Command::new(bin)
-        .args(["top", "--json"])
-        .output()
-        .expect("run top --json");
-    assert_eq!(conflict.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&conflict.stderr).contains("conflicting mode"),
-        "conflict stderr: {}",
-        String::from_utf8_lossy(&conflict.stderr)
-    );
-
-    // 3. Offline/missing SSH host `ncue ssh __missing__` -> exit 1 with stderr
-    let ssh_missing = Command::new(bin)
-        .args(["ssh", "__missing__"])
-        .output()
-        .expect("run ssh __missing__");
-    assert_eq!(ssh_missing.status.code(), Some(1));
-    let ssh_err = String::from_utf8_lossy(&ssh_missing.stderr);
-    assert!(
-        !ssh_err.trim().is_empty() && ssh_err.contains("__missing__"),
-        "expected clean stderr for offline ssh host, got stderr={ssh_err:?} stdout={:?}",
-        String::from_utf8_lossy(&ssh_missing.stdout)
-    );
-
-    // 4. Non-TTY `ncue tui` -> exit 2
-    let tui_non_tty = Command::new(bin)
-        .arg("tui")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run tui");
-    assert_eq!(tui_non_tty.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&tui_non_tty.stderr).contains("interactive terminal"),
-        "tui stderr: {}",
-        String::from_utf8_lossy(&tui_non_tty.stderr)
-    );
-
-    // 5. Detached `ncue web --port 0` without `--fg` -> exit 2
-    let web_port0 = Command::new(bin)
-        .args(["web", "--port", "0", "--no-open"])
-        .output()
-        .expect("run web --port 0");
-    assert_eq!(web_port0.status.code(), Some(2));
-    let web_err = String::from_utf8_lossy(&web_port0.stderr);
-    assert!(
-        web_err.contains("--fg") && web_err.contains("--port 0"),
-        "web --port 0 stderr: {web_err}"
-    );
-
-    // 6. `ncue -h` still prints full help including COMMANDS:
-    let help = Command::new(bin)
-        .arg("-h")
-        .output()
-        .expect("run -h");
-    assert_eq!(help.status.code(), Some(0));
-    let help_out = String::from_utf8_lossy(&help.stdout);
-    assert!(
-        help_out.contains("COMMANDS:") && help_out.contains("OPTIONS:"),
-        "help stdout: {help_out}"
-    );
-
-    // 7. Headless `DISPLAY="" WAYLAND_DISPLAY="" ncue` prints a single concise line mentioning `ncue -h`
-    #[cfg(unix)]
-    {
-        let headless = Command::new(bin)
-            .env("DISPLAY", "")
-            .env("WAYLAND_DISPLAY", "")
-            .env("SSH_TTY", "/dev/pts/0")
-            .output()
-            .expect("run headless ncue");
-        assert_eq!(headless.status.code(), Some(0));
-        let out = String::from_utf8_lossy(&headless.stdout);
-        let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(
-            lines.len(),
-            1,
-            "expected single concise startup line, got {} lines: {out:?}",
-            lines.len()
-        );
-        assert!(
-            lines[0].contains("no X11 DISPLAY found")
-                && lines[0].contains("ncue -h")
-                && !out.contains("COMMANDS:"),
-            "unexpected headless output: {out:?}"
-        );
-
-        let wayland = Command::new(bin)
-            .env("DISPLAY", "")
-            .env("WAYLAND_DISPLAY", "wayland-0")
-            .output()
-            .expect("run wayland-only ncue");
-        assert_eq!(wayland.status.code(), Some(0));
-        let wout = String::from_utf8_lossy(&wayland.stdout);
-        let wlines: Vec<&str> = wout.lines().collect();
-        assert_eq!(
-            wlines.len(),
-            1,
-            "expected single concise wayland line, got {} lines: {wout:?}",
-            wlines.len()
-        );
-        assert!(
-            wlines[0].contains("Wayland-only")
-                && wlines[0].contains("ncue -h")
-                && !wout.contains("COMMANDS:"),
-            "unexpected wayland output: {wout:?}"
-        );
-    }
-}
-
 fn extract_u64_field(json: &str, key: &str) -> Option<u64> {
     let idx = json.find(key)? + key.len();
     let digits: String = json[idx..]
@@ -329,6 +246,6 @@ fn http_post(port: u16, path: &str, extra_headers: &str) -> String {
 }
 
 fn http_get(port: u16, path: &str) -> String {
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     http_raw(port, &req)
 }

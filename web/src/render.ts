@@ -23,7 +23,7 @@ export function renderNodeStrip(
   const parts: string[] = [];
 
   parts.push(
-    `<button type="button" role="tab" aria-selected="${activeTab === "local" ? "true" : "false"}" class="node-pill ${activeTab === "local" ? "active" : ""}" data-tab="local">` +
+    `<button type="button" role="tab" aria-selected="${activeTab === "local" ? "true" : "false"}" class="node-pill ${activeTab === "local" ? "active" : ""}" data-tab="local" data-node-tip="local">` +
       `<span class="st online" aria-hidden="true"></span>` +
       `<strong>${escHtml(snap.local.hostname)}</strong>` +
       `<span class="mono muted">CPU ${snap.local.cpu_total_pct.toFixed(0)}% · MEM ${localMemPct}%</span>` +
@@ -52,7 +52,7 @@ export function renderNodeStrip(
         : `CPU ${n.cpu_pct.toFixed(0)}% · ${fmtKib(n.mem_used_kib)}`
       : n.status;
     parts.push(
-      `<button type="button" role="tab" aria-selected="${activeTab === n.alias ? "true" : "false"}" class="node-pill ${activeTab === n.alias ? "active" : ""}" data-tab="${escHtml(n.alias)}">` +
+      `<button type="button" role="tab" aria-selected="${activeTab === n.alias ? "true" : "false"}" class="node-pill ${activeTab === n.alias ? "active" : ""}" data-tab="${escHtml(n.alias)}" data-node-tip="${escHtml(n.alias)}">` +
         `<span class="st ${escHtml(n.status)}" aria-hidden="true"></span>` +
         `<span>${escHtml(n.alias)}</span>` +
         activeTag +
@@ -68,6 +68,7 @@ export function remoteAsLocal(node: RemoteNodeSnapshot): LocalSnapshot {
   return {
     hostname: node.hostname ? `${node.alias} (${node.hostname})` : node.alias,
     kernel: node.kernel || `SSH · ${node.status}${node.latency_ms ? ` · ${node.latency_ms}ms` : ""}`,
+    cpu_model: node.cpu_model,
     uptime_sec: node.uptime_sec,
     load_1: node.load_1,
     load_5: node.load_5 ?? node.load_1,
@@ -476,7 +477,7 @@ export function renderClusterView(container: HTMLElement, snap: DashboardSnapsho
 
   const rows: string[] = [];
   rows.push(
-    `<tr class="tree-row" tabindex="0" data-tab="local">` +
+    `<tr class="tree-row" tabindex="0" data-tab="local" data-node-tip="local">` +
       `<td><strong>${escHtml(snap.local.hostname)}</strong> <span class="badge ok">LOCAL</span></td>` +
       `<td class="mono">online</td>` +
       `<td class="num mono">0ms</td>` +
@@ -499,7 +500,7 @@ export function renderClusterView(container: HTMLElement, snap: DashboardSnapsho
       : n.error || "-";
     const memStr = n.mem_total_kib > 0 ? `${fmtKib(n.mem_used_kib)} / ${fmtKib(n.mem_total_kib)}` : "-";
     rows.push(
-      `<tr class="tree-row" tabindex="0" data-tab="${escHtml(n.alias)}">` +
+      `<tr class="tree-row" tabindex="0" data-tab="${escHtml(n.alias)}" data-node-tip="${escHtml(n.alias)}">` +
         `<td><strong>${escHtml(n.alias)}</strong>` +
         (n.active_sessions > 0 ? ` <span class="badge ok">SSH×${n.active_sessions}</span>` : "") +
         `</td>` +
@@ -575,6 +576,262 @@ function renderStorageView(
     .join("");
 
   container.innerHTML = `${head}<div class="storage-list">${rows}</div>`;
+}
+
+function summarizeGpuModels(gpus: GpuInfo[]): string {
+  const counts: Array<{ name: string; count: number; mem: number }> = [];
+  for (const g of gpus) {
+    const colonIdx = g.name.indexOf(":");
+    let clean = (colonIdx >= 0 ? g.name.slice(colonIdx + 1) : g.name).trim();
+    clean = clean.replace(/^NVIDIA GeForce /i, "").replace(/^NVIDIA /i, "");
+    const existing = counts.find((c) => c.name === clean && c.mem === g.mem_total_mib);
+    if (existing) existing.count += 1;
+    else counts.push({ name: clean, count: 1, mem: g.mem_total_mib });
+  }
+  return counts
+    .map((c) => `${c.count > 1 ? `${c.count}× ` : ""}${c.name}${c.mem > 0 ? ` (${fmtMib(c.mem)})` : ""}`)
+    .join(", ");
+}
+
+function renderSpecBar(
+  tag: string,
+  tagCls: string,
+  spec: string,
+  value: string,
+  pct: number,
+  barCls: string,
+  secondaryPct = 0,
+): string {
+  const p1 = Math.max(0, Math.min(100, Number.isFinite(pct) ? pct : 0));
+  const p2 = Math.max(0, Math.min(100 - p1, Number.isFinite(secondaryPct) ? secondaryPct : 0));
+  return `<div class="ns-row">` +
+    `<div class="ns-row-top mono">` +
+    `<span class="ns-tag ${tagCls}">${escHtml(tag)}</span>` +
+    `<span class="ns-spec">${escHtml(spec)}</span>` +
+    `<span class="ns-val">${escHtml(value)}</span>` +
+    `</div>` +
+    `<div class="bar-track ns-bar">` +
+    `<div class="bar-fill ${barCls}" style="width:${p1.toFixed(1)}%"></div>` +
+    (p2 > 0 ? `<div class="bar-fill cached" style="width:${p2.toFixed(1)}%"></div>` : "") +
+    `</div></div>`;
+}
+
+function renderGpuSpecsHtml(gpus: GpuInfo[]): string {
+  if (gpus.length === 0) {
+    return `<div class="ns-foot-line mono muted">GPU  None (CPU-only host)</div>`;
+  }
+  if (gpus.length <= 4) {
+    return gpus
+      .map((g) => {
+        const pct = g.mem_total_mib > 0 ? (g.mem_used_mib / g.mem_total_mib) * 100 : 0;
+        const barCls = pct >= 90 ? "hot" : pct >= 75 ? "warn" : "gpu";
+        const temp = g.temp_c > 0 ? ` ${g.temp_c}°C` : "";
+        const pwr = g.power_limit_w > 0
+          ? ` ${g.power_w.toFixed(0)}/${g.power_limit_w.toFixed(0)}W`
+          : g.power_w > 0
+          ? ` ${g.power_w.toFixed(0)}W`
+          : "";
+        const cap = g.mem_total_mib > 0 ? ` (${fmtMib(g.mem_total_mib)})` : "";
+        return renderSpecBar(
+          `GPU${g.index}`,
+          "gpu-val",
+          `${g.name}${cap}`,
+          `${fmtMib(g.mem_used_mib)}/${fmtMib(g.mem_total_mib)} · U:${g.util_pct}%${temp}${pwr}`,
+          pct,
+          barCls,
+        );
+      })
+      .join("");
+  }
+
+  const totalUsed = gpus.reduce((s, g) => s + g.mem_used_mib, 0);
+  const totalCap = gpus.reduce((s, g) => s + g.mem_total_mib, 0);
+  const vramPct = totalCap > 0 ? (totalUsed / totalCap) * 100 : 0;
+  const avgUtil = Math.round(gpus.reduce((s, g) => s + g.util_pct, 0) / gpus.length);
+  const maxTemp = Math.max(...gpus.map((g) => g.temp_c || 0));
+  const sumPwr = gpus.reduce((s, g) => s + (g.power_w || 0), 0);
+  const barCls = vramPct >= 90 ? "hot" : vramPct >= 75 ? "warn" : "gpu";
+  const summaryBar = renderSpecBar(
+    "GPUS",
+    "gpu-val",
+    `${summarizeGpuModels(gpus)} · total ${fmtMib(totalCap)}`,
+    `${fmtMib(totalUsed)}/${fmtMib(totalCap)} (${vramPct.toFixed(0)}%) · avgU:${avgUtil}% · max${maxTemp}°C · ${sumPwr.toFixed(0)}W`,
+    vramPct,
+    barCls,
+  );
+  const chips = gpus
+    .slice(0, 8)
+    .map((g) => {
+      const gpct = g.mem_total_mib > 0 ? (g.mem_used_mib / g.mem_total_mib) * 100 : 0;
+      const cls = gpct >= 90 ? "hot" : gpct >= 75 ? "warn" : "gpu";
+      return `<div class="ns-gpu-chip mono">` +
+        `<div class="ns-gpu-chip-lbl">#${g.index} ${g.util_pct}% ${fmtMib(g.mem_used_mib)}</div>` +
+        `<div class="bar-track ns-mini-bar"><div class="bar-fill ${cls}" style="width:${Math.min(100, gpct).toFixed(1)}%"></div></div>` +
+        `</div>`;
+    })
+    .join("");
+  const extra = gpus.length > 8
+    ? `<div class="ns-foot-line mono gpu-val">+${gpus.length - 8} more GPUs</div>`
+    : "";
+  return `${summaryBar}<div class="ns-gpu-grid">${chips}</div>${extra}`;
+}
+
+function renderDiskSummaryHtml(mounts?: StorageMount[]): string {
+  if (!mounts || mounts.length === 0) return "";
+  const parts = mounts
+    .slice(0, 3)
+    .map((m) => `${m.mount} ${m.used_pct.toFixed(0)}% (${fmtKib(m.used_kib)}/${fmtKib(m.total_kib)})`);
+  const extra = mounts.length > 3 ? ` +${mounts.length - 3}` : "";
+  return `<div class="ns-foot-line mono ok-val">DISK  ${escHtml(parts.join(" · "))}${extra}</div>`;
+}
+
+export function renderNodeSpecCardHtml(snap: DashboardSnapshot, nodeKey: string): string {
+  if (nodeKey === "local") {
+    const l = snap.local;
+    const cores = Math.max(1, l.cpu_cores_pct.length);
+    const cpuSpec = l.cpu_model ? `${l.cpu_model} (${cores}c)` : `${cores} cores`;
+    const cpuLvl = pctLevel(l.cpu_total_pct);
+    const memPct = l.mem.total_kib > 0 ? (l.mem.used_kib / l.mem.total_kib) * 100 : 0;
+    const cacheKib = (l.mem.cached_kib || 0) + (l.mem.buffers_kib || 0);
+    const cachePct = l.mem.total_kib > 0 ? Math.min(100 - memPct, (cacheKib / l.mem.total_kib) * 100) : 0;
+    const memBarCls = memPct >= 85 ? "hot" : memPct >= 70 ? "warn" : "used";
+
+    let body = "";
+    body += renderSpecBar(
+      "CPU",
+      "ns-tag-cpu",
+      cpuSpec,
+      `${l.cpu_total_pct.toFixed(1)}% · load ${l.load_1.toFixed(2)} ${l.load_5.toFixed(2)}`,
+      l.cpu_total_pct,
+      cpuLvl === "ok" ? "ok" : cpuLvl,
+    );
+    body += renderSpecBar(
+      "RAM",
+      "ok-val",
+      `${fmtKib(l.mem.total_kib)} total · avail ${fmtKib(l.mem.available_kib)} · cache ${fmtKib(cacheKib)}`,
+      `${fmtKib(l.mem.used_kib)}/${fmtKib(l.mem.total_kib)} (${memPct.toFixed(0)}%)`,
+      memPct,
+      memBarCls,
+      cachePct,
+    );
+    if (l.mem.swap_total_kib > 0) {
+      const swPct = (l.mem.swap_used_kib / l.mem.swap_total_kib) * 100;
+      body += renderSpecBar(
+        "SWAP",
+        "muted",
+        `${fmtKib(l.mem.swap_total_kib)} total`,
+        `${fmtKib(l.mem.swap_used_kib)}/${fmtKib(l.mem.swap_total_kib)} (${swPct.toFixed(0)}%)`,
+        swPct,
+        swPct >= 75 ? "warn" : "used",
+      );
+    }
+    body += renderGpuSpecsHtml(snap.gpus);
+    const disk = renderDiskSummaryHtml(l.storage);
+
+    return `<div class="ns-card">` +
+      `<div class="ns-head">` +
+      `<span class="ns-title mono"><span class="st online"></span>${escHtml(l.hostname)} <span class="badge ok">LOCAL</span></span>` +
+      `<span class="badge ok mono">ONLINE · up ${escHtml(fmtUptime(l.uptime_sec))}</span>` +
+      `</div>` +
+      `<div class="ns-meta mono">kernel ${escHtml(l.kernel)} · ${l.proc_total} tasks (${l.proc_running} run)</div>` +
+      `<div class="ns-body">${body}</div>` +
+      (disk ? `<div class="ns-foot">${disk}</div>` : "") +
+      `</div>`;
+  }
+
+  const n = snap.nodes.find((item) => item.alias === nodeKey);
+  if (!n) return "";
+
+  const hostTitle = n.hostname && n.hostname !== n.alias
+    ? `${n.alias} (${n.hostname})`
+    : n.target !== n.alias
+    ? `${n.alias} (${n.target})`
+    : n.alias;
+  const badgeCls = n.status === "online" ? "ok" : n.status === "probing" ? "warn-badge" : n.status === "offline" ? "err-badge" : "";
+  const badgeTxt = n.status === "online"
+    ? `ONLINE${n.latency_ms ? ` ${n.latency_ms}ms` : ""} · up ${fmtUptime(n.uptime_sec)}`
+    : n.status.toUpperCase();
+
+  const metaParts: string[] = [];
+  if (n.target !== n.alias) metaParts.push(`addr ${n.target}`);
+  if (n.jump_host) metaParts.push(`via ${n.jump_host}`);
+  if (n.user) metaParts.push(`user ${n.user}`);
+  if (n.kernel) metaParts.push(`kernel ${n.kernel}`);
+  if (n.active_sessions > 0) metaParts.push(`SSH×${n.active_sessions}`);
+  const metaLine = metaParts.length > 0 ? metaParts.join(" · ") : `source: ${n.source}`;
+
+  let body = "";
+  const footLines: string[] = [];
+
+  if (n.status === "online") {
+    const cores = Math.max(1, n.cpu_count || 1);
+    const cpuSpec = n.cpu_model ? `${n.cpu_model} (${cores}c)` : `${cores} cores`;
+    const cpuLvl = pctLevel(n.cpu_pct);
+    body += renderSpecBar(
+      "CPU",
+      "ns-tag-cpu",
+      cpuSpec,
+      `${n.cpu_pct.toFixed(1)}% · load ${n.load_1.toFixed(2)} ${(n.load_5 ?? n.load_1).toFixed(2)}`,
+      n.cpu_pct,
+      cpuLvl === "ok" ? "ok" : cpuLvl,
+    );
+    if (n.mem_total_kib > 0) {
+      const memPct = (n.mem_used_kib / n.mem_total_kib) * 100;
+      const cachePct = Math.min(100 - memPct, ((n.mem_cached_kib || 0) / n.mem_total_kib) * 100);
+      const avail = n.mem_available_kib > 0 ? n.mem_available_kib : Math.max(0, n.mem_total_kib - n.mem_used_kib);
+      const memBarCls = memPct >= 85 ? "hot" : memPct >= 70 ? "warn" : "used";
+      body += renderSpecBar(
+        "RAM",
+        "ok-val",
+        `${fmtKib(n.mem_total_kib)} total · avail ${fmtKib(avail)} · cache ${fmtKib(n.mem_cached_kib || 0)}`,
+        `${fmtKib(n.mem_used_kib)}/${fmtKib(n.mem_total_kib)} (${memPct.toFixed(0)}%)`,
+        memPct,
+        memBarCls,
+        cachePct,
+      );
+    }
+    if (n.swap_total_kib > 0) {
+      const swPct = (n.swap_used_kib / n.swap_total_kib) * 100;
+      body += renderSpecBar(
+        "SWAP",
+        "muted",
+        `${fmtKib(n.swap_total_kib)} total`,
+        `${fmtKib(n.swap_used_kib)}/${fmtKib(n.swap_total_kib)} (${swPct.toFixed(0)}%)`,
+        swPct,
+        swPct >= 75 ? "warn" : "used",
+      );
+    }
+    body += renderGpuSpecsHtml(n.gpus);
+    if (n.slurm) {
+      const sl = n.slurm;
+      footLines.push(
+        `<div class="ns-foot-line mono ns-tag-cpu">SLURM ${sl.nodes.length}N (${sl.running_jobs}R/${sl.pending_jobs}PD) · CPU ${sl.alloc_cpus}/${sl.total_cpus} · MEM ${(sl.alloc_mem_mib / 1024).toFixed(0)}/${(sl.total_mem_mib / 1024).toFixed(0)}G · GPU ${sl.used_gpus}/${sl.total_gpus}</div>`,
+      );
+    }
+    const disk = renderDiskSummaryHtml(n.storage);
+    if (disk) footLines.push(disk);
+  } else {
+    if (n.error) {
+      footLines.push(`<div class="ns-foot-line mono hot-val">ERROR  ${escHtml(n.error)}</div>`);
+    }
+    footLines.push(
+      `<div class="ns-foot-line mono muted">${
+        n.status === "probing"
+          ? "Probing SSH host for live CPU, GPU, memory &amp; disk specs..."
+          : "Not probed yet — click node to inspect live CPU, GPU, memory &amp; disk specs"
+      }</div>`,
+    );
+  }
+
+  return `<div class="ns-card">` +
+    `<div class="ns-head">` +
+    `<span class="ns-title mono"><span class="st ${escHtml(n.status)}"></span>${escHtml(hostTitle)}</span>` +
+    `<span class="badge mono ${badgeCls}">${escHtml(badgeTxt)}</span>` +
+    `</div>` +
+    `<div class="ns-meta mono">${escHtml(metaLine)}</div>` +
+    (body ? `<div class="ns-body">${body}</div>` : "") +
+    (footLines.length > 0 ? `<div class="ns-foot">${footLines.join("")}</div>` : "") +
+    `</div>`;
 }
 
 function setText(id: string, value: string): void {

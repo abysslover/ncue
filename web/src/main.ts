@@ -3,6 +3,7 @@ import {
   remoteAsLocal,
   renderClusterView,
   renderLocalDashboard,
+  renderNodeSpecCardHtml,
   renderNodeStrip,
   renderRemoteBanner,
   renderSlurmBand,
@@ -274,15 +275,27 @@ function wireEvents(): void {
 
   const showTip = (el: HTMLElement, clientX?: number, clientY?: number, pinned = false) => {
     if (!tip) return;
-    const l1 = el.dataset.tipL1 || "cwd";
-    const l2 = el.dataset.tipL2 || "cmd";
-    const v1 = el.dataset.tipCwd || "(permission denied or unavailable)";
-    const v2 = el.dataset.tipCmd || "";
-    tip.innerHTML =
-      `<div class="tip-title mono">${escHtml(el.dataset.tipTitle || "")}</div>` +
-      `<div class="tip-stats mono">${escHtml(el.dataset.tipStats || "")}</div>` +
-      `<div class="tip-cwd mono">${escHtml(l1)}: ${escHtml(v1)}</div>` +
-      `<div class="tip-cmd mono">${escHtml(l2)}: ${escHtml(v2)}</div>`;
+    if (el.dataset.nodeTip) {
+      if (!latest) return;
+      const html = renderNodeSpecCardHtml(latest, el.dataset.nodeTip);
+      if (!html) {
+        tip.hidden = true;
+        return;
+      }
+      tip.innerHTML = html;
+      tip.classList.add("node-spec-tip");
+    } else {
+      const l1 = el.dataset.tipL1 || "cwd";
+      const l2 = el.dataset.tipL2 || "cmd";
+      const v1 = el.dataset.tipCwd || "(permission denied or unavailable)";
+      const v2 = el.dataset.tipCmd || "";
+      tip.innerHTML =
+        `<div class="tip-title mono">${escHtml(el.dataset.tipTitle || "")}</div>` +
+        `<div class="tip-stats mono">${escHtml(el.dataset.tipStats || "")}</div>` +
+        `<div class="tip-cwd mono">${escHtml(l1)}: ${escHtml(v1)}</div>` +
+        `<div class="tip-cmd mono">${escHtml(l2)}: ${escHtml(v2)}</div>`;
+      tip.classList.remove("node-spec-tip");
+    }
     tip.classList.toggle("pinned", pinned);
     tip.hidden = false;
 
@@ -481,7 +494,7 @@ function wireEvents(): void {
   // Floating hover tooltip (mouse hover + keyboard focusin/focusout)
   document.addEventListener("mousemove", (e) => {
     if (!tip || tipPinnedKey) return;
-    const el = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-tip-title]");
+    const el = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-node-tip], [data-tip-title]");
     if (!el) {
       tip.hidden = true;
       return;
@@ -490,7 +503,7 @@ function wireEvents(): void {
   });
 
   document.addEventListener("focusin", (e) => {
-    const el = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-tip-title]");
+    const el = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-node-tip], [data-tip-title]");
     if (el) {
       if (!restoringFocus || (tip && !tip.hidden)) showTip(el);
     } else if (!restoringFocus && !tipPinnedKey && tip) {

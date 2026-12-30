@@ -131,10 +131,44 @@ impl StorageMount {
     }
 }
 
+pub fn clean_cpu_model(raw: &str) -> String {
+    let cleaned = raw
+        .replace("(R)", "")
+        .replace("(TM)", "")
+        .replace("(tm)", "")
+        .replace(" CPU @", " @")
+        .replace(" Processor", "");
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(unix)]
+fn read_linux_cpu_model() -> String {
+    let Ok(raw) = fs::read_to_string("/proc/cpuinfo") else {
+        return String::new();
+    };
+    let mut fallback = String::new();
+    for line in raw.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim();
+        if key.eq_ignore_ascii_case("model name") {
+            let m = clean_cpu_model(v);
+            if !m.is_empty() {
+                return m;
+            }
+        } else if fallback.is_empty() && key.eq_ignore_ascii_case("hardware") {
+            fallback = clean_cpu_model(v);
+        }
+    }
+    fallback
+}
+
 #[derive(Clone, Debug)]
 pub struct LocalSnapshot {
     pub hostname: String,
     pub kernel: String,
+    pub cpu_model: String,
     pub uptime_sec: u64,
     pub load_1: f64,
     pub load_5: f64,
@@ -154,6 +188,7 @@ impl LocalSnapshot {
         j.obj_begin();
         j.field_str("hostname", &self.hostname);
         j.field_str("kernel", &self.kernel);
+        j.field_str("cpu_model", &self.cpu_model);
         j.field_u64("uptime_sec", self.uptime_sec);
         j.field_f64_2("load_1", self.load_1);
         j.field_f64_2("load_5", self.load_5);
@@ -235,6 +270,7 @@ impl LocalSnapshot {
 pub struct ProcCollector {
     hostname: String,
     kernel: String,
+    cpu_model: String,
     clk_tck: f64,
     page_kib: u64,
     uid_map: HashMap<u32, String>,
@@ -267,10 +303,12 @@ impl ProcCollector {
             .unwrap_or_default()
             .trim()
             .to_string();
+        let cpu_model = read_linux_cpu_model();
 
         Self {
             hostname,
             kernel,
+            cpu_model,
             clk_tck,
             page_kib,
             uid_map: load_uid_map(),
@@ -340,6 +378,7 @@ impl ProcCollector {
         LocalSnapshot {
             hostname: self.hostname.clone(),
             kernel: self.kernel.clone(),
+            cpu_model: self.cpu_model.clone(),
             uptime_sec,
             load_1,
             load_5,

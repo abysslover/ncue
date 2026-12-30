@@ -7,8 +7,8 @@ use std::time::Instant;
 
 use crate::gpu::GpuPidUsage;
 use crate::procfs::{
-    build_command_groups, compute_storage_used_pct, select_top_processes, LocalSnapshot, MemInfo,
-    ProcessInfo, StorageMount,
+    build_command_groups, clean_cpu_model, compute_storage_used_pct, select_top_processes,
+    LocalSnapshot, MemInfo, ProcessInfo, StorageMount,
 };
 
 type Handle = *mut c_void;
@@ -230,6 +230,50 @@ extern "system" {
         cch_referenced_domain_name: *mut Dword,
         pe_use: *mut Dword,
     ) -> Bool;
+    fn RegGetValueW(
+        hkey: Handle,
+        lp_sub_key: *const u16,
+        lp_value: *const u16,
+        dw_flags: Dword,
+        pdw_type: *mut Dword,
+        pv_data: *mut c_void,
+        pcb_data: *mut Dword,
+    ) -> i32;
+}
+
+fn read_windows_cpu_model() -> String {
+    const HKEY_LOCAL_MACHINE: Handle = 0x8000_0002usize as Handle;
+    const RRF_RT_REG_SZ: Dword = 0x0000_0002;
+    let sub_key: Vec<u16> = "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0\0"
+        .encode_utf16()
+        .collect();
+    let val_name: Vec<u16> = "ProcessorNameString\0".encode_utf16().collect();
+    let mut buf = [0u16; 256];
+    let mut cb_data = (buf.len() * 2) as Dword;
+    let mut reg_type: Dword = 0;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            sub_key.as_ptr(),
+            val_name.as_ptr(),
+            RRF_RT_REG_SZ,
+            &mut reg_type,
+            buf.as_mut_ptr() as *mut c_void,
+            &mut cb_data,
+        )
+    };
+    if rc == 0 && cb_data >= 2 {
+        let len = (cb_data as usize / 2).min(buf.len());
+        let nul = buf[..len].iter().position(|&c| c == 0).unwrap_or(len);
+        let raw = String::from_utf16_lossy(&buf[..nul]);
+        let cleaned = clean_cpu_model(&raw);
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    env::var("PROCESSOR_IDENTIFIER")
+        .map(|s| clean_cpu_model(&s))
+        .unwrap_or_default()
 }
 
 #[link(name = "ntdll")]
@@ -265,6 +309,7 @@ struct CoreSample {
 pub struct ProcCollector {
     hostname: String,
     kernel: String,
+    cpu_model: String,
     num_cpus: usize,
     prev_sys_cpu: Option<SysCpuSample>,
     prev_cores: Vec<CoreSample>,
@@ -322,6 +367,7 @@ impl ProcCollector {
         Self {
             hostname,
             kernel,
+            cpu_model: read_windows_cpu_model(),
             num_cpus,
             prev_sys_cpu: None,
             prev_cores: Vec::new(),
@@ -397,6 +443,7 @@ impl ProcCollector {
         LocalSnapshot {
             hostname: self.hostname.clone(),
             kernel: self.kernel.clone(),
+            cpu_model: self.cpu_model.clone(),
             uptime_sec,
             load_1: load_est,
             load_5: load_est,

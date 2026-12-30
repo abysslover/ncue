@@ -54,6 +54,7 @@ export interface StorageMount {
 export interface LocalSnapshot {
   hostname: string;
   kernel: string;
+  cpu_model?: string;
   uptime_sec: number;
   load_1: number;
   load_5: number;
@@ -169,6 +170,7 @@ export interface RemoteNodeSnapshot {
   latency_ms: number;
   hostname: string;
   kernel: string;
+  cpu_model?: string;
   uptime_sec: number;
   load_1: number;
   load_5: number;

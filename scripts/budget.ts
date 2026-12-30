@@ -1,11 +1,56 @@
-import { readFileSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
+const t0 = performance.now();
 const root = resolve(import.meta.dir, "..");
-const bin = resolve(root, "target/release/ncue");
-
 const MAX_BIN_BYTES = 1024 * 1024; // 1 MiB
 const MAX_RSS_KIB = 5 * 1024; // 5 MiB
+
+function parseArgs(argv: string[]): { binPath?: string; profile: string } {
+  let binPath: string | undefined = process.env.NCUE_BIN || undefined;
+  let profile = "release";
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--fast") {
+      profile = "release-fast";
+    } else if (arg === "--profile" && i + 1 < argv.length) {
+      profile = argv[++i];
+    } else if (arg === "--bin" && i + 1 < argv.length) {
+      binPath = resolve(argv[++i]);
+    } else if (arg === "-h" || arg === "--help") {
+      console.log("Usage: bun run scripts/budget.ts [--bin <path>] [--fast | --profile <name>]");
+      process.exit(0);
+    } else {
+      throw new Error(`unknown argument: ${arg}`);
+    }
+  }
+  return { binPath, profile };
+}
+
+function resolveBinary(explicitPath: string | undefined, profile: string): string {
+  if (explicitPath) return explicitPath;
+  const targetRoot = process.env.CARGO_TARGET_DIR
+    ? resolve(process.env.CARGO_TARGET_DIR)
+    : resolve(root, "target");
+  const candidates =
+    profile === "release"
+      ? [
+          resolve(targetRoot, "release/ncue"),
+          resolve(targetRoot, "x86_64-unknown-linux-gnu/release/ncue"),
+          resolve(root, "target/release/ncue"),
+          resolve(root, "dist/ncue-linux-x86_64"),
+        ]
+      : [
+          resolve(targetRoot, `x86_64-unknown-linux-gnu/${profile}/ncue`),
+          resolve(targetRoot, `${profile}/ncue`),
+          resolve(root, `target/x86_64-unknown-linux-gnu/${profile}/ncue`),
+          resolve(root, "dist/ncue-linux-x86_64"),
+        ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
+}
 
 function readRss(pid: number): { rssKib: number; hwmKib: number } {
   const statusText = readFileSync(`/proc/${pid}/status`, "utf8");
@@ -17,9 +62,14 @@ function readRss(pid: number): { rssKib: number; hwmKib: number } {
   };
 }
 
+const { binPath, profile } = parseArgs(process.argv.slice(2));
+const bin = resolveBinary(binPath, profile);
+
 // 1. Check binary size <= 1 MiB
 const size = statSync(bin).size;
-console.log(`release binary: ${(size / 1024).toFixed(1)} KiB (${size} bytes) [budget <= ${MAX_BIN_BYTES} bytes]`);
+console.log(
+  `release binary (${bin}): ${(size / 1024).toFixed(1)} KiB (${size} bytes) [budget <= ${MAX_BIN_BYTES} bytes]`,
+);
 if (size > MAX_BIN_BYTES) {
   console.error(`FAIL: binary exceeds 1 MiB budget by ${size - MAX_BIN_BYTES} bytes`);
   process.exit(1);
@@ -27,10 +77,13 @@ if (size > MAX_BIN_BYTES) {
 
 // 2. Measure --web mode steady-state RSS
 const port = 18792 + Math.floor(Math.random() * 1000);
-const webProc = Bun.spawn([bin, "--web", "--fg", "--no-open", "--no-probe-ssh", "--port", String(port), "--interval", "500"], {
-  stdout: "pipe",
-  stderr: "pipe",
-});
+const webProc = Bun.spawn(
+  [bin, "--web", "--fg", "--no-open", "--no-probe-ssh", "--port", String(port), "--interval", "500"],
+  {
+    stdout: "pipe",
+    stderr: "pipe",
+  },
+);
 try {
   let ok = false;
   for (let i = 0; i < 40; i++) {
@@ -88,4 +141,5 @@ if (process.env.DISPLAY) {
   }
 }
 
-console.log("PASS: binary size <= 1 MiB and runtime RSS <= 5 MiB");
+const elapsedSec = ((performance.now() - t0) / 1000).toFixed(2);
+console.log(`PASS: binary size <= 1 MiB and runtime RSS <= 5 MiB (${elapsedSec}s)`);

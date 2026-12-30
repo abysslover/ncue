@@ -1871,6 +1871,7 @@ mod tests {
             local: LocalSnapshot {
                 hostname: "testbox".into(),
                 kernel: "6.8".into(),
+                cpu_model: String::new(),
                 uptime_sec: 100,
                 load_1: 0.2,
                 load_5: 0.2,
@@ -2122,6 +2123,7 @@ mod tests {
             latency_ms: 12,
             hostname: "gpu-box".into(),
             kernel: "6.8".into(),
+            cpu_model: String::new(),
             uptime_sec: 3600,
             load_1: 1.0,
             load_5: 1.0,
@@ -2159,6 +2161,7 @@ mod tests {
             local: LocalSnapshot {
                 hostname: "local".into(),
                 kernel: "6.8".into(),
+                cpu_model: String::new(),
                 uptime_sec: 100,
                 load_1: 0.1,
                 load_5: 0.1,

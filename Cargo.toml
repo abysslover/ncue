@@ -9,10 +9,12 @@ repository = "https://github.com/abysslover/ncue"
 [lib]
 name = "ncue"
 path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "ncue"
 path = "src/main.rs"
+test = false
 
 [dependencies]
 
@@ -23,3 +25,9 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+[profile.release-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = true

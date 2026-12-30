@@ -56,3 +56,190 @@ impl DashboardSnapshot {
         j.finish()
     }
 }
+
+pub mod cli {
+    use std::path::PathBuf;
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Mode {
+        Gui,
+        Web,
+        Tui,
+        Top,
+        Gpu,
+        Ssh(Option<String>),
+        Once,
+        Json,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Cli {
+        pub mode: Mode,
+        pub fg: bool,
+        pub bind: String,
+        pub port: u16,
+        pub interval_ms: u64,
+        pub no_open: bool,
+        pub probe_ssh: bool,
+        pub ssh_config: Option<PathBuf>,
+        pub nodes: Vec<String>,
+        pub raw_args: Vec<String>,
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum CliAction {
+        Help,
+        Version,
+        Run(Cli),
+    }
+
+    pub fn native_gui_label() -> &'static str {
+        #[cfg(windows)]
+        {
+            "native Win32 GUI"
+        }
+        #[cfg(not(windows))]
+        {
+            "native X11 GUI"
+        }
+    }
+
+    pub fn print_help() {
+        let gui_lbl = native_gui_label();
+        println!(
+            "\
+ncue {} — Node + CUE (ultra-light {} + Web + CLI top/gpustat/SSH/Slurm dashboard)
+
+COMMANDS:
+  ncue                     Launch {} detached & return immediately
+  ncue top | mem           Print HOST | GPU split top memory commands & exit
+  ncue gpu                 Print gpustat-style GPU + C/G process breakdown & exit
+  ncue ssh [HOST|H/N]      Probe & print SSH/Slurm nodes (or H/N via ProxyJump)
+  ncue web | --web         Start TypeScript web dashboard (detached by default)
+  ncue tui | --tui         Live interactive terminal dashboard
+  ncue once | --once       One-shot full terminal snapshot & exit
+  ncue json | --json       One-shot JSON snapshot & exit
+  ncue version | -V        Show version
+  ncue help | -h | --help  Show this help
+
+OPTIONS:
+  --fg                     Run GUI or web server in foreground (do not detach)
+  --port <N>               HTTP port for web mode (default: 8792)
+  --bind <ADDR>            Bind address for web mode (default: 127.0.0.1)
+  --interval <MS>          Refresh interval in ms (default: 1000, range: 250..10000)
+  --nodes <H1,H2,...>      Extra SSH node aliases to monitor
+  --ssh-config <PATH>      Custom SSH config path (default: ~/.ssh/config)
+  --probe-ssh              Probe all ~/.ssh/config nodes at startup
+  --no-probe-ssh           Skip startup probing of idle ~/.ssh/config nodes
+  --no-open                Do not auto-open browser in web mode
+  -V, --version            Show version",
+            env!("CARGO_PKG_VERSION"),
+            gui_lbl,
+            gui_lbl
+        );
+    }
+
+    fn set_mode(slot: &mut Option<Mode>, next: Mode, label: &str) -> Result<(), String> {
+        if slot.is_some() {
+            return Err(format!(
+                "conflicting mode argument `{label}` (specify only one command)"
+            ));
+        }
+        *slot = Some(next);
+        Ok(())
+    }
+
+    pub fn parse_cli_args(raw_args: Vec<String>) -> Result<CliAction, String> {
+        let mut mode_opt: Option<Mode> = None;
+        let mut ssh_target: Option<String> = None;
+        let mut fg = false;
+        let mut bind = "127.0.0.1".to_string();
+        let mut port: u16 = 8792;
+        let mut interval_ms: u64 = 1000;
+        let mut no_open = false;
+        let mut probe_ssh: Option<bool> = None;
+        let mut ssh_config: Option<PathBuf> = None;
+        let mut nodes: Vec<String> = Vec::new();
+
+        let mut i = 0;
+        while i < raw_args.len() {
+            let arg = &raw_args[i];
+            match arg.as_str() {
+                "help" | "-h" | "--help" => return Ok(CliAction::Help),
+                "version" | "-V" | "--version" => return Ok(CliAction::Version),
+                "top" | "mem" => set_mode(&mut mode_opt, Mode::Top, arg)?,
+                "gpu" => set_mode(&mut mode_opt, Mode::Gpu, arg)?,
+                "ssh" => set_mode(&mut mode_opt, Mode::Ssh(None), arg)?,
+                "web" | "--web" => set_mode(&mut mode_opt, Mode::Web, arg)?,
+                "tui" | "--tui" => set_mode(&mut mode_opt, Mode::Tui, arg)?,
+                "once" | "--once" => set_mode(&mut mode_opt, Mode::Once, arg)?,
+                "json" | "--json" => set_mode(&mut mode_opt, Mode::Json, arg)?,
+                "--fg" | "--gui-fg" => fg = true,
+                "--no-open" => no_open = true,
+                "--probe-ssh" => probe_ssh = Some(true),
+                "--no-probe-ssh" => probe_ssh = Some(false),
+                "--port" => {
+                    i += 1;
+                    let v = raw_args.get(i).ok_or("--port requires a value")?;
+                    port = v.parse().map_err(|_| format!("invalid --port: {v}"))?;
+                }
+                "--bind" => {
+                    i += 1;
+                    bind = raw_args.get(i).ok_or("--bind requires a value")?.clone();
+                }
+                "--interval" => {
+                    i += 1;
+                    let v = raw_args.get(i).ok_or("--interval requires a value")?;
+                    interval_ms = v.parse().map_err(|_| format!("invalid --interval: {v}"))?;
+                }
+                "--ssh-config" => {
+                    i += 1;
+                    let v = raw_args.get(i).ok_or("--ssh-config requires a path")?;
+                    ssh_config = Some(PathBuf::from(v));
+                }
+                "--nodes" => {
+                    i += 1;
+                    let v = raw_args
+                        .get(i)
+                        .ok_or("--nodes requires comma-separated hosts")?;
+                    for item in v.split(',') {
+                        let t = item.trim();
+                        if !t.is_empty() {
+                            nodes.push(t.to_string());
+                        }
+                    }
+                }
+                other
+                    if !other.starts_with('-')
+                        && matches!(mode_opt, Some(Mode::Ssh(_)))
+                        && ssh_target.is_none() =>
+                {
+                    ssh_target = Some(other.to_string());
+                }
+                other => return Err(format!("unknown argument: {other} (try `ncue help`)")),
+            }
+            i += 1;
+        }
+
+        let mode = match mode_opt {
+            Some(Mode::Ssh(_)) => Mode::Ssh(ssh_target),
+            Some(m) => m,
+            None => Mode::Gui,
+        };
+        let resolved_probe =
+            probe_ssh.unwrap_or(matches!(mode, Mode::Gui | Mode::Web | Mode::Ssh(None)));
+
+        Ok(CliAction::Run(Cli {
+            mode,
+            fg,
+            bind,
+            port,
+            interval_ms: interval_ms.clamp(250, 10_000),
+            no_open,
+            probe_ssh: resolved_probe,
+            ssh_config,
+            nodes,
+            raw_args,
+        }))
+    }
+}
