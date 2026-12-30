@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write as _;
 #[cfg(unix)]
 use std::io::Read;
@@ -9,8 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::gpu::{GpuCollector, GpuInfo};
-use crate::procfs::{self_rss_kib, ProcCollector};
+use crate::procfs::{self_rss_kib, ProcCollector, ProcessInfo};
 use crate::ssh::SshManager;
+use crate::tree::{build_process_tree_filtered, process_matches_query, TreeRow, TreeSort};
 use crate::DashboardSnapshot;
 
 #[cfg(unix)]
@@ -285,6 +287,9 @@ mod win_term {
     }
 
     pub fn poll_key() -> Option<super::TuiKey> {
+        const VK_BACK: u16 = 0x08;
+        const VK_RETURN: u16 = 0x0D;
+        const VK_ESCAPE: u16 = 0x1B;
         const VK_PRIOR: u16 = 0x21;
         const VK_NEXT: u16 = 0x22;
         const VK_UP: u16 = 0x26;
@@ -314,15 +319,24 @@ mod win_term {
                     VK_DOWN => return Some(super::TuiKey::Down),
                     VK_PRIOR => return Some(super::TuiKey::PageUp),
                     VK_NEXT => return Some(super::TuiKey::PageDown),
+                    VK_ESCAPE => return Some(super::TuiKey::Esc),
+                    VK_RETURN => return Some(super::TuiKey::Enter),
+                    VK_BACK => return Some(super::TuiKey::Backspace),
                     _ => {}
                 }
-                if rec.key.u_char > 0 {
-                    let b = (rec.key.u_char & 0xff) as u8;
-                    return Some(if b == 27 {
-                        super::TuiKey::Esc
-                    } else {
-                        super::TuiKey::Char(b)
-                    });
+                match rec.key.u_char {
+                    3 => return Some(super::TuiKey::CtrlC),
+                    8 => return Some(super::TuiKey::Backspace),
+                    13 => return Some(super::TuiKey::Enter),
+                    27 => return Some(super::TuiKey::Esc),
+                    u if u > 0 => {
+                        if let Some(ch) = char::from_u32(u as u32) {
+                            if !ch.is_control() {
+                                return Some(super::TuiKey::Char(ch));
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -333,11 +347,56 @@ mod win_term {
 #[cfg(windows)]
 use win_term::RawTermGuard;
 
-#[derive(Clone, Copy)]
+const MAX_SEARCH_CHARS: usize = 48;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortBy {
     Mem,
     Cpu,
     Gpu,
+    Pid,
+}
+
+impl SortBy {
+    fn to_tree_sort(self) -> TreeSort {
+        match self {
+            SortBy::Mem => TreeSort::Mem,
+            SortBy::Cpu => TreeSort::Cpu,
+            SortBy::Gpu => TreeSort::Gpu,
+            SortBy::Pid => TreeSort::Pid,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct TuiState {
+    pub sort: SortBy,
+    pub tree_mode: bool,
+    pub expand_all: bool,
+    pub expanded_pids: HashSet<u32>,
+    pub search_active: bool,
+    pub search_query: String,
+    pub show_help: bool,
+    pub paused: bool,
+    pub selected_row: usize,
+    pub proc_scroll: usize,
+}
+
+impl Default for TuiState {
+    fn default() -> Self {
+        Self {
+            sort: SortBy::Mem,
+            tree_mode: false,
+            expand_all: false,
+            expanded_pids: HashSet::new(),
+            search_active: false,
+            search_query: String::new(),
+            show_help: false,
+            paused: false,
+            selected_row: 0,
+            proc_scroll: 0,
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -405,6 +464,153 @@ fn bar(pct: f64, width: usize) -> String {
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
+fn sorted_flat_procs<'a>(
+    procs: &'a [ProcessInfo],
+    sort: SortBy,
+    search_query: &str,
+) -> Vec<&'a ProcessInfo> {
+    let query_lower = search_query.trim().to_ascii_lowercase();
+    let mut out: Vec<&ProcessInfo> = procs
+        .iter()
+        .filter(|p| process_matches_query(p, &query_lower))
+        .collect();
+    match sort {
+        SortBy::Mem => out.sort_by(|a, b| {
+            let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
+            let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
+            tb.cmp(&ta).then_with(|| a.pid.cmp(&b.pid))
+        }),
+        SortBy::Cpu => out.sort_by(|a, b| {
+            b.cpu_pct
+                .total_cmp(&a.cpu_pct)
+                .then_with(|| a.pid.cmp(&b.pid))
+        }),
+        SortBy::Gpu => out.sort_by(|a, b| {
+            b.gpu_mem_mib
+                .cmp(&a.gpu_mem_mib)
+                .then_with(|| b.rss_kib.cmp(&a.rss_kib))
+                .then_with(|| a.pid.cmp(&b.pid))
+        }),
+        SortBy::Pid => out.sort_by_key(|a| a.pid),
+    }
+    out
+}
+
+fn build_tui_tree<'a>(procs: &'a [ProcessInfo], state: &TuiState) -> Vec<TreeRow<'a>> {
+    build_process_tree_filtered(
+        procs,
+        state.sort.to_tree_sort(),
+        &state.expanded_pids,
+        state.expand_all,
+        None,
+        &state.search_query,
+    )
+}
+
+fn total_visible_rows(snap: &DashboardSnapshot, state: &TuiState) -> usize {
+    if state.tree_mode {
+        build_tui_tree(&snap.local.processes, state).len()
+    } else {
+        sorted_flat_procs(&snap.local.processes, state.sort, &state.search_query).len()
+    }
+}
+
+fn sync_viewport(state: &mut TuiState, total_rows: usize, proc_rows: usize) {
+    if total_rows == 0 {
+        state.selected_row = 0;
+        state.proc_scroll = 0;
+        return;
+    }
+    if state.selected_row >= total_rows {
+        state.selected_row = total_rows - 1;
+    }
+    if state.selected_row < state.proc_scroll {
+        state.proc_scroll = state.selected_row;
+    } else if state.selected_row >= state.proc_scroll.saturating_add(proc_rows) {
+        state.proc_scroll = state.selected_row + 1 - proc_rows;
+    }
+    let max_scroll = total_rows.saturating_sub(proc_rows);
+    if state.proc_scroll > max_scroll {
+        state.proc_scroll = max_scroll;
+    }
+}
+
+fn trunc_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn render_help_overlay(color: bool, cols: usize, rows: usize) -> String {
+    let (b, dim, cyn, rst) = if color {
+        ("\x1b[1m", "\x1b[2m", "\x1b[36m", "\x1b[0m")
+    } else {
+        ("", "", "", "")
+    };
+    let box_w = cols.clamp(40, 74);
+    let inner = box_w.saturating_sub(4);
+    let border = format!("+{}+", "-".repeat(box_w.saturating_sub(2)));
+
+    let entries: [(&str, &str); 12] = [
+        ("/", "Inline search (PID, comm, cmdline, cwd, user)"),
+        ("Enter", "Commit search | In Tree: expand/collapse row"),
+        ("Backspace", "Search: delete char | Normal: clear filter"),
+        ("t", "Toggle FLAT <-> TREE process view"),
+        ("e", "Expand all / collapse all tree rows"),
+        ("m / c / g / p", "Sort by MEM (Host+GPU) / CPU / GPU / PID"),
+        ("Up / Down", "Move selected process row"),
+        ("PgUp / PgDn", "Jump 8 rows up / down"),
+        ("Space", "Pause / resume live telemetry"),
+        ("s / r", "Probe all SSH nodes / force immediate refresh"),
+        ("? / h", "Toggle this help overlay"),
+        ("Esc / q", "Close search or help; otherwise quit TUI"),
+    ];
+
+    let mut out = String::with_capacity(1536);
+    let mut lines_written = 0usize;
+    let max_lines = rows.max(8);
+
+    let title_l = "ncue TUI Keyboard Shortcuts";
+    let title_r = "[?/h/Esc/q: close]";
+    let title_plain = if inner > title_l.len() + title_r.len() {
+        let pad = inner - title_l.len() - title_r.len();
+        format!("{title_l}{}{title_r}", " ".repeat(pad))
+    } else {
+        trunc_chars(title_l, inner)
+    };
+
+    let _ = writeln!(out, "{cyn}{border}{rst}");
+    lines_written += 1;
+    if lines_written < max_lines {
+        let _ = writeln!(
+            out,
+            "{cyn}|{rst} {b}{:<inner$}{rst} {cyn}|{rst}",
+            trunc_chars(&title_plain, inner)
+        );
+        lines_written += 1;
+    }
+    if lines_written < max_lines {
+        let _ = writeln!(out, "{cyn}{border}{rst}");
+        lines_written += 1;
+    }
+
+    for (key, desc) in entries {
+        if lines_written + 1 >= max_lines {
+            break;
+        }
+        let desc_max = inner.saturating_sub(15);
+        let _ = writeln!(
+            out,
+            "{cyn}|{rst} {b}{:<13}{rst}  {dim}{:<desc_max$}{rst} {cyn}|{rst}",
+            trunc_chars(key, 13),
+            trunc_chars(desc, desc_max)
+        );
+        lines_written += 1;
+    }
+    if lines_written < max_lines {
+        let _ = writeln!(out, "{cyn}{border}{rst}");
+    }
+    out
+}
+
 pub fn render_snapshot(snap: &DashboardSnapshot, sort: SortBy, color: bool) -> String {
     render_snapshot_ext(snap, sort, color, false, 0)
 }
@@ -416,9 +622,30 @@ pub fn render_snapshot_ext(
     interactive: bool,
     proc_scroll: usize,
 ) -> String {
+    let mut state = TuiState {
+        sort,
+        proc_scroll,
+        selected_row: proc_scroll,
+        ..TuiState::default()
+    };
     let (cols, rows) = term_size();
+    render_tui_frame_sized(snap, &mut state, color, interactive, cols, rows)
+}
+
+pub(crate) fn render_tui_frame_sized(
+    snap: &DashboardSnapshot,
+    state: &mut TuiState,
+    color: bool,
+    interactive: bool,
+    cols: usize,
+    rows: usize,
+) -> String {
+    if interactive && state.show_help {
+        return render_help_overlay(color, cols, rows);
+    }
+
     let mut out = String::with_capacity(4096);
-    let (b, dim, grn, yel, red, cyn, rst) = if color {
+    let (b, dim, grn, yel, red, cyn, rev, rst) = if color {
         (
             "\x1b[1m",
             "\x1b[2m",
@@ -426,10 +653,11 @@ pub fn render_snapshot_ext(
             "\x1b[33m",
             "\x1b[31m",
             "\x1b[36m",
+            "\x1b[7m",
             "\x1b[0m",
         )
     } else {
-        ("", "", "", "", "", "", "")
+        ("", "", "", "", "", "", "", "")
     };
 
     let l = &snap.local;
@@ -453,9 +681,14 @@ pub fn render_snapshot_ext(
         grn
     };
 
+    let paused_badge = if interactive && state.paused {
+        format!("  {yel}{b}[PAUSED]{rst}")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "{b}{cyn}ncue{rst} {b}{}{rst}  {dim}up {}  load {:.2} {:.2} {:.2}  tasks {} ({} run)  self RSS {:.2}M{rst}",
+        "{b}{cyn}ncue{rst} {b}{}{rst}{paused_badge}  {dim}up {}  load {:.2} {:.2} {:.2}  tasks {} ({} run)  self RSS {:.2}M{rst}",
         l.hostname,
         fmt_uptime(l.uptime_sec),
         l.load_1,
@@ -522,7 +755,7 @@ pub fn render_snapshot_ext(
     if interactive {
         let _ = writeln!(
             out,
-            "\n{b}TOP MEMORY (HOST|GPU){rst}  {dim}[m]em [c]pu [g]pu [p]robe [r]efresh Up/Dn [q/Esc]{rst}"
+            "\n{b}TOP MEMORY (HOST|GPU){rst}  {dim}[/]find [t]ree [e]xp [m/c/g/p] [?]help [q/Esc]{rst}"
         );
     } else {
         let _ = writeln!(
@@ -539,14 +772,13 @@ pub fn render_snapshot_ext(
     for g in l.command_groups.iter().take(grp_limit) {
         let sample: String = g.sample_cmd.chars().take(max_sample).collect();
         let gpu_col = if g.gpu_mem_mib > 0 {
-            let kind = if g.gpu_kind.is_empty() {
+            if g.gpu_kind.is_empty() {
                 fmt_mib(g.gpu_mem_mib)
             } else if g.gpu_devs.is_empty() {
                 format!("{} {}", fmt_mib(g.gpu_mem_mib), g.gpu_kind)
             } else {
                 format!("{} {} {}", fmt_mib(g.gpu_mem_mib), g.gpu_kind, g.gpu_devs)
-            };
-            kind
+            }
         } else {
             "-".to_string()
         };
@@ -563,55 +795,169 @@ pub fn render_snapshot_ext(
         );
     }
 
-    // Process table
-    let mut procs = l.processes.clone();
-    match sort {
-        SortBy::Mem => procs.sort_by(|a, b| {
-            let ta = a.rss_kib.saturating_add(a.gpu_mem_mib.saturating_mul(1024));
-            let tb = b.rss_kib.saturating_add(b.gpu_mem_mib.saturating_mul(1024));
-            tb.cmp(&ta)
-        }),
-        SortBy::Cpu => procs.sort_by(|a, b| b.cpu_pct.total_cmp(&a.cpu_pct)),
-        SortBy::Gpu => procs.sort_by(|a, b| b.gpu_mem_mib.cmp(&a.gpu_mem_mib).then_with(|| b.rss_kib.cmp(&a.rss_kib))),
-    }
-    let sort_lbl = match sort {
+    // Process table (Flat or Tree via crate::tree)
+    let ssh_cap = if compact { 3 } else { 8 };
+    let reserved = 14
+        + grp_limit
+        + snap.gpus.len()
+        + if snap.nodes.is_empty() {
+            0
+        } else {
+            3 + snap.nodes.len().min(ssh_cap)
+        };
+    let proc_rows = rows.saturating_sub(reserved).clamp(4, 20);
+    let max_cmd = cols.saturating_sub(58).max(16);
+
+    let sort_lbl = match state.sort {
         SortBy::Mem => "HOST+GPU MEM",
         SortBy::Cpu => "CPU",
         SortBy::Gpu => "GPU",
+        SortBy::Pid => "PID",
     };
-    let _ = writeln!(out, "\n{b}PROCESSES (by {sort_lbl}){rst}");
-    let _ = writeln!(
-        out,
-        "{dim}    PID USER          HOST  MEM% |  GPU(TYPE)   CPU%  COMMAND{rst}"
-    );
-    let ssh_cap = if compact { 3 } else { 8 };
-    let reserved = 14 + grp_limit + snap.gpus.len() + if snap.nodes.is_empty() { 0 } else { 3 + snap.nodes.len().min(ssh_cap) };
-    let proc_rows = rows.saturating_sub(reserved).clamp(4, 20);
-    let max_scroll = procs.len().saturating_sub(proc_rows);
-    let scroll = proc_scroll.min(max_scroll);
-    let max_cmd = cols.saturating_sub(58).max(16);
-    for p in procs.iter().skip(scroll).take(proc_rows) {
-        let cmd: String = p.cmdline.chars().take(max_cmd).collect();
-        let gpu_col = if p.gpu_mem_mib > 0 {
-            if p.gpu_kind.is_empty() {
-                fmt_mib(p.gpu_mem_mib)
-            } else {
-                format!("{} {}", fmt_mib(p.gpu_mem_mib), p.gpu_kind)
-            }
+
+    if interactive && state.tree_mode {
+        let tree_rows = build_tui_tree(&l.processes, state);
+        sync_viewport(state, tree_rows.len(), proc_rows);
+        let range_tag = if tree_rows.len() > proc_rows {
+            let end = (state.proc_scroll + proc_rows).min(tree_rows.len());
+            format!(" [{}-{}/{}]", state.proc_scroll + 1, end, tree_rows.len())
         } else {
-            "-".to_string()
+            String::new()
         };
+        let base_hdr = format!("PROCESS TREE (by {sort_lbl}){range_tag}");
+        let search_suffix = format_search_badge(state, cols.saturating_sub(base_hdr.chars().count()), color);
+        let _ = writeln!(out, "\n{b}{base_hdr}{rst}{search_suffix}");
         let _ = writeln!(
             out,
-            "{:>7} {:<10} {:>7} {:>4.1}% | {:>10} {:>5.1}%  {}",
-            p.pid,
-            p.user.chars().take(10).collect::<String>(),
-            fmt_kib(p.rss_kib),
-            p.mem_pct,
-            gpu_col,
-            p.cpu_pct,
-            cmd
+            "{dim}    PID USER          HOST  MEM% |  GPU(TYPE)   CPU%  TREE / COMMAND{rst}"
         );
+        if tree_rows.is_empty() {
+            let _ = writeln!(
+                out,
+                "{dim}  (no matching processes for '/{}'){rst}",
+                trunc_chars(&state.search_query, cols.saturating_sub(36).max(8))
+            );
+        } else {
+            for (offset, row) in tree_rows
+                .iter()
+                .skip(state.proc_scroll)
+                .take(proc_rows)
+                .enumerate()
+            {
+                let idx = state.proc_scroll + offset;
+                let p = row.proc;
+                let gpu_col = if row.display_gpu_mib > 0 {
+                    if row.display_gpu_kind.is_empty() {
+                        fmt_mib(row.display_gpu_mib)
+                    } else {
+                        format!("{} {}", fmt_mib(row.display_gpu_mib), row.display_gpu_kind)
+                    }
+                } else {
+                    "-".to_string()
+                };
+                let row_mem_pct = if row.has_children && !row.is_expanded && l.mem.total_kib > 0 {
+                    (row.display_rss_kib as f64 / l.mem.total_kib as f64) * 100.0
+                } else {
+                    p.mem_pct
+                };
+                let raw_cmd = if row.has_children && !row.is_expanded {
+                    let tail = p
+                        .cmdline
+                        .strip_prefix(&p.comm)
+                        .map(str::trim)
+                        .unwrap_or(&p.cmdline);
+                    if tail.is_empty() {
+                        format!("{}[+] {} (+{})", row.prefix, p.comm, row.descendants)
+                    } else {
+                        format!(
+                            "{}[+] {} (+{}) {}",
+                            row.prefix, p.comm, row.descendants, tail
+                        )
+                    }
+                } else if row.has_children {
+                    format!("{}[-] {}", row.prefix, p.cmdline)
+                } else {
+                    format!("{}{}", row.prefix, p.cmdline)
+                };
+                let cmd = trunc_chars(&raw_cmd, max_cmd);
+                let line = format!(
+                    "{:>7} {:<10} {:>7} {:>4.1}% | {:>10} {:>5.1}%  {}",
+                    p.pid,
+                    trunc_chars(&p.user, 10),
+                    fmt_kib(row.display_rss_kib),
+                    row_mem_pct,
+                    gpu_col,
+                    row.display_cpu_pct,
+                    cmd
+                );
+                if idx == state.selected_row && color {
+                    let _ = writeln!(out, "{rev}{line}{rst}");
+                } else {
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+        }
+    } else {
+        let procs = sorted_flat_procs(&l.processes, state.sort, &state.search_query);
+        sync_viewport(state, procs.len(), proc_rows);
+        if interactive {
+            let range_tag = if procs.len() > proc_rows {
+                let end = (state.proc_scroll + proc_rows).min(procs.len());
+                format!(" [{}-{}/{}]", state.proc_scroll + 1, end, procs.len())
+            } else {
+                String::new()
+            };
+            let base_hdr = format!("PROCESSES (by {sort_lbl}){range_tag}");
+            let search_suffix = format_search_badge(state, cols.saturating_sub(base_hdr.chars().count()), color);
+            let _ = writeln!(out, "\n{b}{base_hdr}{rst}{search_suffix}");
+        } else {
+            let _ = writeln!(out, "\n{b}PROCESSES (by {sort_lbl}){rst}");
+        }
+        let _ = writeln!(
+            out,
+            "{dim}    PID USER          HOST  MEM% |  GPU(TYPE)   CPU%  COMMAND{rst}"
+        );
+        if procs.is_empty() && interactive && !state.search_query.is_empty() {
+            let _ = writeln!(
+                out,
+                "{dim}  (no matching processes for '/{}'){rst}",
+                trunc_chars(&state.search_query, cols.saturating_sub(36).max(8))
+            );
+        } else {
+            for (offset, p) in procs
+                .iter()
+                .skip(state.proc_scroll)
+                .take(proc_rows)
+                .enumerate()
+            {
+                let idx = state.proc_scroll + offset;
+                let cmd = trunc_chars(&p.cmdline, max_cmd);
+                let gpu_col = if p.gpu_mem_mib > 0 {
+                    if p.gpu_kind.is_empty() {
+                        fmt_mib(p.gpu_mem_mib)
+                    } else {
+                        format!("{} {}", fmt_mib(p.gpu_mem_mib), p.gpu_kind)
+                    }
+                } else {
+                    "-".to_string()
+                };
+                let line = format!(
+                    "{:>7} {:<10} {:>7} {:>4.1}% | {:>10} {:>5.1}%  {}",
+                    p.pid,
+                    trunc_chars(&p.user, 10),
+                    fmt_kib(p.rss_kib),
+                    p.mem_pct,
+                    gpu_col,
+                    p.cpu_pct,
+                    cmd
+                );
+                if interactive && idx == state.selected_row && color {
+                    let _ = writeln!(out, "{rev}{line}{rst}");
+                } else {
+                    let _ = writeln!(out, "{line}");
+                }
+            }
+        }
     }
 
     if !snap.nodes.is_empty() {
@@ -653,6 +999,25 @@ pub fn render_snapshot_ext(
     }
 
     out
+}
+
+fn format_search_badge(state: &TuiState, avail_cols: usize, color: bool) -> String {
+    let (cyn, yel, rst) = if color {
+        ("\x1b[36m", "\x1b[33m", "\x1b[0m")
+    } else {
+        ("", "", "")
+    };
+    if state.search_active {
+        let raw = format!("  SEARCH: /{}_", state.search_query);
+        let clipped = trunc_chars(&raw, avail_cols);
+        format!("{yel}{clipped}{rst}")
+    } else if !state.search_query.is_empty() {
+        let raw = format!("  FILTER: /{} [BS:clr]", state.search_query);
+        let clipped = trunc_chars(&raw, avail_cols);
+        format!("{cyn}{clipped}{rst}")
+    } else {
+        String::new()
+    }
 }
 
 pub fn render_top_cli(snap: &DashboardSnapshot, limit: usize) -> String {
@@ -966,14 +1331,26 @@ pub fn render_ssh_cli(snap: &DashboardSnapshot, target: Option<&str>) -> String 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TuiKey {
-    Char(u8),
+    Char(char),
+    Enter,
+    Backspace,
     Esc,
     Up,
     Down,
     PageUp,
     PageDown,
+    CtrlC,
     #[cfg(any(unix, test))]
     Ignored,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TuiAction {
+    None,
+    Redraw,
+    RefreshNow,
+    ProbeSsh,
+    Quit,
 }
 
 #[cfg(any(unix, test))]
@@ -981,25 +1358,238 @@ fn parse_tui_key(buf: &[u8]) -> Option<TuiKey> {
     if buf.is_empty() {
         return None;
     }
-    if buf[0] == 0x1b {
-        if buf.len() == 1 {
-            return Some(TuiKey::Esc);
+    match buf[0] {
+        0x1b => {
+            if buf.len() == 1 {
+                return Some(TuiKey::Esc);
+            }
+            if buf.starts_with(b"\x1b[A") || buf.starts_with(b"\x1bOA") {
+                return Some(TuiKey::Up);
+            }
+            if buf.starts_with(b"\x1b[B") || buf.starts_with(b"\x1bOB") {
+                return Some(TuiKey::Down);
+            }
+            if buf.starts_with(b"\x1b[5~") {
+                return Some(TuiKey::PageUp);
+            }
+            if buf.starts_with(b"\x1b[6~") {
+                return Some(TuiKey::PageDown);
+            }
+            Some(TuiKey::Ignored)
         }
-        if buf.starts_with(b"\x1b[A") || buf.starts_with(b"\x1bOA") {
-            return Some(TuiKey::Up);
+        0x03 => Some(TuiKey::CtrlC),
+        b'\r' | b'\n' => Some(TuiKey::Enter),
+        0x7f | 0x08 => Some(TuiKey::Backspace),
+        b if b < 0x80 => {
+            if b.is_ascii_graphic() || b == b' ' {
+                Some(TuiKey::Char(b as char))
+            } else {
+                Some(TuiKey::Ignored)
+            }
         }
-        if buf.starts_with(b"\x1b[B") || buf.starts_with(b"\x1bOB") {
-            return Some(TuiKey::Down);
+        lead => {
+            let expected = if (lead & 0xe0) == 0xc0 {
+                2
+            } else if (lead & 0xf0) == 0xe0 {
+                3
+            } else if (lead & 0xf8) == 0xf0 {
+                4
+            } else {
+                return Some(TuiKey::Ignored);
+            };
+            if buf.len() < expected {
+                return Some(TuiKey::Ignored);
+            }
+            if let Ok(s) = std::str::from_utf8(&buf[..expected]) {
+                if let Some(ch) = s.chars().next() {
+                    if !ch.is_control() {
+                        return Some(TuiKey::Char(ch));
+                    }
+                }
+            }
+            Some(TuiKey::Ignored)
         }
-        if buf.starts_with(b"\x1b[5~") {
-            return Some(TuiKey::PageUp);
-        }
-        if buf.starts_with(b"\x1b[6~") {
-            return Some(TuiKey::PageDown);
-        }
-        return Some(TuiKey::Ignored);
     }
-    Some(TuiKey::Char(buf[0]))
+}
+
+pub(crate) fn handle_tui_key(
+    state: &mut TuiState,
+    key: TuiKey,
+    snap: Option<&DashboardSnapshot>,
+) -> TuiAction {
+    if key == TuiKey::CtrlC {
+        return TuiAction::Quit;
+    }
+
+    if state.search_active {
+        return match key {
+            TuiKey::Esc => {
+                state.search_active = false;
+                state.search_query.clear();
+                state.selected_row = 0;
+                state.proc_scroll = 0;
+                TuiAction::Redraw
+            }
+            TuiKey::Enter => {
+                state.search_active = false;
+                TuiAction::Redraw
+            }
+            TuiKey::Backspace => {
+                state.search_query.pop();
+                state.selected_row = 0;
+                state.proc_scroll = 0;
+                TuiAction::Redraw
+            }
+            TuiKey::Char(ch) if !ch.is_control() => {
+                if state.search_query.chars().count() < MAX_SEARCH_CHARS {
+                    state.search_query.push(ch);
+                    state.selected_row = 0;
+                    state.proc_scroll = 0;
+                }
+                TuiAction::Redraw
+            }
+            _ => TuiAction::None,
+        };
+    }
+
+    if state.show_help {
+        return match key {
+            TuiKey::Esc
+            | TuiKey::Enter
+            | TuiKey::Char('?')
+            | TuiKey::Char('h')
+            | TuiKey::Char('H')
+            | TuiKey::Char('q')
+            | TuiKey::Char('Q') => {
+                state.show_help = false;
+                TuiAction::Redraw
+            }
+            _ => TuiAction::None,
+        };
+    }
+
+    let total_rows = snap.map(|s| total_visible_rows(s, state)).unwrap_or(0);
+
+    match key {
+        TuiKey::Esc | TuiKey::Char('q') | TuiKey::Char('Q') => TuiAction::Quit,
+        TuiKey::Char('/') => {
+            state.search_active = true;
+            TuiAction::Redraw
+        }
+        TuiKey::Char('?') | TuiKey::Char('h') | TuiKey::Char('H') => {
+            state.show_help = true;
+            TuiAction::Redraw
+        }
+        TuiKey::Backspace => {
+            if !state.search_query.is_empty() {
+                state.search_query.clear();
+                state.selected_row = 0;
+                state.proc_scroll = 0;
+                TuiAction::Redraw
+            } else {
+                TuiAction::None
+            }
+        }
+        TuiKey::Up => {
+            state.selected_row = state.selected_row.saturating_sub(1);
+            TuiAction::Redraw
+        }
+        TuiKey::Down => {
+            if total_rows > 0 {
+                state.selected_row = (state.selected_row + 1).min(total_rows - 1);
+            }
+            TuiAction::Redraw
+        }
+        TuiKey::PageUp => {
+            state.selected_row = state.selected_row.saturating_sub(8);
+            TuiAction::Redraw
+        }
+        TuiKey::PageDown => {
+            if total_rows > 0 {
+                state.selected_row = (state.selected_row + 8).min(total_rows - 1);
+            }
+            TuiAction::Redraw
+        }
+        TuiKey::Char('m') | TuiKey::Char('M') => {
+            state.sort = SortBy::Mem;
+            state.selected_row = 0;
+            state.proc_scroll = 0;
+            TuiAction::Redraw
+        }
+        TuiKey::Char('c') | TuiKey::Char('C') => {
+            state.sort = SortBy::Cpu;
+            state.selected_row = 0;
+            state.proc_scroll = 0;
+            TuiAction::Redraw
+        }
+        TuiKey::Char('g') | TuiKey::Char('G') => {
+            state.sort = SortBy::Gpu;
+            state.selected_row = 0;
+            state.proc_scroll = 0;
+            TuiAction::Redraw
+        }
+        TuiKey::Char('p') | TuiKey::Char('P') => {
+            state.sort = SortBy::Pid;
+            state.selected_row = 0;
+            state.proc_scroll = 0;
+            TuiAction::Redraw
+        }
+        TuiKey::Char('t') | TuiKey::Char('T') => {
+            state.tree_mode = !state.tree_mode;
+            state.selected_row = 0;
+            state.proc_scroll = 0;
+            TuiAction::Redraw
+        }
+        TuiKey::Char('e') | TuiKey::Char('E') => {
+            if !state.tree_mode {
+                state.tree_mode = true;
+                state.expand_all = true;
+                state.expanded_pids.clear();
+            } else {
+                state.expand_all = !state.expand_all;
+                state.expanded_pids.clear();
+            }
+            TuiAction::Redraw
+        }
+        TuiKey::Enter => {
+            if state.tree_mode {
+                if let Some(s) = snap {
+                    let rows = build_tui_tree(&s.local.processes, state);
+                    if let Some(sel) = rows.get(state.selected_row) {
+                        if sel.has_children {
+                            let target_pid = sel.proc.pid;
+                            if state.expand_all {
+                                let keep: HashSet<u32> = rows
+                                    .iter()
+                                    .filter(|r| {
+                                        r.has_children
+                                            && r.is_expanded
+                                            && r.proc.pid != target_pid
+                                    })
+                                    .map(|r| r.proc.pid)
+                                    .collect();
+                                state.expand_all = false;
+                                state.expanded_pids = keep;
+                            } else if !state.expanded_pids.remove(&target_pid) {
+                                state.expanded_pids.insert(target_pid);
+                            }
+                            return TuiAction::Redraw;
+                        }
+                    }
+                }
+            }
+            TuiAction::None
+        }
+        TuiKey::Char(' ') => {
+            state.paused = !state.paused;
+            TuiAction::Redraw
+        }
+        TuiKey::Char('s') | TuiKey::Char('S') => TuiAction::ProbeSsh,
+        TuiKey::Char('r') | TuiKey::Char('R') => TuiAction::RefreshNow,
+        #[cfg(any(unix, test))]
+        TuiKey::Ignored => TuiAction::None,
+        TuiKey::CtrlC | TuiKey::Char(_) => TuiAction::None,
+    }
 }
 
 pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
@@ -1019,13 +1609,14 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
     }
     thread::sleep(Duration::from_millis(120));
 
-    let mut sort = SortBy::Mem;
-    let mut proc_scroll: usize = 0;
+    let mut state = TuiState::default();
     #[cfg(unix)]
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
-    let mut last_draw = Instant::now() - Duration::from_secs(10);
+    let mut last_sample = Instant::now() - Duration::from_secs(10);
     let mut last_snap: Option<DashboardSnapshot> = None;
+    let mut need_sample = true;
+    let mut need_redraw = false;
     #[cfg(unix)]
     let mut key_buf = [0u8; 8];
 
@@ -1035,7 +1626,8 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
         #[cfg(not(unix))]
         let resized = false;
 
-        if last_draw.elapsed() >= Duration::from_millis(interval_ms) {
+        let due = !state.paused && last_sample.elapsed() >= Duration::from_millis(interval_ms);
+        if need_sample || due {
             ssh_mgr.refresh_discovery();
             let (gpus, gpu_pid_mem) = gpu.sample();
             let local = proc.sample(&gpu_pid_mem);
@@ -1047,17 +1639,22 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
                 gpus,
                 nodes: ssh_mgr.snapshot_list(),
             };
-            let frame = render_snapshot_ext(&snap, sort, true, true, proc_scroll);
+            let (cols, rows) = term_size();
+            let frame = render_tui_frame_sized(&snap, &mut state, true, true, cols, rows);
             let _ = write!(stdout, "\x1b[H\x1b[2J{frame}");
             let _ = stdout.flush();
             last_snap = Some(snap);
-            last_draw = Instant::now();
-        } else if resized {
+            last_sample = Instant::now();
+            need_sample = false;
+            need_redraw = false;
+        } else if resized || need_redraw {
             if let Some(ref snap) = last_snap {
-                let frame = render_snapshot_ext(snap, sort, true, true, proc_scroll);
+                let (cols, rows) = term_size();
+                let frame = render_tui_frame_sized(snap, &mut state, true, true, cols, rows);
                 let _ = write!(stdout, "\x1b[H\x1b[2J{frame}");
                 let _ = stdout.flush();
             }
+            need_redraw = false;
         }
 
         let key_opt: Option<TuiKey> = {
@@ -1079,49 +1676,20 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
         };
 
         if let Some(k) = key_opt {
-            match k {
-                TuiKey::Esc | TuiKey::Char(b'q') | TuiKey::Char(b'Q') | TuiKey::Char(3) => break,
-                TuiKey::Up => {
-                    proc_scroll = proc_scroll.saturating_sub(1);
-                    last_draw = Instant::now() - Duration::from_secs(10);
-                }
-                TuiKey::Down => {
-                    proc_scroll = proc_scroll.saturating_add(1);
-                    last_draw = Instant::now() - Duration::from_secs(10);
-                }
-                TuiKey::PageUp => {
-                    proc_scroll = proc_scroll.saturating_sub(8);
-                    last_draw = Instant::now() - Duration::from_secs(10);
-                }
-                TuiKey::PageDown => {
-                    proc_scroll = proc_scroll.saturating_add(8);
-                    last_draw = Instant::now() - Duration::from_secs(10);
-                }
-                TuiKey::Char(b'm') | TuiKey::Char(b'M') => {
-                    sort = SortBy::Mem;
-                    proc_scroll = 0;
-                    last_draw = Instant::now() - Duration::from_secs(10);
-                }
-                TuiKey::Char(b'c') | TuiKey::Char(b'C') => {
-                    sort = SortBy::Cpu;
-                    proc_scroll = 0;
-                    last_draw = Instant::now() - Duration::from_secs(10);
-                }
-                TuiKey::Char(b'g') | TuiKey::Char(b'G') => {
-                    sort = SortBy::Gpu;
-                    proc_scroll = 0;
-                    last_draw = Instant::now() - Duration::from_secs(10);
-                }
-                TuiKey::Char(b'p') | TuiKey::Char(b'P') => {
+            match handle_tui_key(&mut state, k, last_snap.as_ref()) {
+                TuiAction::Quit => break,
+                TuiAction::Redraw => need_redraw = true,
+                TuiAction::ProbeSsh => {
+                    ssh_mgr.refresh_discovery();
                     ssh_mgr.probe_all_async();
-                    last_draw = Instant::now() - Duration::from_secs(10);
+                    need_sample = true;
                 }
-                TuiKey::Char(b'r') | TuiKey::Char(b'R') => {
-                    last_draw = Instant::now() - Duration::from_secs(10);
+                TuiAction::RefreshNow => {
+                    ssh_mgr.refresh_discovery();
+                    ssh_mgr.probe_all_async();
+                    need_sample = true;
                 }
-                #[cfg(any(unix, test))]
-                TuiKey::Ignored => {}
-                TuiKey::Char(_) => {}
+                TuiAction::None => {}
             }
         }
     }
@@ -1130,6 +1698,89 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procfs::{LocalSnapshot, MemInfo};
+
+    fn strip_ansi(s: &str) -> String {
+        let mut out = String::with_capacity(s.len());
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for ch in chars.by_ref() {
+                    if ch.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mk_proc(
+        pid: u32,
+        ppid: u32,
+        comm: &str,
+        cmdline: &str,
+        cwd: &str,
+        rss_kib: u64,
+        cpu_pct: f64,
+        gpu_mib: u64,
+        gpu_kind: &str,
+    ) -> ProcessInfo {
+        ProcessInfo {
+            pid,
+            ppid,
+            user: "alice".into(),
+            comm: comm.into(),
+            cmdline: cmdline.into(),
+            cwd: cwd.into(),
+            state: 'S',
+            threads: 1,
+            rss_kib,
+            swap_kib: 0,
+            mem_pct: (rss_kib as f64 / (16.0 * 1024.0 * 1024.0)) * 100.0,
+            cpu_pct,
+            gpu_mem_mib: gpu_mib,
+            gpu_kind: gpu_kind.into(),
+            gpu_devs: if gpu_mib > 0 { "G0".into() } else { String::new() },
+        }
+    }
+
+    fn mk_snap(processes: Vec<ProcessInfo>) -> DashboardSnapshot {
+        DashboardSnapshot {
+            timestamp_ms: 1,
+            interval_ms: 1000,
+            self_rss_kib: 2048,
+            local: LocalSnapshot {
+                hostname: "testbox".into(),
+                kernel: "6.8".into(),
+                uptime_sec: 100,
+                load_1: 0.2,
+                load_5: 0.2,
+                load_15: 0.2,
+                cpu_total_pct: 12.5,
+                cpu_cores_pct: vec![12.5; 4],
+                mem: MemInfo {
+                    total_kib: 16 * 1024 * 1024,
+                    used_kib: 4 * 1024 * 1024,
+                    available_kib: 12 * 1024 * 1024,
+                    cached_kib: 0,
+                    buffers_kib: 0,
+                    swap_total_kib: 0,
+                    swap_used_kib: 0,
+                },
+                proc_total: processes.len() as u32,
+                proc_running: 1,
+                command_groups: Vec::new(),
+                processes,
+            },
+            gpus: Vec::new(),
+            nodes: Vec::new(),
+        }
+    }
 
     #[test]
     fn tui_key_parser_distinguishes_arrows_from_bare_esc() {
@@ -1139,12 +1790,195 @@ mod tests {
         assert_eq!(parse_tui_key(b"\x1b[5~"), Some(TuiKey::PageUp));
         assert_eq!(parse_tui_key(b"\x1b[6~"), Some(TuiKey::PageDown));
         assert_eq!(parse_tui_key(b"\x1b[<64;10;10M"), Some(TuiKey::Ignored));
-        assert_eq!(parse_tui_key(b"q"), Some(TuiKey::Char(b'q')));
+        assert_eq!(parse_tui_key(b"q"), Some(TuiKey::Char('q')));
+        assert_eq!(parse_tui_key(b"\r"), Some(TuiKey::Enter));
+        assert_eq!(parse_tui_key(b"\x7f"), Some(TuiKey::Backspace));
+        assert_eq!(parse_tui_key(&[0x03]), Some(TuiKey::CtrlC));
+        assert_eq!(parse_tui_key("한".as_bytes()), Some(TuiKey::Char('한')));
+    }
+
+    #[test]
+    fn search_filters_by_comm_cmdline_cwd_and_pid_and_esc_unwinds() {
+        let snap = mk_snap(vec![
+            mk_proc(101, 1, "python", "python train.py --lr 1e-3", "/data/vision_exp", 500_000, 20.0, 2048, "C"),
+            mk_proc(202, 1, "chrome", "chrome --type=browser", "/home/alice", 800_000, 5.0, 256, "G"),
+            mk_proc(303, 1, "cargo", "cargo build --release", "/data/08_ncue", 200_000, 50.0, 0, ""),
+        ]);
+        let mut st = TuiState::default();
+
+        // Enter search mode with '/'
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('/'), Some(&snap)), TuiAction::Redraw);
+        assert!(st.search_active);
+
+        // Type "VISION_EXP" (matches cwd case-insensitively)
+        for ch in "VISION_EXP".chars() {
+            assert_eq!(handle_tui_key(&mut st, TuiKey::Char(ch), Some(&snap)), TuiAction::Redraw);
+        }
+        assert_eq!(st.search_query, "VISION_EXP");
+
+        // Commit with Enter (keeps query, exits search_active)
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Enter, Some(&snap)), TuiAction::Redraw);
+        assert!(!st.search_active);
+        assert_eq!(st.search_query, "VISION_EXP");
+
+        let frame = render_tui_frame_sized(&snap, &mut st, false, true, 100, 30);
+        assert!(frame.contains("FILTER: /VISION_EXP"), "frame: {frame}");
+        assert!(frame.contains("train.py"), "frame: {frame}");
+        assert!(!frame.contains("chrome"), "frame: {frame}");
+        assert!(!frame.contains("cargo"), "frame: {frame}");
+
+        // Backspace outside search clears committed filter
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Backspace, Some(&snap)), TuiAction::Redraw);
+        assert!(st.search_query.is_empty());
+
+        // Search by cmdline flag, then cancel with Esc (does NOT quit TUI)
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('/'), Some(&snap)), TuiAction::Redraw);
+        for ch in "--release".chars() {
+            handle_tui_key(&mut st, TuiKey::Char(ch), Some(&snap));
+        }
+        let active_frame = render_tui_frame_sized(&snap, &mut st, false, true, 100, 30);
+        assert!(active_frame.contains("SEARCH: /--release_"));
+        assert!(active_frame.contains("cargo build --release"));
+        assert!(!active_frame.contains("train.py"));
+
+        // Esc cancels active search without quitting
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Esc, Some(&snap)), TuiAction::Redraw);
+        assert!(!st.search_active);
+        assert!(st.search_query.is_empty());
+
+        // Search by PID and verify 48-char cap
+        handle_tui_key(&mut st, TuiKey::Char('/'), Some(&snap));
+        for ch in "202".chars() {
+            handle_tui_key(&mut st, TuiKey::Char(ch), Some(&snap));
+        }
+        handle_tui_key(&mut st, TuiKey::Enter, Some(&snap));
+        let pid_frame = render_tui_frame_sized(&snap, &mut st, false, true, 100, 30);
+        assert!(pid_frame.contains("chrome"), "pid_frame: {pid_frame}");
+        assert!(!pid_frame.contains("train.py"), "pid_frame: {pid_frame}");
+        handle_tui_key(&mut st, TuiKey::Backspace, Some(&snap));
+        handle_tui_key(&mut st, TuiKey::Char('/'), Some(&snap));
+        for _ in 0..60 {
+            handle_tui_key(&mut st, TuiKey::Char('a'), Some(&snap));
+        }
+        assert_eq!(st.search_query.chars().count(), MAX_SEARCH_CHARS);
+        handle_tui_key(&mut st, TuiKey::Esc, Some(&snap));
+
+        // Esc outside search/help quits TUI immediately
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Esc, Some(&snap)), TuiAction::Quit);
+    }
+
+    #[test]
+    fn tree_toggle_expand_all_and_enter_row_toggle() {
+        let snap = mk_snap(vec![
+            mk_proc(100, 1, "chrome", "chrome --root", "/home/alice", 200_000, 4.0, 100, "G"),
+            mk_proc(101, 100, "chrome", "chrome --renderer", "/home/alice", 500_000, 10.0, 900, "C+G"),
+            mk_proc(200, 1, "python", "python train.py", "/work", 100_000, 2.0, 4096, "C"),
+        ]);
+        let mut st = TuiState::default();
+        assert!(!st.tree_mode);
+
+        // Press 't' to enter tree view (collapsed by default)
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('t'), Some(&snap)), TuiAction::Redraw);
+        assert!(st.tree_mode);
+        let collapsed = render_tui_frame_sized(&snap, &mut st, false, true, 100, 30);
+        assert!(collapsed.contains("PROCESS TREE"), "collapsed: {collapsed}");
+        assert!(collapsed.contains("[+] chrome (+1)"), "collapsed: {collapsed}");
+        assert!(!collapsed.contains("--renderer"), "collapsed: {collapsed}");
+
+        // Move selection down to chrome (row 1, since python has 4096M GPU > chrome subtree)
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Down, Some(&snap)), TuiAction::Redraw);
+        assert_eq!(st.selected_row, 1);
+
+        // Press Enter to expand selected parent row (chrome pid 100)
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Enter, Some(&snap)), TuiAction::Redraw);
+        let expanded_one = render_tui_frame_sized(&snap, &mut st, false, true, 100, 30);
+        assert!(expanded_one.contains("[-] chrome --root"), "expanded_one: {expanded_one}");
+        assert!(expanded_one.contains("`-chrome --renderer"), "expanded_one: {expanded_one}");
+
+        // Press Enter again to collapse chrome back
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Enter, Some(&snap)), TuiAction::Redraw);
+        let collapsed_again = render_tui_frame_sized(&snap, &mut st, false, true, 100, 30);
+        assert!(collapsed_again.contains("[+] chrome (+1)"));
+        assert!(!collapsed_again.contains("--renderer"));
+
+        // Press 'e' to expand all, then 'e' again to collapse all
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('e'), Some(&snap)), TuiAction::Redraw);
+        assert!(st.expand_all);
+        let exp_all = render_tui_frame_sized(&snap, &mut st, false, true, 100, 30);
+        assert!(exp_all.contains("`-chrome --renderer"));
+
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('e'), Some(&snap)), TuiAction::Redraw);
+        assert!(!st.expand_all);
+        let col_all = render_tui_frame_sized(&snap, &mut st, false, true, 100, 30);
+        assert!(!col_all.contains("--renderer"));
+    }
+
+    #[test]
+    fn pid_sort_orders_ascending_and_space_toggles_pause() {
+        let snap = mk_snap(vec![
+            mk_proc(500, 1, "bigmem", "bigmem", "/tmp", 900_000, 1.0, 0, ""),
+            mk_proc(42, 1, "lowpid", "lowpid", "/tmp", 10_000, 1.0, 0, ""),
+            mk_proc(250, 1, "midpid", "midpid", "/tmp", 50_000, 1.0, 0, ""),
+        ]);
+        let mut st = TuiState::default();
+
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('p'), Some(&snap)), TuiAction::Redraw);
+        assert_eq!(st.sort, SortBy::Pid);
+        let frame = render_tui_frame_sized(&snap, &mut st, false, true, 100, 30);
+        assert!(frame.contains("PROCESSES (by PID)"), "frame: {frame}");
+        let pos_42 = frame.find("lowpid").unwrap();
+        let pos_250 = frame.find("midpid").unwrap();
+        let pos_500 = frame.find("bigmem").unwrap();
+        assert!(pos_42 < pos_250 && pos_250 < pos_500);
+
+        // Space toggles pause without conflicting with 'p' (PID sort)
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char(' '), Some(&snap)), TuiAction::Redraw);
+        assert!(st.paused);
+        let paused_frame = render_tui_frame_sized(&snap, &mut st, false, true, 100, 30);
+        assert!(paused_frame.contains("[PAUSED]"));
+    }
+
+    #[test]
+    fn help_overlay_fits_80x24_and_esc_dismisses_before_quit() {
+        let snap = mk_snap(vec![mk_proc(10, 1, "init", "init", "/", 1024, 0.1, 0, "")]);
+        let mut st = TuiState::default();
+
+        // Open help with '?'
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('?'), Some(&snap)), TuiAction::Redraw);
+        assert!(st.show_help);
+
+        let help_ansi = render_tui_frame_sized(&snap, &mut st, true, true, 80, 24);
+        let help_plain = strip_ansi(&help_ansi);
+        let lines: Vec<&str> = help_plain.lines().collect();
+        assert!(lines.len() <= 24, "help height {} > 24:\n{help_plain}", lines.len());
+        for (i, line) in lines.iter().enumerate() {
+            assert!(
+                line.chars().count() <= 80,
+                "help line {i} width {} > 80: {line}",
+                line.chars().count()
+            );
+        }
+        assert!(help_plain.contains("Inline search"));
+        assert!(help_plain.contains("FLAT <-> TREE"));
+        assert!(help_plain.contains("m / c / g / p"));
+        assert!(help_plain.contains("Space"));
+
+        // Esc closes help instead of quitting
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Esc, Some(&snap)), TuiAction::Redraw);
+        assert!(!st.show_help);
+
+        // Open help with 'h', close with 'q' without quitting
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('h'), Some(&snap)), TuiAction::Redraw);
+        assert!(st.show_help);
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Char('q'), Some(&snap)), TuiAction::Redraw);
+        assert!(!st.show_help);
+
+        // Next Esc quits immediately
+        assert_eq!(handle_tui_key(&mut st, TuiKey::Esc, Some(&snap)), TuiAction::Quit);
     }
 
     #[test]
     fn renders_multi_gpu_summary_offline_cpu_and_80col_hint() {
-        use crate::procfs::{LocalSnapshot, MemInfo};
         use crate::ssh::RemoteNodeSnapshot;
 
         let make_gpu = |idx: u32, used: u64, total: u64| GpuInfo {
@@ -1241,6 +2075,11 @@ mod tests {
         // Interactive hint line fits within 80 columns
         let hint_line = tui_out.lines().find(|l| l.contains("[q/Esc]")).unwrap();
         assert!(hint_line.chars().count() <= 80, "hint len {}: {hint_line}", hint_line.chars().count());
+
+        // Non-interactive render_snapshot has no interactive hints
+        let once_out = render_snapshot(&snap, SortBy::Mem, false);
+        assert!(!once_out.contains("[q/Esc]"));
+        assert!(!once_out.contains("[?]help"));
 
         // 2. Multi-GPU aggregation & offline --% in render_ssh_cli
         let ssh_out = render_ssh_cli(&snap, None);

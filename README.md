@@ -56,20 +56,21 @@ Get-FileHash .\ncue-windows-x86_64.exe -Algorithm SHA256
 Copy-Item .\ncue-windows-x86_64.exe "$env:USERPROFILE\bin\ncue.exe"
 ```
 
-## Keyboard Shortcuts (Native GUI & Web UI)
+## Keyboard Shortcuts (Native GUI, TUI & Web UI)
 
 | Key | Action |
 |---|---|
-| `/` | Inline search across PID, command, cmdline, and `cwd` |
+| `/` | Inline search across PID, command, cmdline, `cwd`, and user |
 | `?` / `h` | Toggle shortcut reference overlay |
 | `1` / `2` | Switch between LOCAL dashboard and SSH overview (GUI) |
-| `m` / `c` / `g` / `p` | Sort by MEM / CPU / GPU / PID (GUI) |
+| `m` / `c` / `g` / `p` | Sort by MEM / CPU / GPU / PID (GUI & TUI) |
 | `t` / `e` | Toggle TREE vs FLAT / Expand or collapse all |
-| `s` | Discover and re-probe all SSH nodes (GUI) |
+| `Enter` | Commit active search; in TUI Tree mode, expand/collapse selected row |
+| `s` / `r` | Discover & re-probe all SSH nodes (`r` also forces immediate TUI refresh) |
 | `Space` | Pause / resume live telemetry |
 | `w` | Open embedded TypeScript Web dashboard (GUI) |
-| `Backspace` | Clear filter/search or return from ProxyJump node (GUI) |
-| `Up` / `Down` / Wheel | Scroll hovered panel (Groups, Slurm Nodes/Jobs, Process Tree, TUI) |
+| `Backspace` | Clear active search/filter or return from ProxyJump node (GUI) |
+| `Up` / `Down` / `PgUp` / `PgDn` / Wheel | Navigate / scroll hovered panel or TUI process list |
 | `Esc` / `q` | Close help/search modal, or close window / quit TUI |
 
 ## Prerequisites (Building from Source)
