@@ -39,11 +39,14 @@ const WS_VISIBLE: Dword = 0x1000_0000;
 const CW_USEDEFAULT: i32 = -2_147_483_648;
 const SW_SHOW: i32 = 5;
 const IDC_ARROW: usize = 32512;
+const IDC_HAND: usize = 32649;
+const HTCLIENT: u16 = 1;
 
 const WM_DESTROY: Uint = 0x0002;
 const WM_SIZE: Uint = 0x0005;
 const WM_PAINT: Uint = 0x000F;
 const WM_ERASEBKGND: Uint = 0x0014;
+const WM_SETCURSOR: Uint = 0x0020;
 const WM_KEYDOWN: Uint = 0x0100;
 const WM_CHAR: Uint = 0x0102;
 const WM_TIMER: Uint = 0x0113;
@@ -171,6 +174,7 @@ extern "system" {
     fn EndPaint(hwnd: Hwnd, ps: *const PaintStruct) -> Bool;
     fn FillRect(hdc: Hdc, rect: *const Rect, brush: Hbrush) -> i32;
     fn LoadCursorW(inst: Hinstance, name: *const u16) -> Hcursor;
+    fn SetCursor(cursor: Hcursor) -> Hcursor;
     fn SetTimer(hwnd: Hwnd, id: usize, elapse: Uint, func: *mut c_void) -> usize;
     fn KillTimer(hwnd: Hwnd, id: usize) -> Bool;
     fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> isize;
@@ -338,6 +342,7 @@ struct UiState {
     mouse_x: i32,
     mouse_y: i32,
     hovered_id: Option<u64>,
+    hovered_hit: Option<usize>,
     tracking_mouse: bool,
 }
 
@@ -353,6 +358,8 @@ struct AppContext {
     font_reg: Hfont,
     font_bold: Hfont,
     font_big: Hfont,
+    cursor_arrow: Hcursor,
+    cursor_hand: Hcursor,
 }
 
 struct Canvas {
@@ -360,6 +367,8 @@ struct Canvas {
     font_reg: Hfont,
     font_bold: Hfont,
     font_big: Hfont,
+    mouse_x: i32,
+    mouse_y: i32,
     hits: Vec<HitRect>,
     hovers: Vec<HoverZone>,
 }
@@ -430,6 +439,14 @@ impl Canvas {
         }
     }
 
+    fn is_hovered(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        self.mouse_x >= x
+            && self.mouse_x <= x + w
+            && self.mouse_y >= y
+            && self.mouse_y <= y + h
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn text_trunc(
         &self,
         x: i32,
@@ -457,6 +474,7 @@ impl Canvas {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn button(
         &mut self,
         x: i32,
@@ -467,9 +485,22 @@ impl Canvas {
         active: bool,
         action: HitAction,
     ) {
-        let bg = if active { ACCENT } else { PANEL2 };
+        let hovered = self.is_hovered(x, y, w, h);
+        let bg = if active {
+            ACCENT
+        } else if hovered {
+            rgb(0x1f2b3c)
+        } else {
+            PANEL2
+        };
         let fg = if active { rgb(0x04131c) } else { TEXT };
-        let brd = if active { ACCENT } else { BORDER };
+        let brd = if active {
+            if hovered { TEXT } else { ACCENT }
+        } else if hovered {
+            ACCENT
+        } else {
+            BORDER
+        };
         self.fill(x, y, w, h, bg);
         self.stroke(x, y, w, h, brd);
         let tw = (label.len() as i32) * 8;
@@ -609,6 +640,13 @@ pub fn run_native_win_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
     let font_reg = make_mono_font(15, FW_NORMAL);
     let font_bold = make_mono_font(15, FW_BOLD);
     let font_big = make_mono_font(24, FW_BOLD);
+    let cursor_arrow = unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16) };
+    let cursor_hand_raw = unsafe { LoadCursorW(std::ptr::null_mut(), IDC_HAND as *const u16) };
+    let cursor_hand = if cursor_hand_raw.is_null() {
+        cursor_arrow
+    } else {
+        cursor_hand_raw
+    };
 
     let mut ctx = Box::new(AppContext {
         snap: shared_snap,
@@ -639,6 +677,7 @@ pub fn run_native_win_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
             mouse_x: -1,
             mouse_y: -1,
             hovered_id: None,
+            hovered_hit: None,
             tracking_mouse: false,
         },
         hits: Vec::new(),
@@ -646,6 +685,8 @@ pub fn run_native_win_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
         font_reg,
         font_bold,
         font_big,
+        cursor_arrow,
+        cursor_hand,
     });
 
     let class_name = to_wide("NcueNativeWindowClass");
@@ -660,7 +701,7 @@ pub fn run_native_win_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
         cb_wnd_extra: 0,
         h_instance: hinst,
         h_icon: std::ptr::null_mut(),
-        h_cursor: unsafe { LoadCursorW(std::ptr::null_mut(), IDC_ARROW as *const u16) },
+        h_cursor: cursor_arrow,
         hbr_background: std::ptr::null_mut(),
         lpsz_menu_name: std::ptr::null(),
         lpsz_class_name: class_name.as_ptr(),
@@ -735,6 +776,14 @@ pub fn run_native_win_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
     Ok(())
 }
 
+fn hit_index_at(hits: &[HitRect], mx: i32, my: i32) -> Option<usize> {
+    if mx < 0 || my < 0 {
+        return None;
+    }
+    hits.iter()
+        .position(|h| mx >= h.x && mx <= h.x + h.w && my >= h.y && my <= h.y + h.h)
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: Hwnd,
     msg: Uint,
@@ -753,6 +802,19 @@ unsafe extern "system" fn wnd_proc(
 
     match msg {
         WM_ERASEBKGND => 1,
+        WM_SETCURSOR => {
+            let hit_test = ((lp as u32) & 0xffff) as u16;
+            if hit_test == HTCLIENT {
+                let over_hit = ctx.ui.hovered_hit.is_some();
+                SetCursor(if over_hit {
+                    ctx.cursor_hand
+                } else {
+                    ctx.cursor_arrow
+                });
+                return 1;
+            }
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_TIMER => {
             if ctx.dirty.swap(false, Ordering::Acquire) {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
@@ -785,21 +847,40 @@ unsafe extern "system" fn wnd_proc(
                 .iter()
                 .find(|z| mx >= z.x && mx <= z.x + z.w && my >= z.y && my <= z.y + z.h)
                 .map(|z| z.id);
-            if next_hover != ctx.ui.hovered_id {
+            let next_hit = hit_index_at(&ctx.hits, mx, my);
+            if next_hit.is_some() != ctx.ui.hovered_hit.is_some() {
+                SetCursor(if next_hit.is_some() {
+                    ctx.cursor_hand
+                } else {
+                    ctx.cursor_arrow
+                });
+            }
+            if next_hover != ctx.ui.hovered_id || next_hit != ctx.ui.hovered_hit {
                 ctx.ui.hovered_id = next_hover;
+                ctx.ui.hovered_hit = next_hit;
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
         }
         WM_MOUSELEAVE => {
             ctx.ui.tracking_mouse = false;
-            if ctx.ui.hovered_id.is_some() {
+            ctx.ui.mouse_x = -1;
+            ctx.ui.mouse_y = -1;
+            if ctx.ui.hovered_id.is_some() || ctx.ui.hovered_hit.is_some() {
                 ctx.ui.hovered_id = None;
+                ctx.ui.hovered_hit = None;
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
             0
         }
         WM_LBUTTONDOWN => {
+            if ctx.ui.show_help {
+                ctx.ui.show_help = false;
+                ctx.ui.hovered_id = None;
+                ctx.ui.hovered_hit = None;
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                return 0;
+            }
             let mx = ((lp as i32) & 0xffff) as i16 as i32;
             let my = (((lp as i32) >> 16) & 0xffff) as i16 as i32;
             let mut chosen: Option<HitAction> = None;
@@ -816,6 +897,9 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_MOUSEWHEEL => {
+            if ctx.ui.show_help {
+                return 0;
+            }
             let delta = ((wp >> 16) as u16) as i16;
             let mx = ctx.ui.mouse_x;
             let my = ctx.ui.mouse_y;
@@ -886,12 +970,10 @@ unsafe extern "system" fn wnd_proc(
                     }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
-                0x0D => {
+                0x0D if ctx.ui.search_active => {
                     // VK_RETURN
-                    if ctx.ui.search_active {
-                        ctx.ui.search_active = false;
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
-                    }
+                    ctx.ui.search_active = false;
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 VK_UP => {
                     if ctx.ui.tab == ViewTab::Local {
@@ -910,11 +992,19 @@ unsafe extern "system" fn wnd_proc(
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 VK_PRIOR => {
-                    ctx.ui.proc_scroll = ctx.ui.proc_scroll.saturating_sub(10);
+                    if ctx.ui.tab == ViewTab::Local {
+                        ctx.ui.proc_scroll = ctx.ui.proc_scroll.saturating_sub(10);
+                    } else {
+                        ctx.ui.node_scroll = ctx.ui.node_scroll.saturating_sub(10);
+                    }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 VK_NEXT => {
-                    ctx.ui.proc_scroll = ctx.ui.proc_scroll.saturating_add(10);
+                    if ctx.ui.tab == ViewTab::Local {
+                        ctx.ui.proc_scroll = ctx.ui.proc_scroll.saturating_add(10);
+                    } else {
+                        ctx.ui.node_scroll = ctx.ui.node_scroll.saturating_add(10);
+                    }
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
                 _ => {}
@@ -922,13 +1012,18 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_CHAR => {
-            let ch = (wp as u32) as u8 as char;
+            let Some(ch) = u32::try_from(wp).ok().and_then(char::from_u32) else {
+                return 0;
+            };
             if ctx.ui.search_active {
-                if (0x20..=0x7e).contains(&(ch as u8)) && ctx.ui.search_query.len() < 48 {
+                if !ch.is_control() && ctx.ui.search_query.chars().count() < 48 {
                     ctx.ui.search_query.push(ch);
                     ctx.ui.proc_scroll = 0;
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                 }
+                return 0;
+            }
+            if wp > 0x7f || !ch.is_ascii() {
                 return 0;
             }
             match ch {
@@ -961,27 +1056,51 @@ unsafe extern "system" fn wnd_proc(
         WM_PAINT => {
             let mut ps: PaintStruct = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
+            if hdc.is_null() {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             let mut rc = Rect::default();
             GetClientRect(hwnd, &mut rc);
             let w = (rc.right - rc.left).max(760);
             let h = (rc.bottom - rc.top).max(480);
 
             let mem_dc = CreateCompatibleDC(hdc);
+            if mem_dc.is_null() {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             let bmp = CreateCompatibleBitmap(hdc, w, h);
+            if bmp.is_null() {
+                DeleteDC(mem_dc);
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             let old_bmp = SelectObject(mem_dc, bmp);
             SetBkMode(mem_dc, TRANSPARENT);
 
             let snap = ctx.snap.lock().unwrap();
+            let (render_mx, render_my) = if ctx.ui.show_help {
+                (-1, -1)
+            } else {
+                (ctx.ui.mouse_x, ctx.ui.mouse_y)
+            };
             let mut canvas = Canvas {
                 hdc: mem_dc,
                 font_reg: ctx.font_reg,
                 font_bold: ctx.font_bold,
                 font_big: ctx.font_big,
+                mouse_x: render_mx,
+                mouse_y: render_my,
                 hits: Vec::with_capacity(96),
                 hovers: Vec::with_capacity(96),
             };
             render_frame(&mut canvas, w, h, &snap, &mut ctx.ui);
             if ctx.ui.show_help {
+                canvas.hits.clear();
+                canvas.hovers.clear();
+                canvas.mouse_x = ctx.ui.mouse_x;
+                canvas.mouse_y = ctx.ui.mouse_y;
                 draw_help_overlay(&mut canvas, w, h);
             } else if let Some(hid) = ctx.ui.hovered_id {
                 if let Some(zone) = canvas.hovers.iter().find(|z| z.id == hid).cloned() {
@@ -990,6 +1109,7 @@ unsafe extern "system" fn wnd_proc(
             }
             ctx.hits = canvas.hits;
             ctx.hovers = canvas.hovers;
+            ctx.ui.hovered_hit = hit_index_at(&ctx.hits, ctx.ui.mouse_x, ctx.ui.mouse_y);
             drop(snap);
 
             BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
@@ -1007,15 +1127,25 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
+fn reset_host_view_state(ui: &mut UiState) {
+    ui.group_filter = None;
+    ui.search_query.clear();
+    ui.search_active = false;
+    ui.expanded_pids.clear();
+    ui.proc_scroll = 0;
+    ui.group_scroll = 0;
+    ui.slurm_node_scroll = 0;
+    ui.slurm_job_scroll = 0;
+    ui.hovered_id = None;
+}
+
 fn apply_action(ctx: &mut AppContext, action: HitAction) {
     match action {
         HitAction::Tab(t) => ctx.ui.tab = t,
         HitAction::FocusLocal => {
             ctx.ui.tab = ViewTab::Local;
             ctx.ui.active_remote = None;
-            ctx.ui.group_filter = None;
-            ctx.ui.expanded_pids.clear();
-            ctx.ui.proc_scroll = 0;
+            reset_host_view_state(&mut ctx.ui);
             *ctx.focused_remote.lock().unwrap() = None;
         }
         HitAction::FocusRemote(alias) => {
@@ -1023,9 +1153,7 @@ fn apply_action(ctx: &mut AppContext, action: HitAction) {
             let changed = ctx.ui.active_remote.as_deref() != Some(alias.as_str());
             ctx.ui.active_remote = Some(alias.clone());
             if changed {
-                ctx.ui.group_filter = None;
-                ctx.ui.expanded_pids.clear();
-                ctx.ui.proc_scroll = 0;
+                reset_host_view_state(&mut ctx.ui);
             }
             *ctx.focused_remote.lock().unwrap() = Some(alias.clone());
             ctx.ssh_mgr.probe_one_async(&alias);
@@ -1036,9 +1164,7 @@ fn apply_action(ctx: &mut AppContext, action: HitAction) {
             let changed = ctx.ui.active_remote.as_deref() != Some(alias.as_str());
             ctx.ui.active_remote = Some(alias.clone());
             if changed {
-                ctx.ui.group_filter = None;
-                ctx.ui.expanded_pids.clear();
-                ctx.ui.proc_scroll = 0;
+                reset_host_view_state(&mut ctx.ui);
             }
             *ctx.focused_remote.lock().unwrap() = Some(alias.clone());
             ctx.ssh_mgr.probe_one_async(&alias);
@@ -1392,15 +1518,25 @@ fn render_host_dashboard(
         )
     };
     c.text(cx + 12, kpi_y + 54, &cpu_big, cpu_big_clr, c.font_big);
+    let max_task_px = (cpu_w - 98).max(0);
     let task_lbl = if remote_online {
-        format!("{} tasks ({} run)", l.proc_total, l.proc_running)
+        let full = format!("{} tasks ({} run)", l.proc_total, l.proc_running);
+        if (full.len() as i32) * 8 <= max_task_px {
+            full
+        } else {
+            format!("{}t ({}r)", l.proc_total, l.proc_running)
+        }
     } else {
         "waiting...".to_string()
     };
-    c.text(
-        cx + cpu_w - (task_lbl.len() as i32) * 8 - 12,
+    let task_w = ((task_lbl.len() as i32) * 8).min(max_task_px);
+    let task_x = (cx + cpu_w - task_w - 12).max(cx + 86);
+    c.text_trunc(
+        task_x,
         kpi_y + 52,
         &task_lbl,
+        (cx + cpu_w - task_x - 12).max(0),
+        8,
         MUTED,
         c.font_reg,
     );
@@ -1415,6 +1551,7 @@ fn render_host_dashboard(
         let n_cores = l.cpu_cores_pct.len().max(1);
         let slot = ((chart_w - 4) / n_cores as i32).max(3);
         let bw = (slot - 2).max(2);
+        let mut drawn = 0usize;
         for (i, &pct) in l.cpu_cores_pct.iter().enumerate() {
             let bx = chart_x + 2 + (i as i32) * slot;
             if bx + bw > chart_x + chart_w - 2 {
@@ -1423,6 +1560,17 @@ fn render_host_dashboard(
             let bh =
                 (((pct.clamp(0.0, 100.0) / 100.0) * (chart_h - 6) as f64).round() as i32).max(2);
             c.fill(bx, chart_y + chart_h - 3 - bh, bw, bh, pct_color(pct));
+            drawn += 1;
+        }
+        if drawn < l.cpu_cores_pct.len() {
+            let rem = l.cpu_cores_pct.len() - drawn;
+            let badge = format!("+{rem}");
+            let badge_w = (badge.len() as i32) * 8 + 8;
+            let bx = chart_x + chart_w - badge_w - 3;
+            let by = chart_y + 3;
+            c.fill(bx, by, badge_w, 16, rgb(0x0d1520));
+            c.stroke(bx, by, badge_w, 16, BORDER);
+            c.text(bx + 4, by + 13, &badge, ACCENT, c.font_bold);
         }
     } else if remote_online {
         c.bar(chart_x + 8, chart_y + 14, chart_w - 16, 12, l.cpu_total_pct, pct_color(l.cpu_total_pct));
@@ -1675,18 +1823,22 @@ fn render_host_dashboard(
             "-".to_string()
         };
         let right_lbl = format!("H:{} | G:{gpu_part}", fmt_kib(g.rss_kib));
-        let rw = (right_lbl.len() as i32) * 8;
-        c.text_trunc(lx + 14, ry + 15, &name_lbl, left_w - rw - 34, 8, TEXT, c.font_bold);
-        c.text(
-            lx + left_w - rw - 14,
+        let max_right_w = (left_w - 118).max(24);
+        let rw = ((right_lbl.len() as i32) * 8).min(max_right_w);
+        let name_max_w = (left_w - rw - 38).max(80);
+        c.text_trunc(lx + 14, ry + 15, &name_lbl, name_max_w, 8, TEXT, c.font_bold);
+        c.text_trunc(
+            lx + left_w - rw - 16,
             ry + 15,
             &right_lbl,
+            rw,
+            8,
             if g.gpu_mem_mib > 0 { GPU_TEXT } else { ACCENT },
             c.font_reg,
         );
 
         let bx = lx + 14;
-        let bw = left_w - 28;
+        let bw = left_w - 30;
         let half = (bw - 6) / 2;
         let by = ry + 23;
         let host_pct = (g.rss_kib as f64 / max_host_kib as f64) * 100.0;
@@ -1702,7 +1854,7 @@ fn render_host_dashboard(
         c.hits.push(HitRect {
             x: lx + 8,
             y: ry,
-            w: left_w - 16,
+            w: left_w - 20,
             h: row_h - 4,
             action: HitAction::SelectGroup(g.name.clone()),
         });
@@ -1710,7 +1862,7 @@ fn render_host_dashboard(
             id: 0x1000_0000_u64 | (g.top_pid as u64),
             x: lx + 8,
             y: ry,
-            w: left_w - 16,
+            w: left_w - 20,
             h: row_h - 4,
             title: format!("{} (x{}, top PID {})", g.name, g.count, g.top_pid),
             stats: format!(
@@ -1986,10 +2138,12 @@ fn render_host_dashboard(
             SortBy::Pid => procs.sort_by_key(|p| p.pid),
         }
 
-        c.text(
+        c.text_trunc(
             rx + 12,
             hdr_y,
             "    PID USER       HOST   MEM%  SWAP   CPU%   GPU(TYPE) THR COMMAND",
+            right_w - 24,
+            8,
             MUTED,
             c.font_bold,
         );
@@ -2049,7 +2203,7 @@ fn render_host_dashboard(
             } else {
                 TEXT
             };
-            c.text(rx + 12, py, &prefix, row_clr, c.font_reg);
+            c.text_trunc(rx + 12, py, &prefix, right_w - 24, 8, row_clr, c.font_reg);
             let cmd_x = rx + 12 + (prefix.len() as i32) * 8;
             c.text_trunc(cmd_x, py, &p.cmdline, rx + right_w - cmd_x - 10, 8, MUTED, c.font_reg);
 
@@ -2088,8 +2242,31 @@ fn render_host_dashboard(
     let mut nx = pad + 72;
     let is_local_active = ui.active_remote.is_none();
     let local_pill_w = 68;
-    c.fill(nx, fy + 9, local_pill_w, 28, if is_local_active { ACCENT_BG } else { PANEL2 });
-    c.stroke(nx, fy + 9, local_pill_w, 28, if is_local_active { ACCENT } else { BORDER });
+    let local_hov = c.is_hovered(nx, fy + 9, local_pill_w, 28);
+    c.fill(
+        nx,
+        fy + 9,
+        local_pill_w,
+        28,
+        if is_local_active {
+            ACCENT_BG
+        } else if local_hov {
+            rgb(0x1f2b3c)
+        } else {
+            PANEL2
+        },
+    );
+    c.stroke(
+        nx,
+        fy + 9,
+        local_pill_w,
+        28,
+        if is_local_active || local_hov {
+            ACCENT
+        } else {
+            BORDER
+        },
+    );
     c.fill(nx + 8, fy + 19, 8, 8, OK);
     c.text(nx + 20, fy + 27, "LOCAL", TEXT, c.font_bold);
     c.hits.push(HitRect {
@@ -2140,13 +2317,26 @@ fn render_host_dashboard(
             if nx + pw > w - pad - reserve {
                 break;
             }
-            c.fill(nx, fy + 9, pw, 28, if is_sel { ACCENT_BG } else { PANEL2 });
-            c.stroke(
+            let is_hov = c.is_hovered(nx, fy + 9, pw, 28);
+            c.fill(
                 nx,
                 fy + 9,
                 pw,
                 28,
                 if is_sel {
+                    ACCENT_BG
+                } else if is_hov {
+                    rgb(0x1f2b3c)
+                } else {
+                    PANEL2
+                },
+            );
+            c.stroke(
+                nx,
+                fy + 9,
+                pw,
+                28,
+                if is_sel || is_hov {
                     ACCENT
                 } else if n.active_sessions > 0 {
                     OK
@@ -2221,10 +2411,15 @@ fn render_slurm_band(
         slurm.total_gpus,
     );
     c.panel(x, y, left_w, h, "SLURM NODES (click -> ProxyJump)", &sum_lbl);
+    let compact_slurm = left_w < 430;
     c.text_trunc(
         x + 12,
         y + 39,
-        "NODE      PART      STATE     CPU       MEM           GPU",
+        if compact_slurm {
+            "NODE     PART    STATE   CPU    MEM       GPU"
+        } else {
+            "NODE      PART      STATE     CPU       MEM           GPU"
+        },
         left_w - 24,
         8,
         MUTED,
@@ -2255,9 +2450,6 @@ fn render_slurm_band(
 
         let st_clr = slurm_state_color(&sn.state);
         c.fill(x + 12, ny + 7, 7, 7, st_clr);
-        c.text(x + 24, ny + 15, &trunc_chars(&sn.name, 8), TEXT, c.font_bold);
-        c.text(x + 92, ny + 15, &trunc_chars(&sn.partitions, 8), MUTED, c.font_reg);
-        c.text(x + 168, ny + 15, &trunc_chars(&sn.state, 8), st_clr, c.font_bold);
 
         let cpu_pct = if sn.cpu_total > 0 {
             (sn.cpu_alloc as f64 / sn.cpu_total as f64) * 100.0
@@ -2265,11 +2457,6 @@ fn render_slurm_band(
             0.0
         };
         let cpu_s = format!("{:>2}/{:<3}", sn.cpu_alloc, sn.cpu_total);
-        c.text(x + 240, ny + 15, &cpu_s, pct_color(cpu_pct), c.font_reg);
-        if left_w >= 540 {
-            c.bar(x + 292, ny + 8, 34, 6, cpu_pct, pct_color(cpu_pct));
-        }
-
         let mem_pct = if sn.mem_total_mib > 0 {
             (sn.mem_alloc_mib as f64 / sn.mem_total_mib as f64) * 100.0
         } else {
@@ -2280,18 +2467,46 @@ fn render_slurm_band(
             sn.mem_alloc_mib as f64 / 1024.0,
             sn.mem_total_mib as f64 / 1024.0
         );
-        let mem_x = if left_w >= 540 { x + 334 } else { x + 300 };
-        c.text(mem_x, ny + 15, &format!("{:<9}", mem_s), pct_color(mem_pct), c.font_reg);
+        let mem_x = if compact_slurm {
+            c.text(x + 24, ny + 15, &trunc_chars(&sn.name, 7), TEXT, c.font_bold);
+            c.text(x + 84, ny + 15, &trunc_chars(&sn.partitions, 7), MUTED, c.font_reg);
+            c.text(x + 144, ny + 15, &trunc_chars(&sn.state, 7), st_clr, c.font_bold);
+            c.text(x + 204, ny + 15, &cpu_s, pct_color(cpu_pct), c.font_reg);
+            x + 256
+        } else {
+            c.text(x + 24, ny + 15, &trunc_chars(&sn.name, 8), TEXT, c.font_bold);
+            c.text(x + 92, ny + 15, &trunc_chars(&sn.partitions, 8), MUTED, c.font_reg);
+            c.text(x + 168, ny + 15, &trunc_chars(&sn.state, 8), st_clr, c.font_bold);
+            c.text(x + 240, ny + 15, &cpu_s, pct_color(cpu_pct), c.font_reg);
+            if left_w >= 540 {
+                c.bar(x + 292, ny + 8, 34, 6, cpu_pct, pct_color(cpu_pct));
+                x + 334
+            } else {
+                x + 300
+            }
+        };
 
-        let gpu_x = mem_x + 82;
+        let gpu_x = (mem_x + 82).min(x + left_w - 48);
+        let mem_max_px = (gpu_x - mem_x - 6).max(16);
+        c.text_trunc(mem_x, ny + 15, &mem_s, mem_max_px, 8, pct_color(mem_pct), c.font_reg);
+
         let gpu_s = if sn.gpu_total > 0 {
             format!("{}/{}", sn.gpu_used, sn.gpu_total)
         } else {
             "-".to_string()
         };
-        c.text(gpu_x, ny + 15, &gpu_s, if sn.gpu_used > 0 { GPU_TEXT } else { MUTED }, c.font_bold);
-        if sn.ssh_ok && gpu_x + 40 < x + left_w - 12 {
-            c.text(gpu_x + 36, ny + 15, "[SSH]", OK, c.font_bold);
+        c.text_trunc(
+            gpu_x,
+            ny + 15,
+            &gpu_s,
+            (x + left_w - gpu_x - 12).max(16),
+            8,
+            if sn.gpu_used > 0 { GPU_TEXT } else { MUTED },
+            c.font_bold,
+        );
+        let gpu_px = (gpu_s.len() as i32) * 8;
+        if sn.ssh_ok && gpu_x + gpu_px + 44 < x + left_w - 12 {
+            c.text(gpu_x + gpu_px + 6, ny + 15, "[SSH]", OK, c.font_bold);
         }
 
         c.hits.push(HitRect {
@@ -2337,10 +2552,12 @@ fn render_slurm_band(
         slurm.avail_gpus
     );
     c.panel(rx, y, right_w, h, &job_title, &avail_lbl);
-    c.text(
+    c.text_trunc(
         rx + 12,
         y + 39,
         "JOBID   USER     PART   ST  TIME      CPU  MEM   G NODE     NAME",
+        right_w - 24,
+        8,
         MUTED,
         c.font_bold,
     );
@@ -2468,6 +2685,13 @@ fn draw_help_overlay(c: &mut Canvas, w: i32, h: i32) {
         c.text_trunc(bx + 16, ly, line, bw - 32, 8, TEXT, c.font_reg);
         ly += 20;
     }
+    c.hits.push(HitRect {
+        x: 0,
+        y: 0,
+        w,
+        h,
+        action: HitAction::ToggleHelp,
+    });
 }
 
 fn render_ssh_view(c: &mut Canvas, w: i32, h: i32, snap: &DashboardSnapshot, ui: &mut UiState) {
@@ -2485,10 +2709,12 @@ fn render_ssh_view(c: &mut Canvas, w: i32, h: i32, snap: &DashboardSnapshot, ui:
         "ALL NODES (LOCAL + SSH) - CLICK TO INSPECT AS FULL DASHBOARD",
         &cnt_lbl,
     );
-    c.text(
+    c.text_trunc(
         pad + 12,
         y + 42,
         "NODE              STATUS    RTT    CPU%   HOST MEM          GPU SUMMARY             TOP MEMORY COMMAND",
+        vw - 24,
+        8,
         MUTED,
         c.font_bold,
     );
@@ -2501,12 +2727,32 @@ fn render_ssh_view(c: &mut Canvas, w: i32, h: i32, snap: &DashboardSnapshot, ui:
     if ui.node_scroll > max_scroll {
         ui.node_scroll = max_scroll;
     }
+    c.scrollbar(pad + vw - 8, y + 54, vh - 64, ui.node_scroll, visible, total_rows);
 
     let mut ny = y + 54;
     if ui.node_scroll == 0 {
         let is_sel = ui.active_remote.is_none();
-        c.fill(pad + 8, ny, vw - 16, row_h - 2, if is_sel { ACCENT_BG } else { PANEL2 });
-        c.stroke(pad + 8, ny, vw - 16, row_h - 2, if is_sel { ACCENT } else { BORDER });
+        let is_hov = c.is_hovered(pad + 8, ny, vw - 20, row_h - 2);
+        c.fill(
+            pad + 8,
+            ny,
+            vw - 20,
+            row_h - 2,
+            if is_sel {
+                ACCENT_BG
+            } else if is_hov {
+                rgb(0x1f2b3c)
+            } else {
+                PANEL2
+            },
+        );
+        c.stroke(
+            pad + 8,
+            ny,
+            vw - 20,
+            row_h - 2,
+            if is_sel || is_hov { ACCENT } else { BORDER },
+        );
         c.fill(pad + 14, ny + 9, 8, 8, OK);
         let gpu_sum = if snap.gpus.is_empty() {
             "-".to_string()
@@ -2543,11 +2789,11 @@ fn render_ssh_view(c: &mut Canvas, w: i32, h: i32, snap: &DashboardSnapshot, ui:
             trunc_chars(&gpu_sum, 22),
             top_cmd
         );
-        c.text_trunc(pad + 28, ny + 18, &line, vw - 44, 8, TEXT, c.font_bold);
+        c.text_trunc(pad + 28, ny + 18, &line, vw - 48, 8, TEXT, c.font_bold);
         c.hits.push(HitRect {
             x: pad + 8,
             y: ny,
-            w: vw - 16,
+            w: vw - 20,
             h: row_h - 2,
             action: HitAction::FocusLocal,
         });
@@ -2563,21 +2809,24 @@ fn render_ssh_view(c: &mut Canvas, w: i32, h: i32, snap: &DashboardSnapshot, ui:
 
     for (idx, n) in snap.nodes.iter().skip(skip_nodes).take(take_nodes).enumerate() {
         let is_sel = ui.active_remote.as_deref() == Some(n.alias.as_str());
+        let is_hov = c.is_hovered(pad + 8, ny, vw - 110, row_h - 2);
         c.fill(
             pad + 8,
             ny,
-            vw - 16,
+            vw - 20,
             row_h - 2,
             if is_sel {
                 ACCENT_BG
+            } else if is_hov {
+                rgb(0x1f2b3c)
             } else if idx % 2 == 1 {
                 rgb(0x0f151d)
             } else {
                 PANEL
             },
         );
-        if is_sel {
-            c.stroke(pad + 8, ny, vw - 16, row_h - 2, ACCENT);
+        if is_sel || is_hov {
+            c.stroke(pad + 8, ny, vw - 20, row_h - 2, ACCENT);
         }
         c.fill(pad + 14, ny + 9, 8, 8, status_color(&n.status));
 
@@ -2632,9 +2881,9 @@ fn render_ssh_view(c: &mut Canvas, w: i32, h: i32, snap: &DashboardSnapshot, ui:
             trunc_chars(&gpu_sum, 22),
             top_cmd
         );
-        c.text_trunc(pad + 28, ny + 18, &line, vw - 130, 8, TEXT, c.font_reg);
+        c.text_trunc(pad + 28, ny + 18, &line, vw - 134, 8, TEXT, c.font_reg);
         c.button(
-            pad + vw - 92,
+            pad + vw - 94,
             ny + 3,
             76,
             20,
@@ -2645,7 +2894,7 @@ fn render_ssh_view(c: &mut Canvas, w: i32, h: i32, snap: &DashboardSnapshot, ui:
         c.hits.push(HitRect {
             x: pad + 8,
             y: ny,
-            w: vw - 108,
+            w: vw - 110,
             h: row_h - 2,
             action: HitAction::FocusRemote(n.alias.clone()),
         });
@@ -2657,7 +2906,7 @@ fn draw_tooltip(c: &Canvas, win_w: i32, win_h: i32, z: &HoverZone, mx: i32, my: 
     let tip_w = 560.min(win_w - 28);
     let max_chars = ((tip_w - 24) / 8).max(24) as usize;
     let cwd_str = if z.cwd.is_empty() {
-        "cwd: (access denied or unavailable)".to_string()
+        "cwd: (permission denied or unavailable)".to_string()
     } else {
         format!("cwd: {}", z.cwd)
     };

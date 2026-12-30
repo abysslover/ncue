@@ -206,7 +206,8 @@ fn parse_cli() -> Result<Cli, String> {
         Some(m) => m,
         None => Mode::Gui,
     };
-    let resolved_probe = probe_ssh.unwrap_or(matches!(mode, Mode::Gui | Mode::Web));
+    let resolved_probe =
+        probe_ssh.unwrap_or(matches!(mode, Mode::Gui | Mode::Web | Mode::Ssh(None)));
 
     Ok(Cli {
         mode,
@@ -370,6 +371,12 @@ fn main() {
     }
 
     if matches!(cli.mode, Mode::Web) && !cli.fg {
+        if cli.port == 0 {
+            eprintln!(
+                "ncue: `--port 0` (ephemeral port) requires `--fg` so the bound URL can be printed (or pass an explicit `--port <N>`)"
+            );
+            std::process::exit(2);
+        }
         let host = if cli.bind == "0.0.0.0" {
             "127.0.0.1"
         } else {
@@ -433,7 +440,7 @@ fn main() {
             let snap = collect_once(
                 cli.interval_ms,
                 &ssh_mgr,
-                cli.probe_ssh || host.is_none(),
+                cli.probe_ssh,
                 host.as_deref(),
                 true,
             );
@@ -444,7 +451,8 @@ fn main() {
                         std::process::exit(1);
                     }
                     Some(node) if node.status != "online" => {
-                        print!("{}", tui::render_ssh_cli(&snap, Some(alias)));
+                        let detail = node.error.as_deref().unwrap_or("host unreachable");
+                        eprintln!("ncue ssh: `{alias}` is {} ({detail})", node.status);
                         std::process::exit(1);
                     }
                     Some(_) => {
@@ -473,7 +481,6 @@ fn main() {
                 cli.interval_ms,
                 ssh_mgr,
                 cli.probe_ssh,
-                false,
             ) {
                 Ok(h) => h,
                 Err(e) => {

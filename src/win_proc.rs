@@ -571,7 +571,7 @@ pub fn resolve_real_home() -> Option<PathBuf> {
         }
     }
     if let (Some(drive), Some(path)) = (env::var_os("HOMEDRIVE"), env::var_os("HOMEPATH")) {
-        let mut s = OsString::from(drive);
+        let mut s = drive;
         s.push(path);
         return Some(PathBuf::from(s));
     }

@@ -20,8 +20,8 @@ pub struct ServerState {
     pub interval_ms: AtomicU64,
     pub active_sse: AtomicUsize,
     pub active_conns: AtomicUsize,
-    pub ever_connected: AtomicBool,
     pub shutdown: AtomicBool,
+    pub bind_host: String,
     pub ssh: Arc<SshManager>,
 }
 
@@ -39,7 +39,6 @@ pub fn start_server(
     interval_ms: u64,
     ssh_mgr: Arc<SshManager>,
     probe_ssh_on_start: bool,
-    auto_exit_on_close: bool,
 ) -> Result<ServerHandle, String> {
     let listener = TcpListener::bind((bind_host, port))
         .map_err(|e| format!("failed to bind {bind_host}:{port}: {e}"))?;
@@ -76,8 +75,8 @@ pub fn start_server(
         interval_ms: AtomicU64::new(interval_ms.clamp(250, 10_000)),
         active_sse: AtomicUsize::new(0),
         active_conns: AtomicUsize::new(0),
-        ever_connected: AtomicBool::new(false),
         shutdown: AtomicBool::new(false),
+        bind_host: bind_host.trim().to_ascii_lowercase(),
         ssh: Arc::clone(&ssh_mgr),
     });
 
@@ -89,23 +88,10 @@ pub fn start_server(
         .spawn(move || {
             let mut last_ssh_refresh = Instant::now();
             let mut last_active_probe = Instant::now();
-            let mut empty_since: Option<Instant> = None;
 
             while !sampler_state.shutdown.load(Ordering::Relaxed) {
                 let sleep_ms = sampler_state.interval_ms.load(Ordering::Relaxed);
                 thread::sleep(Duration::from_millis(sleep_ms));
-
-                if auto_exit_on_close && sampler_state.ever_connected.load(Ordering::Relaxed) {
-                    if sampler_state.active_sse.load(Ordering::Relaxed) == 0 {
-                        let since = *empty_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= Duration::from_secs(4) {
-                            sampler_state.shutdown.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                    } else {
-                        empty_since = None;
-                    }
-                }
 
                 if last_ssh_refresh.elapsed() >= Duration::from_secs(5) {
                     sampler_state.ssh.refresh_discovery();
@@ -194,23 +180,93 @@ pub fn start_server(
     })
 }
 
-fn is_same_origin_post(origin: Option<&str>, sec_fetch_site: Option<&str>, host: Option<&str>) -> bool {
+fn extract_authority_host(authority: &str) -> Option<&str> {
+    let s = authority.trim();
+    if s.is_empty() || s.contains('/') || s.contains('@') || s.bytes().any(|b| b.is_ascii_whitespace()) {
+        return None;
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let after = &rest[end + 1..];
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        return Some(&s[..end + 2]);
+    }
+    if let Some((host, port)) = s.rsplit_once(':') {
+        if host.contains(':') || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(host)
+    } else {
+        Some(s)
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "[::1]"
+}
+
+fn is_allowed_host_header(host_hdr: Option<&str>, bind_host: &str) -> bool {
+    let Some(raw) = host_hdr else {
+        return true;
+    };
+    let Some(host) = extract_authority_host(raw) else {
+        return false;
+    };
+    if is_loopback_host(host) {
+        return true;
+    }
+    let trimmed_bind = bind_host.trim();
+    if trimmed_bind == "0.0.0.0" || trimmed_bind == "::" {
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        return bare.parse::<std::net::IpAddr>().is_ok();
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case(trimmed_bind)
+}
+
+fn is_same_origin_post(
+    origin: Option<&str>,
+    sec_fetch_site: Option<&str>,
+    host: Option<&str>,
+    bind_host: &str,
+) -> bool {
     if let Some(site) = sec_fetch_site {
-        if site.eq_ignore_ascii_case("cross-site") {
+        let s = site.trim();
+        if !s.eq_ignore_ascii_case("same-origin") && !s.eq_ignore_ascii_case("none") {
             return false;
         }
     }
+    if !is_allowed_host_header(host, bind_host) {
+        return false;
+    }
     if let Some(orig) = origin {
-        let stripped = orig
+        let o = orig.trim();
+        let Some(stripped) = o
             .strip_prefix("http://")
-            .or_else(|| orig.strip_prefix("https://"))
-            .unwrap_or(orig)
-            .trim_end_matches('/');
+            .or_else(|| o.strip_prefix("https://"))
+        else {
+            return false;
+        };
+        let authority = stripped.trim_end_matches('/');
+        let Some(orig_host) = extract_authority_host(authority) else {
+            return false;
+        };
         if let Some(h) = host {
-            if !stripped.eq_ignore_ascii_case(h.trim()) {
+            if !authority.eq_ignore_ascii_case(h.trim()) {
                 return false;
             }
-        } else if !stripped.starts_with("127.0.0.1") && !stripped.starts_with("localhost") {
+        } else if !is_loopback_host(orig_host) {
             return false;
         }
     }
@@ -260,11 +316,21 @@ fn handle_client(mut stream: TcpStream, state: Arc<ServerState>) {
     let raw_target = parts.next().unwrap_or("/");
     let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
 
+    if !is_allowed_host_header(host_hdr.as_deref(), &state.bind_host) {
+        send_json(
+            &mut stream,
+            "403 Forbidden",
+            "{\"error\":\"invalid host header\"}",
+        );
+        return;
+    }
+
     if method == "POST"
         && !is_same_origin_post(
             origin_hdr.as_deref(),
             fetch_site_hdr.as_deref(),
             host_hdr.as_deref(),
+            &state.bind_host,
         )
     {
         send_json(
@@ -370,7 +436,6 @@ fn serve_sse(mut stream: TcpStream, state: Arc<ServerState>) {
         return;
     }
 
-    state.ever_connected.store(true, Ordering::Relaxed);
     state.active_sse.fetch_add(1, Ordering::Relaxed);
 
     let mut last_ver = 0u64;
@@ -462,4 +527,48 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_host_and_same_origin_post_strictly() {
+        // Loopback & exact bound host
+        assert!(is_allowed_host_header(Some("127.0.0.1:8792"), "127.0.0.1"));
+        assert!(is_allowed_host_header(Some("localhost:8792"), "127.0.0.1"));
+        assert!(is_allowed_host_header(Some("[::1]:8792"), "127.0.0.1"));
+        assert!(!is_allowed_host_header(Some("evil.example:8792"), "127.0.0.1"));
+        assert!(!is_allowed_host_header(Some("127.0.0.1.evil.com:8792"), "127.0.0.1"));
+        assert!(is_allowed_host_header(Some("192.168.1.50:8792"), "0.0.0.0"));
+        assert!(!is_allowed_host_header(Some("evil.example:8792"), "0.0.0.0"));
+
+        // Sec-Fetch-Site must be same-origin or none
+        assert!(is_same_origin_post(
+            Some("http://127.0.0.1:8792"),
+            Some("same-origin"),
+            Some("127.0.0.1:8792"),
+            "127.0.0.1"
+        ));
+        assert!(is_same_origin_post(None, Some("none"), Some("127.0.0.1:8792"), "127.0.0.1"));
+        assert!(!is_same_origin_post(
+            Some("http://127.0.0.1:8792"),
+            Some("same-site"),
+            Some("127.0.0.1:8792"),
+            "127.0.0.1"
+        ));
+        assert!(!is_same_origin_post(
+            Some("http://127.0.0.1.evil.com"),
+            None,
+            None,
+            "127.0.0.1"
+        ));
+        assert!(is_same_origin_post(
+            Some("http://[::1]:8792"),
+            None,
+            None,
+            "127.0.0.1"
+        ));
+    }
 }

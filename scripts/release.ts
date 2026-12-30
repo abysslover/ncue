@@ -1,4 +1,4 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, userInfo } from "node:os";
 import { resolve } from "node:path";
 
@@ -15,6 +15,21 @@ function run(cmd: string[], env: Record<string, string | undefined> = {}): void 
   });
   if (proc.exitCode !== 0) {
     throw new Error(`command failed (${proc.exitCode}): ${cmd.join(" ")}`);
+  }
+}
+
+function copyFileAtomic(src: string, dst: string): void {
+  const tmp = `${dst}.tmp.${process.pid}`;
+  try {
+    copyFileSync(src, tmp);
+    renameSync(tmp, dst);
+  } catch (err) {
+    try {
+      if (existsSync(tmp)) unlinkSync(tmp);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
   }
 }
 
@@ -127,13 +142,13 @@ if (useNightlyBuildStd) {
   linuxSrc = resolve(root, `target/${linuxTarget}/release/ncue`);
   // Also copy to target/release/ncue so budget.ts and scripts work seamlessly
   mkdirSync(resolve(root, "target/release"), { recursive: true });
-  copyFileSync(linuxSrc, resolve(root, "target/release/ncue"));
+  copyFileAtomic(linuxSrc, resolve(root, "target/release/ncue"));
 } else {
   run(["cargo", "build", "--release"], baseEnv);
   linuxSrc = resolve(root, "target/release/ncue");
 }
 const linuxDst = resolve(distDir, "ncue-linux-x86_64");
-copyFileSync(linuxSrc, linuxDst);
+copyFileAtomic(linuxSrc, linuxDst);
 
 // 3) Cross-compile Windows x86_64 release binary
 console.log(
@@ -197,7 +212,7 @@ if (useNightlyBuildStd) {
 
 const winSrc = resolve(root, `target/${winTarget}/release/ncue.exe`);
 const winDst = resolve(distDir, "ncue-windows-x86_64.exe");
-copyFileSync(winSrc, winDst);
+copyFileAtomic(winSrc, winDst);
 
 // 4) Budget checks & SHA256SUMS
 const artifacts = [

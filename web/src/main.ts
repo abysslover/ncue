@@ -1,5 +1,13 @@
 import { escHtml } from "./format.ts";
-import { remoteAsLocal, renderClusterView, renderLocalDashboard, renderNodeStrip, renderRemoteBanner, type UiState } from "./render.ts";
+import {
+  remoteAsLocal,
+  renderClusterView,
+  renderLocalDashboard,
+  renderNodeStrip,
+  renderRemoteBanner,
+  renderSlurmBand,
+  type UiState,
+} from "./render.ts";
 import type { DashboardSnapshot, SortKey } from "./types.ts";
 
 const state: UiState = {
@@ -15,24 +23,121 @@ const state: UiState = {
 
 let latest: DashboardSnapshot | null = null;
 let es: EventSource | null = null;
+let statusTimer: ReturnType<typeof setTimeout> | null = null;
+let helpPrevFocus: HTMLElement | null = null;
+let tipPinnedKey: string | null = null;
+let restoringFocus = false;
+let lastPointerType = "";
+
+interface FocusKey {
+  scopeId: string | null;
+  selector: string;
+}
+
+function cssEsc(v: string): string {
+  return typeof CSS !== "undefined" && typeof CSS.escape === "function"
+    ? CSS.escape(v)
+    : v.replace(/["\\]/g, "\\$&");
+}
+
+function captureFocus(): FocusKey | null {
+  const el = document.activeElement as HTMLElement | null;
+  if (!el || el === document.body || el === document.documentElement) return null;
+  const scope = el.closest<HTMLElement>("#nodeStrip, #remoteView, #slurmBand, #localView, #clusterView");
+  const scopeId = scope?.id ?? null;
+  if (el.id) return { scopeId: null, selector: `#${cssEsc(el.id)}` };
+  if (el.dataset.jumpHead && el.dataset.jumpNode) {
+    const job = el.dataset.jobId ? `[data-job-id="${cssEsc(el.dataset.jobId)}"]` : "";
+    return {
+      scopeId,
+      selector: `[data-jump-head="${cssEsc(el.dataset.jumpHead)}"][data-jump-node="${cssEsc(el.dataset.jumpNode)}"]${job}`,
+    };
+  }
+  const keys: Array<[keyof DOMStringMap, string]> = [
+    ["tab", "data-tab"],
+    ["group", "data-group"],
+    ["treePid", "data-tree-pid"],
+    ["gpuPid", "data-gpu-pid"],
+    ["pid", "data-pid"],
+    ["probe", "data-probe"],
+  ];
+  for (const [k, attr] of keys) {
+    const val = el.dataset[k];
+    if (val !== undefined) return { scopeId, selector: `[${attr}="${cssEsc(val)}"]` };
+  }
+  return null;
+}
+
+function restoreFocus(key: FocusKey | null): void {
+  if (!key) return;
+  const cur = document.activeElement;
+  if (cur && cur !== document.body && cur !== document.documentElement && cur.isConnected) return;
+  const root: ParentNode = (key.scopeId ? document.getElementById(key.scopeId) : null) ?? document;
+  const next = root.querySelector<HTMLElement>(key.selector);
+  if (next && !next.closest("[hidden]")) {
+    restoringFocus = true;
+    try {
+      next.focus({ preventScroll: true });
+    } finally {
+      restoringFocus = false;
+    }
+  }
+}
+
+function showStatus(msg: string, kind: "warn" | "err" = "warn"): void {
+  const el = document.getElementById("actionStatus");
+  if (!el) return;
+  el.textContent = msg;
+  el.className = `badge mono ${kind === "err" ? "err-badge" : "warn-badge"}`;
+  el.hidden = false;
+  if (statusTimer) clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => {
+    el.hidden = true;
+  }, 4000);
+}
+
+function syncIntervalUi(ms: number): void {
+  const seg = document.getElementById("intervalSeg");
+  if (!seg) return;
+  for (const b of seg.querySelectorAll<HTMLButtonElement>("button[data-ms]")) {
+    b.classList.toggle("active", Number(b.dataset.ms) === ms);
+  }
+}
+
+function setSort(sort: SortKey): void {
+  state.sortBy = sort;
+  const sortSeg = document.getElementById("sortSeg");
+  if (sortSeg) {
+    for (const b of sortSeg.querySelectorAll<HTMLButtonElement>("button[data-sort]")) {
+      b.classList.toggle("active", b.dataset.sort === sort);
+    }
+  }
+  redraw();
+}
 
 function redraw(): void {
   if (!latest) return;
+  const focusKey = captureFocus();
+
+  syncIntervalUi(latest.interval_ms);
   const strip = document.getElementById("nodeStrip");
   if (strip) renderNodeStrip(strip, latest, state.activeTab);
 
   const localEl = document.getElementById("localView")!;
   const remoteEl = document.getElementById("remoteView")!;
+  const slurmEl = document.getElementById("slurmBand")!;
   const clusterEl = document.getElementById("clusterView")!;
 
   if (state.activeTab === "local") {
     localEl.hidden = false;
     remoteEl.hidden = true;
+    slurmEl.hidden = true;
     clusterEl.hidden = true;
     renderLocalDashboard(latest, state);
   } else if (state.activeTab === "cluster") {
     localEl.hidden = true;
     remoteEl.hidden = true;
+    slurmEl.hidden = true;
     clusterEl.hidden = false;
     renderClusterView(clusterEl, latest);
   } else {
@@ -42,40 +147,55 @@ function redraw(): void {
         // Pending newly requested ProxyJump node until next SSE tick arrives
         remoteEl.hidden = false;
         localEl.hidden = true;
+        slurmEl.hidden = true;
         clusterEl.hidden = true;
-        remoteEl.innerHTML = `<section class="card remote-head"><div><strong>SSH: ${escHtml(state.activeTab)}</strong> <span class="badge mono">probing via ProxyJump...</span></div><button class="btn small" data-tab="local">Back to Local</button></section>`;
+        remoteEl.innerHTML = `<section class="card remote-head"><div class="remote-title"><strong>SSH: ${escHtml(state.activeTab)}</strong> <span class="badge mono">probing via ProxyJump...</span></div><button type="button" class="btn small" data-tab="local">Back to Local</button></section>`;
+        restoreFocus(focusKey);
         return;
       }
       state.activeTab = "local";
       redraw();
       return;
     }
-    // Render the selected SSH node using the exact same unified dashboard layout as local
+    // Render compact remote header above KPIs, KPIs at top, Slurm band below KPIs
     remoteEl.hidden = false;
     localEl.hidden = false;
     clusterEl.hidden = true;
     renderRemoteBanner(remoteEl, node);
+    renderSlurmBand(slurmEl, node);
     renderLocalDashboard(latest, state, {
       local: remoteAsLocal(node),
       gpus: node.gpus,
       remote: node,
     });
   }
+
+  restoreFocus(focusKey);
 }
 
 async function probeNode(alias: string): Promise<void> {
   try {
-    await fetch(`/api/probe?host=${encodeURIComponent(alias)}`, { method: "POST" });
+    const res = await fetch(`/api/probe?host=${encodeURIComponent(alias)}`, { method: "POST" });
+    if (!res.ok) {
+      showStatus(`Probe ${alias} failed (HTTP ${res.status})`, "err");
+    }
   } catch {
-    // ignore transient offline/network errors
+    showStatus(`Probe ${alias} failed (network error)`, "err");
   }
 }
 
 async function probeAll(): Promise<void> {
+  if (latest && latest.nodes.length === 0) {
+    showStatus("No SSH hosts configured (~/.ssh/config)", "warn");
+    return;
+  }
   try {
-    await fetch("/api/probe-all", { method: "POST" });
+    const res = await fetch("/api/probe-all", { method: "POST" });
+    if (!res.ok) {
+      showStatus(`Probe SSH failed (HTTP ${res.status})`, "err");
+    }
   } catch {
-    // ignore transient offline/network errors
+    showStatus("Probe SSH failed (network error)", "err");
   }
 }
 
@@ -113,10 +233,62 @@ function connectSse(): void {
 }
 
 function wireEvents(): void {
-  // Node strip clicks
+  const tip = document.getElementById("hoverTip");
+  const isCoarse = () => window.matchMedia?.("(pointer: coarse)").matches ?? false;
+
+  const hideTip = () => {
+    tipPinnedKey = null;
+    if (!tip) return;
+    tip.hidden = true;
+    tip.classList.remove("pinned");
+  };
+
+  const showTip = (el: HTMLElement, clientX?: number, clientY?: number, pinned = false) => {
+    if (!tip) return;
+    const cwd = el.dataset.tipCwd || "(permission denied or unavailable)";
+    const cmd = el.dataset.tipCmd || "";
+    tip.innerHTML =
+      `<div class="tip-title mono">${escHtml(el.dataset.tipTitle || "")}</div>` +
+      `<div class="tip-stats mono">${escHtml(el.dataset.tipStats || "")}</div>` +
+      `<div class="tip-cwd mono">cwd: ${escHtml(cwd)}</div>` +
+      `<div class="tip-cmd mono">cmd: ${escHtml(cmd)}</div>`;
+    tip.classList.toggle("pinned", pinned);
+    tip.hidden = false;
+
+    let x: number;
+    let y: number;
+    if (clientX !== undefined && clientY !== undefined) {
+      x = clientX + 16 + tip.offsetWidth > window.innerWidth - 10
+        ? Math.max(10, clientX - tip.offsetWidth - 16)
+        : clientX + 16;
+      y = clientY + 18 + tip.offsetHeight > window.innerHeight - 10
+        ? Math.max(10, clientY - tip.offsetHeight - 14)
+        : clientY + 18;
+    } else {
+      const r = el.getBoundingClientRect();
+      x = Math.min(Math.max(10, r.left), Math.max(10, window.innerWidth - tip.offsetWidth - 10));
+      y = r.bottom + 8 + tip.offsetHeight > window.innerHeight - 10
+        ? Math.max(10, r.top - tip.offsetHeight - 8)
+        : Math.max(10, r.bottom + 8);
+    }
+    tip.style.left = `${x}px`;
+    tip.style.top = `${y}px`;
+  };
+
+  document.addEventListener("pointerdown", (e) => {
+    lastPointerType = e.pointerType;
+  });
+
+  // Delegated click handlers
   document.addEventListener("click", (e) => {
     const target = e.target as HTMLElement | null;
     if (!target) return;
+    const touchTap = isCoarse() || lastPointerType === "touch";
+
+    if (tip && !tip.hidden && target.closest("#hoverTip")) {
+      hideTip();
+      return;
+    }
 
     const probeBtn = target.closest<HTMLElement>("[data-probe]");
     if (probeBtn?.dataset.probe) {
@@ -135,6 +307,7 @@ function wireEvents(): void {
       state.activeTab = jumpAlias;
       state.groupFilter = null;
       state.expandedPids.clear();
+      hideTip();
       void probeNode(jumpAlias);
       redraw();
       return;
@@ -148,6 +321,7 @@ function wireEvents(): void {
         state.groupFilter = null;
         state.expandedPids.clear();
       }
+      hideTip();
       // Probe selected SSH node immediately so unified view has fresh telemetry
       if (next !== "local" && next !== "cluster") {
         void probeNode(next);
@@ -160,6 +334,10 @@ function wireEvents(): void {
     if (groupRow?.dataset.group) {
       const name = groupRow.dataset.group;
       state.groupFilter = state.groupFilter === name ? null : name;
+      if (touchTap) {
+        tipPinnedKey = groupRow.dataset.tipTitle || "";
+        showTip(groupRow, undefined, undefined, true);
+      }
       redraw();
       return;
     }
@@ -175,6 +353,10 @@ function wireEvents(): void {
       } else {
         state.expandedPids.add(pid);
       }
+      if (touchTap) {
+        tipPinnedKey = treeRow.dataset.tipTitle || "";
+        showTip(treeRow, undefined, undefined, true);
+      }
       redraw();
       return;
     }
@@ -186,6 +368,23 @@ function wireEvents(): void {
       state.groupFilter = null;
       if (input) input.value = state.query;
       redraw();
+      return;
+    }
+
+    // Touch / coarse-pointer tap-to-toggle tooltip on rows with cwd/cmd details
+    if (touchTap) {
+      const tipEl = target.closest<HTMLElement>("[data-tip-title]");
+      if (!tipEl) {
+        hideTip();
+      } else {
+        const key = tipEl.dataset.tipTitle || "";
+        if (tipPinnedKey === key) {
+          hideTip();
+        } else {
+          tipPinnedKey = key;
+          showTip(tipEl, undefined, undefined, true);
+        }
+      }
     }
   });
 
@@ -194,11 +393,7 @@ function wireEvents(): void {
   sortSeg?.addEventListener("click", (e) => {
     const btn = (e.target as HTMLElement).closest<HTMLButtonElement>("button[data-sort]");
     if (!btn?.dataset.sort) return;
-    state.sortBy = btn.dataset.sort as SortKey;
-    for (const b of sortSeg.querySelectorAll("button")) {
-      b.classList.toggle("active", b === btn);
-    }
-    redraw();
+    setSort(btn.dataset.sort as SortKey);
   });
 
   // Interval buttons
@@ -209,7 +404,13 @@ function wireEvents(): void {
     for (const b of intervalSeg.querySelectorAll("button")) {
       b.classList.toggle("active", b === btn);
     }
-    void fetch(`/api/config?interval=${encodeURIComponent(btn.dataset.ms)}`, { method: "POST" });
+    void fetch(`/api/config?interval=${encodeURIComponent(btn.dataset.ms)}`, { method: "POST" })
+      .then((res) => {
+        if (!res.ok) showStatus(`Interval update failed (HTTP ${res.status})`, "err");
+      })
+      .catch(() => {
+        showStatus("Interval update failed (network error)", "err");
+      });
   });
 
   // Search box
@@ -237,31 +438,28 @@ function wireEvents(): void {
     redraw();
   });
 
-  // Floating hover tooltip (cwd + cmdline)
-  const tip = document.getElementById("hoverTip");
+  // Floating hover tooltip (mouse hover + keyboard focusin/focusout)
   document.addEventListener("mousemove", (e) => {
-    if (!tip) return;
+    if (!tip || tipPinnedKey) return;
     const el = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-tip-title]");
     if (!el) {
       tip.hidden = true;
       return;
     }
-    const cwd = el.dataset.tipCwd || "(permission denied or unavailable)";
-    const cmd = el.dataset.tipCmd || "";
-    tip.innerHTML =
-      `<div class="tip-title mono">${escHtml(el.dataset.tipTitle || "")}</div>` +
-      `<div class="tip-stats mono">${escHtml(el.dataset.tipStats || "")}</div>` +
-      `<div class="tip-cwd mono">cwd: ${escHtml(cwd)}</div>` +
-      `<div class="tip-cmd mono">cmd: ${escHtml(cmd)}</div>`;
-    tip.hidden = false;
-    const x = e.clientX + 16 + tip.offsetWidth > window.innerWidth - 10
-      ? Math.max(10, e.clientX - tip.offsetWidth - 16)
-      : e.clientX + 16;
-    const y = e.clientY + 18 + tip.offsetHeight > window.innerHeight - 10
-      ? Math.max(10, e.clientY - tip.offsetHeight - 14)
-      : e.clientY + 18;
-    tip.style.left = `${x}px`;
-    tip.style.top = `${y}px`;
+    showTip(el, e.clientX, e.clientY, false);
+  });
+
+  document.addEventListener("focusin", (e) => {
+    const el = (e.target as HTMLElement | null)?.closest<HTMLElement>("[data-tip-title]");
+    if (el) {
+      if (!restoringFocus || (tip && !tip.hidden)) showTip(el);
+    } else if (!restoringFocus && !tipPinnedKey && tip) {
+      tip.hidden = true;
+    }
+  });
+
+  document.addEventListener("focusout", () => {
+    if (!tipPinnedKey && tip) tip.hidden = true;
   });
 
   // Clear filter
@@ -273,7 +471,12 @@ function wireEvents(): void {
   });
 
   // Probe all SSH
-  document.getElementById("probeAllBtn")?.addEventListener("click", () => {
+  const probeAllBtn = document.getElementById("probeAllBtn");
+  probeAllBtn?.addEventListener("click", () => {
+    if (latest && latest.nodes.length === 0) {
+      showStatus("No SSH hosts configured (~/.ssh/config)", "warn");
+      return;
+    }
     void probeAll();
     if (latest && latest.nodes.length > 0 && state.activeTab === "local") {
       state.activeTab = "cluster";
@@ -290,16 +493,32 @@ function wireEvents(): void {
     setLiveIndicator(state.paused ? "paused" : "live");
   });
 
-  // Help modal toggle
+  // Help modal toggle with focus management and backdrop close
   const helpModal = document.getElementById("helpModal");
+  const closeHelpBtn = document.getElementById("closeHelpBtn");
   const toggleHelp = (force?: boolean) => {
     if (!helpModal) return;
-    helpModal.hidden = force !== undefined ? !force : !helpModal.hidden;
+    const willOpen = force !== undefined ? force : helpModal.hidden;
+    if (willOpen === !helpModal.hidden) return;
+    if (willOpen) {
+      helpPrevFocus = document.activeElement as HTMLElement | null;
+      helpModal.hidden = false;
+      closeHelpBtn?.focus({ preventScroll: true });
+    } else {
+      helpModal.hidden = true;
+      if (helpPrevFocus && helpPrevFocus.isConnected && !helpPrevFocus.closest("[hidden]")) {
+        helpPrevFocus.focus({ preventScroll: true });
+      }
+      helpPrevFocus = null;
+    }
   };
   document.getElementById("helpBtn")?.addEventListener("click", () => toggleHelp());
-  document.getElementById("closeHelpBtn")?.addEventListener("click", () => toggleHelp(false));
+  closeHelpBtn?.addEventListener("click", () => toggleHelp(false));
+  helpModal?.addEventListener("click", (e) => {
+    if (e.target === helpModal) toggleHelp(false);
+  });
 
-  // Keyboard shortcuts & keyboard activation for accessible rows
+  // Keyboard shortcuts & keyboard activation for accessible rows/chips/tabs
   document.addEventListener("keydown", (e) => {
     const active = document.activeElement as HTMLElement | null;
     const inInput = active?.tagName === "INPUT" || active?.tagName === "TEXTAREA";
@@ -307,6 +526,10 @@ function wireEvents(): void {
     if (e.key === "Escape") {
       if (helpModal && !helpModal.hidden) {
         toggleHelp(false);
+        return;
+      }
+      if (tip && !tip.hidden) {
+        hideTip();
         return;
       }
       if (inInput) {
@@ -321,27 +544,91 @@ function wireEvents(): void {
       return;
     }
 
-    if ((e.key === "Enter" || e.key === " ") && !inInput && active?.matches("[data-group], [data-tree-pid], [data-jump-head]")) {
+    if (
+      (e.key === "Enter" || e.key === " ") &&
+      !inInput &&
+      active?.matches("[data-group], [data-tree-pid], [data-jump-head], [data-jump-node], [data-pid], [data-tab]")
+    ) {
       e.preventDefault();
       active.click();
       return;
     }
 
-    if (inInput) return;
+    if ((e.key === "Enter" || e.key === " ") && active?.tagName === "BUTTON") {
+      return;
+    }
 
+    if (inInput || e.ctrlKey || e.metaKey || e.altKey) return;
+
+    const key = e.key.toLowerCase();
     if (e.key === "/") {
       e.preventDefault();
       searchInput?.focus();
-    } else if (e.key === "?" || e.key === "h") {
+    } else if (e.key === "?" || key === "h") {
       e.preventDefault();
       toggleHelp();
     } else if (e.key === " ") {
       e.preventDefault();
       pauseBtn?.click();
-    } else if (e.key === "t") {
+    } else if (key === "t") {
       treeBtn?.click();
-    } else if (e.key === "e") {
+    } else if (key === "e") {
       expBtn?.click();
+    } else if (e.key === "1") {
+      if (state.activeTab !== "local") {
+        state.activeTab = "local";
+        state.groupFilter = null;
+        state.expandedPids.clear();
+        hideTip();
+        redraw();
+      }
+    } else if (e.key === "2") {
+      if (latest && latest.nodes.length > 0) {
+        if (state.activeTab !== "cluster") {
+          state.activeTab = "cluster";
+          state.groupFilter = null;
+          state.expandedPids.clear();
+          hideTip();
+          redraw();
+        }
+      } else {
+        showStatus("No SSH hosts configured (~/.ssh/config)", "warn");
+      }
+    } else if (key === "m") {
+      setSort("mem");
+    } else if (key === "c") {
+      setSort("cpu");
+    } else if (key === "g") {
+      setSort("gpu");
+    } else if (key === "p") {
+      setSort("pid");
+    } else if (key === "s") {
+      probeAllBtn?.click();
+    } else if (e.key === "Backspace") {
+      e.preventDefault();
+      if (state.query || state.groupFilter) {
+        state.query = "";
+        state.groupFilter = null;
+        if (searchInput) searchInput.value = "";
+        redraw();
+      } else if (state.activeTab !== "local") {
+        const slash = state.activeTab.indexOf("/");
+        if (slash > 0) {
+          const head = state.activeTab.slice(0, slash);
+          state.activeTab = head;
+          state.groupFilter = null;
+          state.expandedPids.clear();
+          hideTip();
+          void probeNode(head);
+          redraw();
+        } else {
+          state.activeTab = "local";
+          state.groupFilter = null;
+          state.expandedPids.clear();
+          hideTip();
+          redraw();
+        }
+      }
     }
   });
 }

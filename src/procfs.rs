@@ -608,7 +608,7 @@ fn read_cmdline(pid: u32, fallback_comm: &str) -> String {
             if !out.ends_with(' ') && !out.is_empty() {
                 out.push(' ');
             }
-        } else if b >= 0x20 && b < 0x7f {
+        } else if (0x20..0x7f).contains(&b) {
             out.push(b as char);
         } else if b >= 0x80 {
             // Preserve valid UTF-8 lazily via fallback below

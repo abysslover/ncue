@@ -113,7 +113,7 @@ export function buildProcessTree(
     if (isVirtualContainer(p)) continue;
     let ppid = p.ppid;
     let attached = false;
-    for (let hop = 0; hop < 4; hop++) {
+    for (let hop = 0; hop < 8; hop++) {
       const parent = byPid.get(ppid);
       if (!parent || ppid === p.pid) break;
       if (isVirtualContainer(parent)) {

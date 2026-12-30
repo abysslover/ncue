@@ -28,7 +28,10 @@ type Pixmap = c_ulong;
 type GC = *mut c_void;
 type Atom = c_ulong;
 type Font = c_ulong;
+type Cursor = c_ulong;
 type KeySym = c_ulong;
+
+const XC_HAND2: c_uint = 60;
 
 // X11 Event masks & types
 const KEY_PRESS_MASK: c_long = 1 << 0;
@@ -223,6 +226,10 @@ type FnXLoadFont = unsafe extern "C" fn(*mut Display, *const c_char) -> Font;
 type FnXUnloadFont = unsafe extern "C" fn(*mut Display, Font) -> c_int;
 type FnXSetFont = unsafe extern "C" fn(*mut Display, GC, Font) -> c_int;
 type FnXLookupKeysym = unsafe extern "C" fn(*mut XKeyEvent, c_int) -> KeySym;
+type FnXCreateFontCursor = unsafe extern "C" fn(*mut Display, c_uint) -> Cursor;
+type FnXDefineCursor = unsafe extern "C" fn(*mut Display, Window, Cursor) -> c_int;
+type FnXUndefineCursor = unsafe extern "C" fn(*mut Display, Window) -> c_int;
+type FnXFreeCursor = unsafe extern "C" fn(*mut Display, Cursor) -> c_int;
 
 struct X11Lib {
     handle: *mut c_void,
@@ -256,6 +263,10 @@ struct X11Lib {
     unload_font: FnXUnloadFont,
     set_font: FnXSetFont,
     lookup_keysym: FnXLookupKeysym,
+    create_font_cursor: Option<FnXCreateFontCursor>,
+    define_cursor: Option<FnXDefineCursor>,
+    undefine_cursor: Option<FnXUndefineCursor>,
+    free_cursor: Option<FnXFreeCursor>,
 }
 
 impl Drop for X11Lib {
@@ -322,6 +333,10 @@ impl X11Lib {
                 unload_font: sym(handle, b"XUnloadFont\0")?,
                 set_font: sym(handle, b"XSetFont\0")?,
                 lookup_keysym: sym(handle, b"XLookupKeysym\0")?,
+                create_font_cursor: sym(handle, b"XCreateFontCursor\0"),
+                define_cursor: sym(handle, b"XDefineCursor\0"),
+                undefine_cursor: sym(handle, b"XUndefineCursor\0"),
+                free_cursor: sym(handle, b"XFreeCursor\0"),
             })
         }
     }
@@ -408,6 +423,8 @@ struct Canvas<'a> {
     font_reg: Font,
     font_bold: Font,
     font_big: Font,
+    mouse_x: i32,
+    mouse_y: i32,
     hits: Vec<HitRect>,
     hovers: Vec<HoverZone>,
 }
@@ -478,6 +495,14 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    fn is_hovered(&self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        self.mouse_x >= x
+            && self.mouse_x <= x + w
+            && self.mouse_y >= y
+            && self.mouse_y <= y + h
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn text_trunc(&self, x: i32, y: i32, s: &str, max_px: i32, char_w: i32, color: c_ulong, font: Font) {
         if max_px <= char_w {
             return;
@@ -497,10 +522,24 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn button(&mut self, x: i32, y: i32, w: i32, h: i32, label: &str, active: bool, action: HitAction) {
-        let bg = if active { ACCENT } else { PANEL2 };
+        let hovered = self.is_hovered(x, y, w, h);
+        let bg = if active {
+            ACCENT
+        } else if hovered {
+            0x1f2b3c
+        } else {
+            PANEL2
+        };
         let fg = if active { 0x04131c } else { TEXT };
-        let brd = if active { ACCENT } else { BORDER };
+        let brd = if active {
+            if hovered { TEXT } else { ACCENT }
+        } else if hovered {
+            ACCENT
+        } else {
+            BORDER
+        };
         self.fill(x, y, w, h, bg);
         self.stroke(x, y, w, h, brd);
         let tw = (label.len() as i32) * 8;
@@ -585,6 +624,55 @@ struct UiState {
     mouse_x: i32,
     mouse_y: i32,
     hovered_id: Option<u64>,
+    hovered_hit: Option<usize>,
+}
+
+fn hit_index_at(hits: &[HitRect], mx: i32, my: i32) -> Option<usize> {
+    if mx < 0 || my < 0 {
+        return None;
+    }
+    hits.iter()
+        .position(|h| mx >= h.x && mx <= h.x + h.w && my >= h.y && my <= h.y + h.h)
+}
+
+fn reset_host_view_state(ui: &mut UiState) {
+    ui.group_filter = None;
+    ui.search_query.clear();
+    ui.search_active = false;
+    ui.expanded_pids.clear();
+    ui.proc_scroll = 0;
+    ui.group_scroll = 0;
+    ui.slurm_node_scroll = 0;
+    ui.slurm_job_scroll = 0;
+    ui.hovered_id = None;
+}
+
+fn update_hand_cursor(
+    x11: &X11Lib,
+    dpy: *mut Display,
+    win: Window,
+    hand_cursor: Cursor,
+    active: &mut bool,
+    want_hand: bool,
+) {
+    if hand_cursor == 0 || *active == want_hand {
+        return;
+    }
+    if want_hand {
+        if let Some(define) = x11.define_cursor {
+            unsafe {
+                define(dpy, win, hand_cursor);
+                (x11.flush)(dpy);
+            }
+            *active = true;
+        }
+    } else if let Some(undefine) = x11.undefine_cursor {
+        unsafe {
+            undefine(dpy, win);
+            (x11.flush)(dpy);
+        }
+        *active = false;
+    }
 }
 
 pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) -> Result<(), String> {
@@ -623,8 +711,8 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
         (x11.store_name)(dpy, win, ascii_title.as_ptr());
         if let Some(change_prop) = x11.change_property {
             let prop_mode_replace: c_int = 0;
-            let net_wm_name = (x11.intern_atom)(dpy, b"_NET_WM_NAME\0".as_ptr() as *const c_char, 0);
-            let utf8_string = (x11.intern_atom)(dpy, b"UTF8_STRING\0".as_ptr() as *const c_char, 0);
+            let net_wm_name = (x11.intern_atom)(dpy, c"_NET_WM_NAME".as_ptr(), 0);
+            let utf8_string = (x11.intern_atom)(dpy, c"UTF8_STRING".as_ptr(), 0);
             let title_bytes = b"ncue - Node + CUE";
             if net_wm_name != 0 && utf8_string != 0 {
                 change_prop(
@@ -638,7 +726,7 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
                     title_bytes.len() as c_int,
                 );
             }
-            let wm_class = (x11.intern_atom)(dpy, b"WM_CLASS\0".as_ptr() as *const c_char, 0);
+            let wm_class = (x11.intern_atom)(dpy, c"WM_CLASS".as_ptr(), 0);
             let xa_string: Atom = 31;
             let class_bytes = b"ncue\0ncue\0";
             if wm_class != 0 {
@@ -678,6 +766,11 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
     let font_reg = load_first_font(&x11, dpy, &["8x13", "7x14", "fixed"]);
     let font_bold = load_first_font(&x11, dpy, &["8x13bold", "7x14bold", "8x13", "fixed"]);
     let font_big = load_first_font(&x11, dpy, &["10x20", "9x15bold", "8x13bold", "fixed"]);
+    let hand_cursor: Cursor = match x11.create_font_cursor {
+        Some(create_cur) => unsafe { create_cur(dpy, XC_HAND2) },
+        None => 0,
+    };
+    let mut hand_cursor_active = false;
 
     let mut backbuf = unsafe {
         (x11.create_pixmap)(dpy, win, win_w as c_uint, win_h as c_uint, depth as c_uint)
@@ -785,6 +878,7 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
         mouse_x: -1,
         mouse_y: -1,
         hovered_id: None,
+        hovered_hit: None,
     };
     let mut hits: Vec<HitRect> = Vec::new();
     let mut hovers: Vec<HoverZone> = Vec::new();
@@ -811,14 +905,28 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
                             me.x >= z.x && me.x <= z.x + z.w && me.y >= z.y && me.y <= z.y + z.h
                         })
                         .map(|z| z.id);
-                    if next_hover != ui.hovered_id {
+                    let next_hit = hit_index_at(&hits, me.x, me.y);
+                    update_hand_cursor(
+                        &x11,
+                        dpy,
+                        win,
+                        hand_cursor,
+                        &mut hand_cursor_active,
+                        next_hit.is_some(),
+                    );
+                    if next_hover != ui.hovered_id || next_hit != ui.hovered_hit {
                         ui.hovered_id = next_hover;
+                        ui.hovered_hit = next_hit;
                         dirty.store(true, Ordering::Release);
                     }
                 }
                 LEAVE_NOTIFY => {
-                    if ui.hovered_id.is_some() {
+                    ui.mouse_x = -1;
+                    ui.mouse_y = -1;
+                    update_hand_cursor(&x11, dpy, win, hand_cursor, &mut hand_cursor_active, false);
+                    if ui.hovered_id.is_some() || ui.hovered_hit.is_some() {
                         ui.hovered_id = None;
+                        ui.hovered_hit = None;
                         dirty.store(true, Ordering::Release);
                     }
                 }
@@ -866,11 +974,9 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
                                 ui.search_query.pop();
                                 ui.proc_scroll = 0;
                             }
-                            0x20..=0x7e => {
-                                if ui.search_query.len() < 48 {
-                                    ui.search_query.push((ks as u8) as char);
-                                    ui.proc_scroll = 0;
-                                }
+                            0x20..=0x7e if ui.search_query.len() < 48 => {
+                                ui.search_query.push((ks as u8) as char);
+                                ui.proc_scroll = 0;
                             }
                             _ => {}
                         }
@@ -899,16 +1005,13 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
                                     ui.active_remote = None;
                                     *focused_remote.lock().unwrap() = None;
                                 }
-                                ui.proc_scroll = 0;
+                                reset_host_view_state(&mut ui);
                             }
                         }
                         0x31 => {
                             ui.tab = ViewTab::Local;
                             ui.active_remote = None;
-                            ui.group_filter = None;
-                            ui.expanded_pids.clear();
-                            ui.proc_scroll = 0;
-                            ui.group_scroll = 0;
+                            reset_host_view_state(&mut ui);
                             *focused_remote.lock().unwrap() = None;
                         }
                         0x32 => ui.tab = ViewTab::Ssh,
@@ -963,8 +1066,14 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
                             ViewTab::Local => ui.proc_scroll = ui.proc_scroll.saturating_add(1),
                             ViewTab::Ssh => ui.node_scroll = ui.node_scroll.saturating_add(1),
                         },
-                        XK_PAGE_UP => ui.proc_scroll = ui.proc_scroll.saturating_sub(10),
-                        XK_PAGE_DOWN => ui.proc_scroll = ui.proc_scroll.saturating_add(10),
+                        XK_PAGE_UP => match ui.tab {
+                            ViewTab::Local => ui.proc_scroll = ui.proc_scroll.saturating_sub(10),
+                            ViewTab::Ssh => ui.node_scroll = ui.node_scroll.saturating_sub(10),
+                        },
+                        XK_PAGE_DOWN => match ui.tab {
+                            ViewTab::Local => ui.proc_scroll = ui.proc_scroll.saturating_add(10),
+                            ViewTab::Ssh => ui.node_scroll = ui.node_scroll.saturating_add(10),
+                        },
                         _ => {}
                     }
                     dirty.store(true, Ordering::Release);
@@ -973,110 +1082,111 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
                     let be = unsafe { ev.xbutton };
                     match be.button {
                         1 => {
-                            for h in &hits {
-                                if be.x >= h.x
-                                    && be.x <= h.x + h.w
-                                    && be.y >= h.y
-                                    && be.y <= h.y + h.h
-                                {
-                                    match &h.action {
-                                        HitAction::Tab(t) => ui.tab = *t,
-                                        HitAction::FocusLocal => {
-                                            ui.tab = ViewTab::Local;
-                                            ui.active_remote = None;
-                                            ui.group_filter = None;
-                                            ui.expanded_pids.clear();
-                                            ui.proc_scroll = 0;
-                                            *focused_remote.lock().unwrap() = None;
-                                        }
-                                        HitAction::FocusRemote(alias) => {
-                                            ui.tab = ViewTab::Local;
-                                            let changed = ui.active_remote.as_deref() != Some(alias.as_str());
-                                            ui.active_remote = Some(alias.clone());
-                                            if changed {
-                                                ui.group_filter = None;
-                                                ui.expanded_pids.clear();
+                            if ui.show_help {
+                                ui.show_help = false;
+                                ui.hovered_id = None;
+                                ui.hovered_hit = None;
+                                dirty.store(true, Ordering::Release);
+                            } else {
+                                for h in &hits {
+                                    if be.x >= h.x
+                                        && be.x <= h.x + h.w
+                                        && be.y >= h.y
+                                        && be.y <= h.y + h.h
+                                    {
+                                        match &h.action {
+                                            HitAction::Tab(t) => ui.tab = *t,
+                                            HitAction::FocusLocal => {
+                                                ui.tab = ViewTab::Local;
+                                                ui.active_remote = None;
+                                                reset_host_view_state(&mut ui);
+                                                *focused_remote.lock().unwrap() = None;
+                                            }
+                                            HitAction::FocusRemote(alias) => {
+                                                ui.tab = ViewTab::Local;
+                                                let changed = ui.active_remote.as_deref() != Some(alias.as_str());
+                                                ui.active_remote = Some(alias.clone());
+                                                if changed {
+                                                    reset_host_view_state(&mut ui);
+                                                }
+                                                *focused_remote.lock().unwrap() = Some(alias.clone());
+                                                ssh_mgr.probe_one_async(alias);
+                                            }
+                                            HitAction::FocusJump(jump, node) => {
+                                                let alias = ssh_mgr.ensure_jump_node(jump, node);
+                                                ui.tab = ViewTab::Local;
+                                                let changed = ui.active_remote.as_deref() != Some(alias.as_str());
+                                                ui.active_remote = Some(alias.clone());
+                                                if changed {
+                                                    reset_host_view_state(&mut ui);
+                                                }
+                                                *focused_remote.lock().unwrap() = Some(alias.clone());
+                                                ssh_mgr.probe_one_async(&alias);
+                                            }
+                                            HitAction::Sort(s) => {
+                                                ui.sort = *s;
                                                 ui.proc_scroll = 0;
                                             }
-                                            *focused_remote.lock().unwrap() = Some(alias.clone());
-                                            ssh_mgr.probe_one_async(alias);
-                                        }
-                                        HitAction::FocusJump(jump, node) => {
-                                            let alias = ssh_mgr.ensure_jump_node(jump, node);
-                                            ui.tab = ViewTab::Local;
-                                            let changed = ui.active_remote.as_deref() != Some(alias.as_str());
-                                            ui.active_remote = Some(alias.clone());
-                                            if changed {
-                                                ui.group_filter = None;
-                                                ui.expanded_pids.clear();
+                                            HitAction::ProbeAll => {
+                                                ssh_mgr.refresh_discovery();
+                                                ssh_mgr.probe_all_async();
+                                            }
+                                            HitAction::ProbeOne(alias) => {
+                                                ssh_mgr.probe_one_async(alias);
+                                            }
+                                            HitAction::TogglePause => {
+                                                ui.paused = !ui.paused;
+                                                paused_flag.store(ui.paused, Ordering::Relaxed);
+                                            }
+                                            HitAction::OpenWeb => launch_web_companion(),
+                                            HitAction::SelectGroup(name) => {
+                                                if ui.group_filter.as_deref() == Some(name.as_str()) {
+                                                    ui.group_filter = None;
+                                                } else {
+                                                    ui.group_filter = Some(name.clone());
+                                                }
                                                 ui.proc_scroll = 0;
                                             }
-                                            *focused_remote.lock().unwrap() = Some(alias.clone());
-                                            ssh_mgr.probe_one_async(&alias);
-                                        }
-                                        HitAction::Sort(s) => {
-                                            ui.sort = *s;
-                                            ui.proc_scroll = 0;
-                                        }
-                                        HitAction::ProbeAll => {
-                                            ssh_mgr.refresh_discovery();
-                                            ssh_mgr.probe_all_async();
-                                        }
-                                        HitAction::ProbeOne(alias) => {
-                                            ssh_mgr.probe_one_async(alias);
-                                        }
-                                        HitAction::TogglePause => {
-                                            ui.paused = !ui.paused;
-                                            paused_flag.store(ui.paused, Ordering::Relaxed);
-                                        }
-                                        HitAction::OpenWeb => launch_web_companion(),
-                                        HitAction::SelectGroup(name) => {
-                                            if ui.group_filter.as_deref() == Some(name.as_str()) {
+                                            HitAction::ClearFilter => {
                                                 ui.group_filter = None;
-                                            } else {
-                                                ui.group_filter = Some(name.clone());
+                                                ui.search_query.clear();
+                                                ui.search_active = false;
+                                                ui.proc_scroll = 0;
                                             }
-                                            ui.proc_scroll = 0;
-                                        }
-                                        HitAction::ClearFilter => {
-                                            ui.group_filter = None;
-                                            ui.search_query.clear();
-                                            ui.search_active = false;
-                                            ui.proc_scroll = 0;
-                                        }
-                                        HitAction::ToggleHelp => {
-                                            ui.show_help = !ui.show_help;
-                                        }
-                                        HitAction::StartSearch => {
-                                            ui.show_help = false;
-                                            ui.search_active = !ui.search_active;
-                                        }
-                                        HitAction::ToggleTreeNode(pid) => {
-                                            if ui.expand_all {
-                                                ui.expand_all = false;
-                                                ui.expanded_pids.clear();
-                                            } else if !ui.expanded_pids.remove(pid) {
-                                                ui.expanded_pids.insert(*pid);
+                                            HitAction::ToggleHelp => {
+                                                ui.show_help = !ui.show_help;
+                                            }
+                                            HitAction::StartSearch => {
+                                                ui.show_help = false;
+                                                ui.search_active = !ui.search_active;
+                                            }
+                                            HitAction::ToggleTreeNode(pid) => {
+                                                if ui.expand_all {
+                                                    ui.expand_all = false;
+                                                    ui.expanded_pids.clear();
+                                                } else if !ui.expanded_pids.remove(pid) {
+                                                    ui.expanded_pids.insert(*pid);
+                                                }
+                                            }
+                                            HitAction::ToggleTreeMode => {
+                                                ui.tree_mode = !ui.tree_mode;
+                                                ui.proc_scroll = 0;
+                                            }
+                                            HitAction::ToggleExpandAll => {
+                                                ui.expand_all = !ui.expand_all;
+                                                if !ui.expand_all {
+                                                    ui.expanded_pids.clear();
+                                                }
+                                                ui.proc_scroll = 0;
                                             }
                                         }
-                                        HitAction::ToggleTreeMode => {
-                                            ui.tree_mode = !ui.tree_mode;
-                                            ui.proc_scroll = 0;
-                                        }
-                                        HitAction::ToggleExpandAll => {
-                                            ui.expand_all = !ui.expand_all;
-                                            if !ui.expand_all {
-                                                ui.expanded_pids.clear();
-                                            }
-                                            ui.proc_scroll = 0;
-                                        }
+                                        dirty.store(true, Ordering::Release);
+                                        break;
                                     }
-                                    dirty.store(true, Ordering::Release);
-                                    break;
                                 }
                             }
                         }
-                        4 => {
+                        4 if !ui.show_help => {
                             // Mouse wheel up (routed by hovered panel)
                             if ui.tab == ViewTab::Local {
                                 if ui.group_rect.contains(be.x, be.y) {
@@ -1093,7 +1203,7 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
                             }
                             dirty.store(true, Ordering::Release);
                         }
-                        5 => {
+                        5 if !ui.show_help => {
                             // Mouse wheel down (routed by hovered panel)
                             if ui.tab == ViewTab::Local {
                                 if ui.group_rect.contains(be.x, be.y) {
@@ -1119,6 +1229,11 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
 
         if dirty.swap(false, Ordering::Acquire) {
             let snap = shared_snap.lock().unwrap();
+            let (render_mx, render_my) = if ui.show_help {
+                (-1, -1)
+            } else {
+                (ui.mouse_x, ui.mouse_y)
+            };
             let mut canvas = Canvas {
                 x11: &x11,
                 dpy,
@@ -1127,11 +1242,17 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
                 font_reg,
                 font_bold,
                 font_big,
+                mouse_x: render_mx,
+                mouse_y: render_my,
                 hits: Vec::with_capacity(96),
                 hovers: Vec::with_capacity(96),
             };
             render_frame(&mut canvas, win_w, win_h, &snap, &mut ui);
             if ui.show_help {
+                canvas.hits.clear();
+                canvas.hovers.clear();
+                canvas.mouse_x = ui.mouse_x;
+                canvas.mouse_y = ui.mouse_y;
                 draw_help_overlay(&mut canvas, win_w, win_h);
             } else if let Some(hid) = ui.hovered_id {
                 if let Some(zone) = canvas.hovers.iter().find(|z| z.id == hid).cloned() {
@@ -1140,6 +1261,15 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
             }
             hits = canvas.hits;
             hovers = canvas.hovers;
+            ui.hovered_hit = hit_index_at(&hits, ui.mouse_x, ui.mouse_y);
+            update_hand_cursor(
+                &x11,
+                dpy,
+                win,
+                hand_cursor,
+                &mut hand_cursor_active,
+                ui.hovered_hit.is_some(),
+            );
             drop(snap);
 
             unsafe {
@@ -1164,6 +1294,14 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
 
     stop_flag.store(true, Ordering::Relaxed);
     unsafe {
+        if hand_cursor != 0 {
+            if let Some(undefine) = x11.undefine_cursor {
+                undefine(dpy, win);
+            }
+            if let Some(free_cur) = x11.free_cursor {
+                free_cur(dpy, hand_cursor);
+            }
+        }
         if font_reg != 0 {
             let _ = (x11.unload_font)(dpy, font_reg);
         }
@@ -1196,13 +1334,21 @@ fn load_first_font(x11: &X11Lib, dpy: *mut Display, names: &[&str]) -> Font {
 
 fn launch_web_companion() {
     if let Ok(exe) = std::env::current_exe() {
-        // Detached `ncue web` checks /api/health and opens browser cleanly if already running
-        let _ = Command::new(exe)
+        // Spawn non-blocking and reap on a tiny background thread so X11 never freezes or leaves zombies
+        if let Ok(mut child) = Command::new(exe)
             .arg("web")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
+            .spawn()
+        {
+            let _ = thread::Builder::new()
+                .name("ncue-web-reap".into())
+                .stack_size(128 * 1024)
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
     }
 }
 
@@ -1331,25 +1477,39 @@ fn render_frame(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui
         ViewTab::Local => {
             if let Some(rn) = active_remote_node {
                 let view = rn.as_local_view();
-                render_host_dashboard(c, w, h, &view, &rn.gpus, &snap.nodes, Some(rn), ui);
+                let host = HostView {
+                    local: &view,
+                    gpus: &rn.gpus,
+                    nodes: &snap.nodes,
+                    remote_meta: Some(rn),
+                };
+                render_host_dashboard(c, w, h, &host, ui);
             } else {
-                render_host_dashboard(c, w, h, &snap.local, &snap.gpus, &snap.nodes, None, ui);
+                let host = HostView {
+                    local: &snap.local,
+                    gpus: &snap.gpus,
+                    nodes: &snap.nodes,
+                    remote_meta: None,
+                };
+                render_host_dashboard(c, w, h, &host, ui);
             }
         }
         ViewTab::Ssh => render_ssh_view(c, w, h, snap, ui),
     }
 }
 
-fn render_host_dashboard(
-    c: &mut Canvas<'_>,
-    w: i32,
-    h: i32,
-    l: &LocalSnapshot,
-    gpus: &[GpuInfo],
-    nodes: &[RemoteNodeSnapshot],
-    remote_meta: Option<&RemoteNodeSnapshot>,
-    ui: &mut UiState,
-) {
+struct HostView<'a> {
+    local: &'a LocalSnapshot,
+    gpus: &'a [GpuInfo],
+    nodes: &'a [RemoteNodeSnapshot],
+    remote_meta: Option<&'a RemoteNodeSnapshot>,
+}
+
+fn render_host_dashboard(c: &mut Canvas<'_>, w: i32, h: i32, host: &HostView<'_>, ui: &mut UiState) {
+    let l = host.local;
+    let gpus = host.gpus;
+    let nodes = host.nodes;
+    let remote_meta = host.remote_meta;
     let pad = 12;
     let gap = 10;
 
@@ -1438,15 +1598,25 @@ fn render_host_dashboard(
         )
     };
     c.text(cx + 12, kpi_y + 54, &cpu_big, cpu_big_clr, c.font_big);
+    let max_task_px = (cpu_w - 98).max(0);
     let task_lbl = if remote_online {
-        format!("{} tasks ({} run)", l.proc_total, l.proc_running)
+        let full = format!("{} tasks ({} run)", l.proc_total, l.proc_running);
+        if (full.len() as i32) * 8 <= max_task_px {
+            full
+        } else {
+            format!("{}t ({}r)", l.proc_total, l.proc_running)
+        }
     } else {
         "waiting...".to_string()
     };
-    c.text(
-        cx + cpu_w - (task_lbl.len() as i32) * 8 - 12,
+    let task_w = ((task_lbl.len() as i32) * 8).min(max_task_px);
+    let task_x = (cx + cpu_w - task_w - 12).max(cx + 86);
+    c.text_trunc(
+        task_x,
         kpi_y + 52,
         &task_lbl,
+        (cx + cpu_w - task_x - 12).max(0),
+        8,
         MUTED,
         c.font_reg,
     );
@@ -1462,6 +1632,7 @@ fn render_host_dashboard(
         let n_cores = l.cpu_cores_pct.len().max(1);
         let slot = ((chart_w - 4) / n_cores as i32).max(3);
         let bw = (slot - 2).max(2);
+        let mut drawn = 0usize;
         for (i, &pct) in l.cpu_cores_pct.iter().enumerate() {
             let bx = chart_x + 2 + (i as i32) * slot;
             if bx + bw > chart_x + chart_w - 2 {
@@ -1469,6 +1640,17 @@ fn render_host_dashboard(
             }
             let bh = (((pct.clamp(0.0, 100.0) / 100.0) * (chart_h - 6) as f64).round() as i32).max(2);
             c.fill(bx, chart_y + chart_h - 3 - bh, bw, bh, pct_color(pct));
+            drawn += 1;
+        }
+        if drawn < l.cpu_cores_pct.len() {
+            let rem = l.cpu_cores_pct.len() - drawn;
+            let badge = format!("+{rem}");
+            let badge_w = (badge.len() as i32) * 8 + 8;
+            let bx = chart_x + chart_w - badge_w - 3;
+            let by = chart_y + 3;
+            c.fill(bx, by, badge_w, 16, 0x0d1520);
+            c.stroke(bx, by, badge_w, 16, BORDER);
+            c.text(bx + 4, by + 13, &badge, ACCENT, c.font_bold);
         }
     } else if remote_online {
         c.bar(chart_x + 8, chart_y + 14, chart_w - 16, 12, l.cpu_total_pct, pct_color(l.cpu_total_pct));
@@ -1695,19 +1877,23 @@ fn render_host_dashboard(
         };
         let host_part = format!("H:{}", fmt_kib(g.rss_kib));
         let right_lbl = format!("{host_part} | G:{gpu_part}");
-        let rw = (right_lbl.len() as i32) * 8;
-        c.text_trunc(lx + 14, ry + 15, &name_lbl, left_w - rw - 34, 8, TEXT, c.font_bold);
-        c.text(
-            lx + left_w - rw - 14,
+        let max_right_w = (left_w - 118).max(24);
+        let rw = ((right_lbl.len() as i32) * 8).min(max_right_w);
+        let name_max_w = (left_w - rw - 38).max(80);
+        c.text_trunc(lx + 14, ry + 15, &name_lbl, name_max_w, 8, TEXT, c.font_bold);
+        c.text_trunc(
+            lx + left_w - rw - 16,
             ry + 15,
             &right_lbl,
+            rw,
+            8,
             if g.gpu_mem_mib > 0 { GPU_TEXT } else { ACCENT },
             c.font_reg,
         );
 
         // Vertically-aligned split bar: Left half = Host RAM (cyan), Right half = GPU VRAM (purple)
         let bx = lx + 14;
-        let bw = left_w - 28;
+        let bw = left_w - 30;
         let half = (bw - 6) / 2;
         let by = ry + 23;
         let host_pct = (g.rss_kib as f64 / max_host_kib as f64) * 100.0;
@@ -1723,7 +1909,7 @@ fn render_host_dashboard(
         c.hits.push(HitRect {
             x: lx + 8,
             y: ry,
-            w: left_w - 16,
+            w: left_w - 20,
             h: row_h - 4,
             action: HitAction::SelectGroup(g.name.clone()),
         });
@@ -1731,7 +1917,7 @@ fn render_host_dashboard(
             id: 0x1000_0000_u64 | (g.top_pid as u64),
             x: lx + 8,
             y: ry,
-            w: left_w - 16,
+            w: left_w - 20,
             h: row_h - 4,
             title: format!("{} (x{}, top PID {})", g.name, g.count, g.top_pid),
             stats: format!(
@@ -1997,7 +2183,15 @@ fn render_host_dashboard(
             SortBy::Pid => procs.sort_by_key(|p| p.pid),
         }
 
-        c.text(rx + 12, hdr_y, "    PID USER       HOST   MEM%  SWAP   CPU%   GPU(TYPE) THR COMMAND", MUTED, c.font_bold);
+        c.text_trunc(
+            rx + 12,
+            hdr_y,
+            "    PID USER       HOST   MEM%  SWAP   CPU%   GPU(TYPE) THR COMMAND",
+            right_w - 24,
+            8,
+            MUTED,
+            c.font_bold,
+        );
         c.hline(rx + 8, rx + right_w - 8, hdr_y + 6, BORDER);
 
         let max_scroll = procs.len().saturating_sub(visible_rows);
@@ -2048,7 +2242,7 @@ fn render_host_dashboard(
             } else {
                 TEXT
             };
-            c.text(rx + 12, py, &prefix, row_clr, c.font_reg);
+            c.text_trunc(rx + 12, py, &prefix, right_w - 24, 8, row_clr, c.font_reg);
             let cmd_x = rx + 12 + (prefix.len() as i32) * 8;
             c.text_trunc(cmd_x, py, &p.cmdline, rx + right_w - cmd_x - 10, 8, MUTED, c.font_reg);
 
@@ -2083,8 +2277,31 @@ fn render_host_dashboard(
     let mut nx = pad + 72;
     let is_local_active = ui.active_remote.is_none();
     let local_pill_w = 68;
-    c.fill(nx, fy + 9, local_pill_w, 28, if is_local_active { ACCENT_BG } else { PANEL2 });
-    c.stroke(nx, fy + 9, local_pill_w, 28, if is_local_active { ACCENT } else { BORDER });
+    let local_hov = c.is_hovered(nx, fy + 9, local_pill_w, 28);
+    c.fill(
+        nx,
+        fy + 9,
+        local_pill_w,
+        28,
+        if is_local_active {
+            ACCENT_BG
+        } else if local_hov {
+            0x1f2b3c
+        } else {
+            PANEL2
+        },
+    );
+    c.stroke(
+        nx,
+        fy + 9,
+        local_pill_w,
+        28,
+        if is_local_active || local_hov {
+            ACCENT
+        } else {
+            BORDER
+        },
+    );
     c.fill(nx + 8, fy + 19, 8, 8, OK);
     c.text(nx + 20, fy + 27, "LOCAL", TEXT, c.font_bold);
     c.hits.push(HitRect {
@@ -2135,13 +2352,26 @@ fn render_host_dashboard(
             if nx + pw > w - pad - reserve {
                 break;
             }
-            c.fill(nx, fy + 9, pw, 28, if is_sel { ACCENT_BG } else { PANEL2 });
-            c.stroke(
+            let is_hov = c.is_hovered(nx, fy + 9, pw, 28);
+            c.fill(
                 nx,
                 fy + 9,
                 pw,
                 28,
                 if is_sel {
+                    ACCENT_BG
+                } else if is_hov {
+                    0x1f2b3c
+                } else {
+                    PANEL2
+                },
+            );
+            c.stroke(
+                nx,
+                fy + 9,
+                pw,
+                28,
+                if is_sel || is_hov {
                     ACCENT
                 } else if n.active_sessions > 0 {
                     OK
@@ -2211,10 +2441,15 @@ fn render_slurm_band(
         slurm.total_gpus,
     );
     c.panel(x, y, left_w, h, "SLURM NODES (click -> ProxyJump)", &sum_lbl);
+    let compact_slurm = left_w < 430;
     c.text_trunc(
         x + 12,
         y + 39,
-        "NODE      PART      STATE     CPU       MEM           GPU",
+        if compact_slurm {
+            "NODE     PART    STATE   CPU    MEM       GPU"
+        } else {
+            "NODE      PART      STATE     CPU       MEM           GPU"
+        },
         left_w - 24,
         8,
         MUTED,
@@ -2239,9 +2474,6 @@ fn render_slurm_band(
 
         let st_clr = slurm_state_color(&sn.state);
         c.fill(x + 12, ny + 7, 7, 7, st_clr);
-        c.text(x + 24, ny + 15, &trunc_ascii(&sn.name, 8), TEXT, c.font_bold);
-        c.text(x + 92, ny + 15, &trunc_ascii(&sn.partitions, 8), MUTED, c.font_reg);
-        c.text(x + 168, ny + 15, &trunc_ascii(&sn.state, 8), st_clr, c.font_bold);
 
         let cpu_pct = if sn.cpu_total > 0 {
             (sn.cpu_alloc as f64 / sn.cpu_total as f64) * 100.0
@@ -2249,11 +2481,6 @@ fn render_slurm_band(
             0.0
         };
         let cpu_s = format!("{:>2}/{:<3}", sn.cpu_alloc, sn.cpu_total);
-        c.text(x + 240, ny + 15, &cpu_s, pct_color(cpu_pct), c.font_reg);
-        if left_w >= 540 {
-            c.bar(x + 292, ny + 8, 34, 6, cpu_pct, pct_color(cpu_pct));
-        }
-
         let mem_pct = if sn.mem_total_mib > 0 {
             (sn.mem_alloc_mib as f64 / sn.mem_total_mib as f64) * 100.0
         } else {
@@ -2264,18 +2491,46 @@ fn render_slurm_band(
             sn.mem_alloc_mib as f64 / 1024.0,
             sn.mem_total_mib as f64 / 1024.0
         );
-        let mem_x = if left_w >= 540 { x + 334 } else { x + 300 };
-        c.text(mem_x, ny + 15, &format!("{:<9}", mem_s), pct_color(mem_pct), c.font_reg);
+        let mem_x = if compact_slurm {
+            c.text(x + 24, ny + 15, &trunc_ascii(&sn.name, 7), TEXT, c.font_bold);
+            c.text(x + 84, ny + 15, &trunc_ascii(&sn.partitions, 7), MUTED, c.font_reg);
+            c.text(x + 144, ny + 15, &trunc_ascii(&sn.state, 7), st_clr, c.font_bold);
+            c.text(x + 204, ny + 15, &cpu_s, pct_color(cpu_pct), c.font_reg);
+            x + 256
+        } else {
+            c.text(x + 24, ny + 15, &trunc_ascii(&sn.name, 8), TEXT, c.font_bold);
+            c.text(x + 92, ny + 15, &trunc_ascii(&sn.partitions, 8), MUTED, c.font_reg);
+            c.text(x + 168, ny + 15, &trunc_ascii(&sn.state, 8), st_clr, c.font_bold);
+            c.text(x + 240, ny + 15, &cpu_s, pct_color(cpu_pct), c.font_reg);
+            if left_w >= 540 {
+                c.bar(x + 292, ny + 8, 34, 6, cpu_pct, pct_color(cpu_pct));
+                x + 334
+            } else {
+                x + 300
+            }
+        };
 
-        let gpu_x = mem_x + 82;
+        let gpu_x = (mem_x + 82).min(x + left_w - 48);
+        let mem_max_px = (gpu_x - mem_x - 6).max(16);
+        c.text_trunc(mem_x, ny + 15, &mem_s, mem_max_px, 8, pct_color(mem_pct), c.font_reg);
+
         let gpu_s = if sn.gpu_total > 0 {
             format!("{}/{}", sn.gpu_used, sn.gpu_total)
         } else {
             "-".to_string()
         };
-        c.text(gpu_x, ny + 15, &gpu_s, if sn.gpu_used > 0 { GPU_TEXT } else { MUTED }, c.font_bold);
-        if sn.ssh_ok && gpu_x + 40 < x + left_w - 12 {
-            c.text(gpu_x + 36, ny + 15, "[SSH]", OK, c.font_bold);
+        c.text_trunc(
+            gpu_x,
+            ny + 15,
+            &gpu_s,
+            (x + left_w - gpu_x - 12).max(16),
+            8,
+            if sn.gpu_used > 0 { GPU_TEXT } else { MUTED },
+            c.font_bold,
+        );
+        let gpu_px = (gpu_s.len() as i32) * 8;
+        if sn.ssh_ok && gpu_x + gpu_px + 44 < x + left_w - 12 {
+            c.text(gpu_x + gpu_px + 6, ny + 15, "[SSH]", OK, c.font_bold);
         }
 
         c.hits.push(HitRect {
@@ -2322,10 +2577,12 @@ fn render_slurm_band(
         slurm.avail_gpus
     );
     c.panel(rx, y, right_w, h, &job_title, &avail_lbl);
-    c.text(
+    c.text_trunc(
         rx + 12,
         y + 39,
         "JOBID   USER     PART   ST  TIME      CPU  MEM   G NODE     NAME",
+        right_w - 24,
+        8,
         MUTED,
         c.font_bold,
     );
@@ -2447,6 +2704,13 @@ fn draw_help_overlay(c: &mut Canvas<'_>, w: i32, h: i32) {
         c.text_trunc(bx + 16, ly, line, bw - 32, 8, TEXT, c.font_reg);
         ly += 20;
     }
+    c.hits.push(HitRect {
+        x: 0,
+        y: 0,
+        w,
+        h,
+        action: HitAction::ToggleHelp,
+    });
 }
 
 fn render_ssh_view(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot, ui: &mut UiState) {
@@ -2457,10 +2721,12 @@ fn render_ssh_view(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot,
 
     let cnt_lbl = format!("{} hosts | click any node to open full dashboard view", snap.nodes.len());
     c.panel(pad, y, vw, vh, "ALL NODES (LOCAL + SSH) - CLICK TO INSPECT AS FULL DASHBOARD", &cnt_lbl);
-    c.text(
+    c.text_trunc(
         pad + 12,
         y + 42,
         "NODE              STATUS    RTT    CPU%   HOST MEM          GPU SUMMARY             TOP MEMORY COMMAND",
+        vw - 24,
+        8,
         MUTED,
         c.font_bold,
     );
@@ -2473,13 +2739,33 @@ fn render_ssh_view(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot,
     if ui.node_scroll > max_scroll {
         ui.node_scroll = max_scroll;
     }
+    c.scrollbar(pad + vw - 8, y + 54, vh - 64, ui.node_scroll, visible, total_rows);
 
     let mut ny = y + 54;
     // Row 0: Local host
     if ui.node_scroll == 0 {
         let is_sel = ui.active_remote.is_none();
-        c.fill(pad + 8, ny, vw - 16, row_h - 2, if is_sel { ACCENT_BG } else { PANEL2 });
-        c.stroke(pad + 8, ny, vw - 16, row_h - 2, if is_sel { ACCENT } else { BORDER });
+        let is_hov = c.is_hovered(pad + 8, ny, vw - 20, row_h - 2);
+        c.fill(
+            pad + 8,
+            ny,
+            vw - 20,
+            row_h - 2,
+            if is_sel {
+                ACCENT_BG
+            } else if is_hov {
+                0x1f2b3c
+            } else {
+                PANEL2
+            },
+        );
+        c.stroke(
+            pad + 8,
+            ny,
+            vw - 20,
+            row_h - 2,
+            if is_sel || is_hov { ACCENT } else { BORDER },
+        );
         c.fill(pad + 14, ny + 9, 8, 8, OK);
         let gpu_sum = if snap.gpus.is_empty() {
             "-".to_string()
@@ -2505,11 +2791,11 @@ fn render_ssh_view(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot,
             trunc_ascii(&gpu_sum, 22),
             top_cmd
         );
-        c.text_trunc(pad + 28, ny + 18, &line, vw - 44, 8, TEXT, c.font_bold);
+        c.text_trunc(pad + 28, ny + 18, &line, vw - 48, 8, TEXT, c.font_bold);
         c.hits.push(HitRect {
             x: pad + 8,
             y: ny,
-            w: vw - 16,
+            w: vw - 20,
             h: row_h - 2,
             action: HitAction::FocusLocal,
         });
@@ -2525,21 +2811,24 @@ fn render_ssh_view(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot,
 
     for (idx, n) in snap.nodes.iter().skip(skip_nodes).take(take_nodes).enumerate() {
         let is_sel = ui.active_remote.as_deref() == Some(n.alias.as_str());
+        let is_hov = c.is_hovered(pad + 8, ny, vw - 110, row_h - 2);
         c.fill(
             pad + 8,
             ny,
-            vw - 16,
+            vw - 20,
             row_h - 2,
             if is_sel {
                 ACCENT_BG
+            } else if is_hov {
+                0x1f2b3c
             } else if idx % 2 == 1 {
                 0x0f151d
             } else {
                 PANEL
             },
         );
-        if is_sel {
-            c.stroke(pad + 8, ny, vw - 16, row_h - 2, ACCENT);
+        if is_sel || is_hov {
+            c.stroke(pad + 8, ny, vw - 20, row_h - 2, ACCENT);
         }
         c.fill(pad + 14, ny + 9, 8, 8, status_color(&n.status));
 
@@ -2590,11 +2879,11 @@ fn render_ssh_view(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot,
             trunc_ascii(&gpu_sum, 22),
             top_cmd
         );
-        c.text_trunc(pad + 28, ny + 18, &line, vw - 130, 8, TEXT, c.font_reg);
+        c.text_trunc(pad + 28, ny + 18, &line, vw - 134, 8, TEXT, c.font_reg);
 
         // Quick probe button on right edge
         c.button(
-            pad + vw - 92,
+            pad + vw - 94,
             ny + 3,
             76,
             20,
@@ -2606,7 +2895,7 @@ fn render_ssh_view(c: &mut Canvas<'_>, w: i32, h: i32, snap: &DashboardSnapshot,
         c.hits.push(HitRect {
             x: pad + 8,
             y: ny,
-            w: vw - 108,
+            w: vw - 110,
             h: row_h - 2,
             action: HitAction::FocusRemote(n.alias.clone()),
         });

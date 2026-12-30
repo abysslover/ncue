@@ -127,7 +127,7 @@ impl GpuInfo {
 fn run_with_timeout(mut cmd: Command, timeout: Duration) -> Option<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::null());
     let mut child = cmd.spawn().ok()?;
     let mut stdout_pipe = child.stdout.take()?;
     let stdout_handle = thread::Builder::new()
@@ -288,7 +288,7 @@ impl GpuCollector {
 
         #[cfg(windows)]
         {
-            return (sample_dxgi_gpus(), HashMap::new());
+            (sample_dxgi_gpus(), HashMap::new())
         }
 
         #[cfg(not(windows))]
@@ -379,12 +379,12 @@ fn sample_dxgi_gpus() -> Vec<GpuInfo> {
     }
 
     unsafe {
-        let dll = LoadLibraryA(b"dxgi.dll\0".as_ptr());
+        let dll = LoadLibraryA(c"dxgi.dll".as_ptr().cast::<u8>());
         if dll.is_null() {
             return Vec::new();
         }
         let _dll_guard = DllGuard(dll);
-        let proc = GetProcAddress(dll, b"CreateDXGIFactory1\0".as_ptr());
+        let proc = GetProcAddress(dll, c"CreateDXGIFactory1".as_ptr().cast::<u8>());
         if proc.is_null() {
             return Vec::new();
         }
@@ -449,11 +449,11 @@ fn sample_dxgi_gpus() -> Vec<GpuInfo> {
                     }
                     let mem_total_mib = total_bytes / (1024 * 1024);
                     let mem_used_mib = used_bytes / (1024 * 1024);
-                    let mem_util_pct = if mem_total_mib > 0 {
-                        ((mem_used_mib * 100) / mem_total_mib).min(100) as u32
-                    } else {
-                        0
-                    };
+                    let mem_util_pct = mem_used_mib
+                        .saturating_mul(100)
+                        .checked_div(mem_total_mib)
+                        .unwrap_or(0)
+                        .min(100) as u32;
                     gpus.push(GpuInfo {
                         index: gpus.len() as u32,
                         name,

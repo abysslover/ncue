@@ -42,7 +42,7 @@ ncue help             # Full CLI options
 
 ## Installation (Prebuilt Releases)
 
-Download `ncue-linux-x86_64` or `ncue-windows-x86_64.exe` plus `SHA256SUMS.txt` from GitHub Releases:
+Download `ncue-linux-x86_64` or `ncue-windows-x86_64.exe` plus `SHA256SUMS.txt` from [GitHub Releases](https://github.com/abysslover/ncue/releases):
 
 ```sh
 # Linux x86_64
@@ -72,17 +72,37 @@ Copy-Item .\ncue-windows-x86_64.exe "$env:USERPROFILE\bin\ncue.exe"
 | `Up` / `Down` / Wheel | Scroll hovered panel (Groups, Slurm Nodes/Jobs, Process Tree, TUI) |
 | `Esc` / `q` | Close help/search modal, or close window / quit TUI |
 
+## Prerequisites (Building from Source)
+
+- **Runtime (Linux native GUI)**: `libX11.so.6` (dynamically loaded at runtime; not required for `ncue web`, `ncue tui`, `ncue top`, `ncue gpu`, `ncue ssh`, `ncue once`, or `ncue json`).
+- **Build tools**:
+  - [Bun](https://bun.sh/) (`>= 1.1`) for bundling/testing the embedded TypeScript web UI (`web/dist/*.gz`). **Run `bun run build` before `cargo build`** whenever `web/` changes (or on a fresh clone without prebuilt `web/dist/*.gz`).
+  - **Rust** (`stable` for development/tests; `nightly` with the `rust-src` component via `rustup component add --toolchain nightly rust-src` for `< 1 MiB` `-Z build-std` release builds).
+
 ## SSH & Slurm Notes
 
 - Remote probes run read-only over OpenSSH with `BatchMode=yes` and `ConnectTimeout=2` (configure passwordless SSH keys in `~/.ssh/config`).
 - Wayland-only sessions without XWayland (`DISPLAY` unset) safely guide you to `ncue web` or `ncue tui` instead of spawning a failed X11 process.
 
+## Day-2 Troubleshooting
+
+- **Web port `:8792` already in use**:
+  - If another `ncue web` instance is already listening on `:8792`, running `ncue web` detects `/api/health` and reuses/opens the existing dashboard.
+  - If a different service occupies `:8792`, choose another port (`ncue web --port 8793`) or run ephemerally in the foreground (`ncue web --fg --port 0`).
+- **SSH node shows `offline` or times out**:
+  - `ncue` probes non-interactively (`BatchMode=yes`, `ConnectTimeout=2`, 6s hard timeout) and never prompts for passwords or host-key confirmation.
+  - Debug connectivity directly with `ssh -vvv -o BatchMode=yes -o ConnectTimeout=2 <host> hostname`, then retry `ncue ssh <host>` (or skip probing idle hosts via `ncue ssh --no-probe-ssh`).
+- **Wayland-only Linux & WSL2**:
+  - On pure Wayland without XWayland (`DISPLAY` unset) or over SSH (`SSH_TTY` set), `ncue` skips spawning X11 and recommends `ncue web` or `ncue tui`.
+  - On WSL2 without WSLg (`DISPLAY` unset), run `ncue web --no-open` and open `http://127.0.0.1:8792` from your Windows browser, or use `ncue tui` / `ncue top`.
+
 ## Build, Cross-Release & Verify
 
 ```sh
 bun run typecheck      # Strict TypeScript type checking
-bun run build          # Bundle & gzip TypeScript web dashboard
+bun run build          # Bundle & gzip TypeScript web dashboard (run before cargo build)
 bun run test           # TypeScript unit tests
+cargo clippy --all-targets -- -D warnings
 cargo test             # Rust unit & integration tests
 bun run release        # Build Linux + Windows x86_64 releases & verify <= 1 MiB budget
 ```

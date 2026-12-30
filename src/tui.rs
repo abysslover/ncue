@@ -2,11 +2,13 @@ use std::fmt::Write as _;
 #[cfg(unix)]
 use std::io::Read;
 use std::io::{self, Write};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::gpu::GpuCollector;
+use crate::gpu::{GpuCollector, GpuInfo};
 use crate::procfs::{self_rss_kib, ProcCollector};
 use crate::ssh::SshManager;
 use crate::DashboardSnapshot;
@@ -17,6 +19,17 @@ extern "C" {
     fn tcgetattr(fd: i32, termios_p: *mut Termios) -> i32;
     fn tcsetattr(fd: i32, optional_actions: i32, termios_p: *const Termios) -> i32;
     fn ioctl(fd: i32, request: u64, ...) -> i32;
+    fn signal(signum: i32, handler: usize) -> usize;
+}
+
+#[cfg(unix)]
+const SIGWINCH: i32 = 28;
+#[cfg(unix)]
+static RESIZE_FLAG: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_sigwinch(_sig: i32) {
+    RESIZE_FLAG.store(true, Ordering::Relaxed);
 }
 
 #[cfg(unix)]
@@ -63,6 +76,7 @@ struct WinSize {
 #[cfg(unix)]
 struct RawTermGuard {
     orig: Termios,
+    prev_winch: usize,
     active: bool,
 }
 
@@ -83,12 +97,14 @@ impl RawTermGuard {
         if !is_tty {
             return Self {
                 orig,
+                prev_winch: 0,
                 active: false,
             };
         }
         if unsafe { tcgetattr(STDIN_FD, &mut orig) } != 0 {
             return Self {
                 orig,
+                prev_winch: 0,
                 active: false,
             };
         }
@@ -98,9 +114,15 @@ impl RawTermGuard {
         raw.c_cc[VMIN] = 0;
         raw.c_cc[VTIME] = 1; // 100ms non-blocking poll
         let _ = unsafe { tcsetattr(STDIN_FD, TCSANOW, &raw) };
+        RESIZE_FLAG.store(false, Ordering::Relaxed);
+        let prev_winch = unsafe { signal(SIGWINCH, handle_sigwinch as *const () as usize) };
         let _ = io::stdout().write_all(b"\x1b[?1049h\x1b[?25l");
         let _ = io::stdout().flush();
-        Self { orig, active: true }
+        Self {
+            orig,
+            prev_winch,
+            active: true,
+        }
     }
 }
 
@@ -108,6 +130,7 @@ impl RawTermGuard {
 impl Drop for RawTermGuard {
     fn drop(&mut self) {
         if self.active {
+            let _ = unsafe { signal(SIGWINCH, self.prev_winch) };
             let _ = unsafe { tcsetattr(STDIN_FD, TCSANOW, &self.orig) };
             let _ = io::stdout().write_all(b"\x1b[?25h\x1b[?1049l");
             let _ = io::stdout().flush();
@@ -363,6 +386,19 @@ fn fmt_uptime(sec: u64) -> String {
     }
 }
 
+fn fmt_remote_gpu_summary(gpus: &[GpuInfo]) -> String {
+    if gpus.is_empty() {
+        return "-".to_string();
+    }
+    if gpus.len() == 1 {
+        let g = &gpus[0];
+        return format!("{}% {}/{}M", g.util_pct, g.mem_used_mib, g.mem_total_mib);
+    }
+    let used: u64 = gpus.iter().map(|g| g.mem_used_mib).sum();
+    let total: u64 = gpus.iter().map(|g| g.mem_total_mib).sum();
+    format!("{}× {}/{}M", gpus.len(), used, total)
+}
+
 fn bar(pct: f64, width: usize) -> String {
     let filled = ((pct.clamp(0.0, 100.0) / 100.0) * width as f64).round() as usize;
     let empty = width.saturating_sub(filled);
@@ -486,7 +522,7 @@ pub fn render_snapshot_ext(
     if interactive {
         let _ = writeln!(
             out,
-            "\n{b}TOP MEMORY COMMANDS (HOST | GPU){rst}  {dim}C=Compute G=Graphics | [m]em [c]pu [g]pu [p]robe [r]efresh Up/Dn [q/Esc]uit{rst}"
+            "\n{b}TOP MEMORY (HOST|GPU){rst}  {dim}[m]em [c]pu [g]pu [p]robe [r]efresh Up/Dn [q/Esc]{rst}"
         );
     } else {
         let _ = writeln!(
@@ -496,8 +532,7 @@ pub fn render_snapshot_ext(
     }
     let _ = writeln!(
         out,
-        "{dim}{:<16} {:>3}  {:>7} {:>5} | {:>12}  {:>6}  {}{rst}",
-        "COMMAND", "CNT", "HOST", "MEM%", "GPU (TYPE)", "CPU%", "SAMPLE"
+        "{dim}COMMAND          CNT     HOST  MEM% |   GPU (TYPE)    CPU%  SAMPLE{rst}"
     );
     let max_sample = cols.saturating_sub(62).max(16);
     let grp_limit = if compact { 4 } else { 8 };
@@ -547,12 +582,11 @@ pub fn render_snapshot_ext(
     let _ = writeln!(out, "\n{b}PROCESSES (by {sort_lbl}){rst}");
     let _ = writeln!(
         out,
-        "{dim}{:>7} {:<10} {:>7} {:>5} | {:>10} {:>6}  {}{rst}",
-        "PID", "USER", "HOST", "MEM%", "GPU(TYPE)", "CPU%", "COMMAND"
+        "{dim}    PID USER          HOST  MEM% |  GPU(TYPE)   CPU%  COMMAND{rst}"
     );
     let ssh_cap = if compact { 3 } else { 8 };
     let reserved = 14 + grp_limit + snap.gpus.len() + if snap.nodes.is_empty() { 0 } else { 3 + snap.nodes.len().min(ssh_cap) };
-    let proc_rows = rows.saturating_sub(reserved).max(4).min(20);
+    let proc_rows = rows.saturating_sub(reserved).clamp(4, 20);
     let max_scroll = procs.len().saturating_sub(proc_rows);
     let scroll = proc_scroll.min(max_scroll);
     let max_cmd = cols.saturating_sub(58).max(16);
@@ -584,27 +618,27 @@ pub fn render_snapshot_ext(
         let _ = writeln!(out, "\n{b}SSH NODES ({} discovered){rst}", snap.nodes.len());
         let _ = writeln!(
             out,
-            "{dim}{:<18} {:<8} {:>4} {:>6} {:>13} {:>16}{rst}",
-            "ALIAS", "STATUS", "SESS", "CPU%", "MEM", "GPU"
+            "{dim}ALIAS              STATUS   SESS   CPU%           MEM                GPU{rst}"
         );
         for n in snap.nodes.iter().take(ssh_cap) {
-            let gpu_summary = if let Some(g) = n.gpus.first() {
-                format!("{}% {}/{}M", g.util_pct, g.mem_used_mib, g.mem_total_mib)
-            } else {
-                "-".to_string()
-            };
+            let gpu_summary = fmt_remote_gpu_summary(&n.gpus);
             let mem_summary = if n.mem_total_kib > 0 {
                 format!("{}/{}", fmt_kib(n.mem_used_kib), fmt_kib(n.mem_total_kib))
             } else {
                 "-".to_string()
             };
+            let cpu_summary = if n.status == "online" {
+                format!("{:5.1}%", n.cpu_pct)
+            } else {
+                "--%".to_string()
+            };
             let _ = writeln!(
                 out,
-                "{:<18} {:<8} {:>4} {:>5.1}% {:>13} {:>16}",
+                "{:<18} {:<8} {:>4} {:>6} {:>13} {:>18}",
                 n.alias.chars().take(18).collect::<String>(),
                 n.status,
                 n.active_sessions,
-                n.cpu_pct,
+                cpu_summary,
                 mem_summary,
                 gpu_summary
             );
@@ -643,8 +677,7 @@ pub fn render_top_cli(snap: &DashboardSnapshot, limit: usize) -> String {
     let _ = writeln!(out, "\nTOP MEMORY COMMANDS (HOST | GPU)  [C=Compute, G=Graphics, C+G=Both]");
     let _ = writeln!(
         out,
-        "{:<16} {:>3}  {:>7} {:>5} | {:>13}  {:>6}  {}",
-        "COMMAND", "CNT", "HOST", "MEM%", "GPU (TYPE)", "CPU%", "SAMPLE"
+        "COMMAND          CNT     HOST  MEM% |    GPU (TYPE)    CPU%  SAMPLE"
     );
     for g in l.command_groups.iter().take(limit) {
         let gpu_col = if g.gpu_mem_mib > 0 {
@@ -695,7 +728,7 @@ pub fn render_gpu_cli(snap: &DashboardSnapshot) -> String {
         };
         let _ = writeln!(
             out,
-            "[GPU{}] {} | Util {:3}% | VRAM {}/{} MiB ({:.1}%) | {}C | {:.1}/{:.0}W{}",
+            "[GPU{}] {} | Util {:3}% | VRAM {}/{}M ({:.1}%) | {}C | {:.1}/{:.0}W{}",
             g.index,
             g.name,
             g.util_pct,
@@ -710,7 +743,7 @@ pub fn render_gpu_cli(snap: &DashboardSnapshot) -> String {
         if g.processes.is_empty() {
             let _ = writeln!(out, "  (no running GPU processes)");
         } else {
-            let _ = writeln!(out, "  {:>7}  {:<10}  {:>4}  {:>7}  {}", "PID", "USER", "TYPE", "VRAM", "COMMAND");
+            let _ = writeln!(out, "      PID  USER        TYPE     VRAM  COMMAND");
             for p in &g.processes {
                 let _ = writeln!(
                     out,
@@ -754,17 +787,21 @@ pub fn render_ssh_cli(snap: &DashboardSnapshot, target: Option<&str>) -> String 
         if let Some(ref e) = n.error {
             let _ = writeln!(out, "error: {e}");
         }
-        let _ = writeln!(
-            out,
-            "CPU {:5.1}% | MEM {}/{}",
-            n.cpu_pct,
-            fmt_kib(n.mem_used_kib),
-            fmt_kib(n.mem_total_kib)
-        );
+        if n.status == "online" {
+            let _ = writeln!(
+                out,
+                "CPU {:5.1}% | MEM {}/{}",
+                n.cpu_pct,
+                fmt_kib(n.mem_used_kib),
+                fmt_kib(n.mem_total_kib)
+            );
+        } else {
+            let _ = writeln!(out, "CPU   --% | MEM -");
+        }
         for g in &n.gpus {
             let _ = writeln!(
                 out,
-                "GPU{} {} | Util {:3}% | VRAM {}/{} MiB | {}C | {:.0}/{:.0}W",
+                "GPU{} {} | Util {:3}% | VRAM {}/{}M | {}C | {:.0}/{:.0}W",
                 g.index, g.name, g.util_pct, g.mem_used_mib, g.mem_total_mib, g.temp_c, g.power_w, g.power_limit_w
             );
             for p in g.processes.iter().take(4) {
@@ -797,8 +834,7 @@ pub fn render_ssh_cli(snap: &DashboardSnapshot, target: Option<&str>) -> String 
             );
             let _ = writeln!(
                 out,
-                "{:<10} {:<10} {:<10} {:>8} {:>6} {:>13} {:>7} {}",
-                "NODE", "PART", "STATE", "CPU", "LOAD", "MEM(ALLOC/T)", "GPU", "SSH"
+                "NODE       PART       STATE           CPU   LOAD  MEM(ALLOC/T)     GPU SSH"
             );
             for sn in &sl.nodes {
                 let cpu = format!("{}/{}", sn.cpu_alloc, sn.cpu_total);
@@ -838,8 +874,7 @@ pub fn render_ssh_cli(snap: &DashboardSnapshot, target: Option<&str>) -> String 
                 );
                 let _ = writeln!(
                     out,
-                    "{:<8} {:<10} {:<8} {:<3} {:>10} {:>10} {:>4} {:>6} {:>3} {:<12} {}",
-                    "JOBID", "USER", "PART", "ST", "ELAPSED", "LIMIT", "CPU", "MEM", "GPU", "NODE", "NAME"
+                    "JOBID    USER       PART     ST     ELAPSED      LIMIT  CPU    MEM GPU NODE         NAME"
                 );
                 for job in &sl.jobs {
                     let where_s = if job.state == "PD" {
@@ -871,7 +906,7 @@ pub fn render_ssh_cli(snap: &DashboardSnapshot, target: Option<&str>) -> String 
             }
         }
         if !n.top_procs.is_empty() {
-            let _ = writeln!(out, "\n{:>7}  {:<10}  {:>7}  {:>6}  {}", "PID", "USER", "HOST", "CPU%", "COMMAND");
+            let _ = writeln!(out, "\n    PID  USER           HOST    CPU%  COMMAND");
             for p in &n.top_procs {
                 let _ = writeln!(
                     out,
@@ -890,8 +925,7 @@ pub fn render_ssh_cli(snap: &DashboardSnapshot, target: Option<&str>) -> String 
     let _ = writeln!(out, "ncue ssh | {} nodes discovered", snap.nodes.len());
     let _ = writeln!(
         out,
-        "{:<18} {:<8} {:>4} {:>6} {:>6} {:>14} {}",
-        "ALIAS", "STATUS", "SESS", "RTT", "CPU%", "HOST MEM", "GPU"
+        "ALIAS              STATUS   SESS    RTT   CPU%       HOST MEM GPU"
     );
     for n in &snap.nodes {
         let rtt = if n.latency_ms > 0 { format!("{}ms", n.latency_ms) } else { "-".to_string() };
@@ -900,27 +934,29 @@ pub fn render_ssh_cli(snap: &DashboardSnapshot, target: Option<&str>) -> String 
         } else {
             "-".to_string()
         };
-        let gpu = if let Some(ref sl) = n.slurm {
-            let g0 = n
-                .gpus
-                .first()
-                .map(|g| format!(" {}% {}/{}M", g.util_pct, g.mem_used_mib, g.mem_total_mib))
-                .unwrap_or_default();
-            format!("SLURM({}N {}R/{}PD){g0}", sl.nodes.len(), sl.running_jobs, sl.pending_jobs)
+        let cpu_s = if n.status == "online" {
+            format!("{:5.1}%", n.cpu_pct)
         } else {
-            n.gpus
-                .first()
-                .map(|g| format!("{}% {}/{}M", g.util_pct, g.mem_used_mib, g.mem_total_mib))
-                .unwrap_or_else(|| "-".to_string())
+            "--%".to_string()
+        };
+        let gpu = if let Some(ref sl) = n.slurm {
+            let g_sum = if n.gpus.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", fmt_remote_gpu_summary(&n.gpus))
+            };
+            format!("SLURM({}N {}R/{}PD){g_sum}", sl.nodes.len(), sl.running_jobs, sl.pending_jobs)
+        } else {
+            fmt_remote_gpu_summary(&n.gpus)
         };
         let _ = writeln!(
             out,
-            "{:<18} {:<8} {:>4} {:>6} {:>5.1}% {:>14} {}",
+            "{:<18} {:<8} {:>4} {:>6} {:>6} {:>14} {}",
             n.alias.chars().take(18).collect::<String>(),
             n.status,
             n.active_sessions,
             rtt,
-            n.cpu_pct,
+            cpu_s,
             mem,
             gpu
         );
@@ -989,10 +1025,16 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
     let mut stdin = io::stdin();
     let mut stdout = io::stdout();
     let mut last_draw = Instant::now() - Duration::from_secs(10);
+    let mut last_snap: Option<DashboardSnapshot> = None;
     #[cfg(unix)]
     let mut key_buf = [0u8; 8];
 
     loop {
+        #[cfg(unix)]
+        let resized = RESIZE_FLAG.swap(false, Ordering::AcqRel);
+        #[cfg(not(unix))]
+        let resized = false;
+
         if last_draw.elapsed() >= Duration::from_millis(interval_ms) {
             ssh_mgr.refresh_discovery();
             let (gpus, gpu_pid_mem) = gpu.sample();
@@ -1008,7 +1050,14 @@ pub fn run_tui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) {
             let frame = render_snapshot_ext(&snap, sort, true, true, proc_scroll);
             let _ = write!(stdout, "\x1b[H\x1b[2J{frame}");
             let _ = stdout.flush();
+            last_snap = Some(snap);
             last_draw = Instant::now();
+        } else if resized {
+            if let Some(ref snap) = last_snap {
+                let frame = render_snapshot_ext(snap, sort, true, true, proc_scroll);
+                let _ = write!(stdout, "\x1b[H\x1b[2J{frame}");
+                let _ = stdout.flush();
+            }
         }
 
         let key_opt: Option<TuiKey> = {
@@ -1091,5 +1140,118 @@ mod tests {
         assert_eq!(parse_tui_key(b"\x1b[6~"), Some(TuiKey::PageDown));
         assert_eq!(parse_tui_key(b"\x1b[<64;10;10M"), Some(TuiKey::Ignored));
         assert_eq!(parse_tui_key(b"q"), Some(TuiKey::Char(b'q')));
+    }
+
+    #[test]
+    fn renders_multi_gpu_summary_offline_cpu_and_80col_hint() {
+        use crate::procfs::{LocalSnapshot, MemInfo};
+        use crate::ssh::RemoteNodeSnapshot;
+
+        let make_gpu = |idx: u32, used: u64, total: u64| GpuInfo {
+            index: idx,
+            name: format!("RTX-{idx}"),
+            util_pct: 50,
+            mem_util_pct: 50,
+            mem_used_mib: used,
+            mem_total_mib: total,
+            temp_c: 60,
+            power_w: 150.0,
+            power_limit_w: 350.0,
+            fan_pct: Some(40),
+            processes: Vec::new(),
+        };
+
+        let online_node = RemoteNodeSnapshot {
+            alias: "gpu-box".into(),
+            target: "gpu-box".into(),
+            jump_host: None,
+            user: None,
+            source: "config".into(),
+            active_sessions: 1,
+            status: "online".into(),
+            latency_ms: 12,
+            hostname: "gpu-box".into(),
+            kernel: "6.8".into(),
+            uptime_sec: 3600,
+            load_1: 1.0,
+            load_5: 1.0,
+            load_15: 1.0,
+            cpu_pct: 25.0,
+            cpu_count: 32,
+            mem_used_kib: 8 * 1024 * 1024,
+            mem_total_kib: 64 * 1024 * 1024,
+            mem_available_kib: 56 * 1024 * 1024,
+            mem_cached_kib: 0,
+            swap_used_kib: 0,
+            swap_total_kib: 0,
+            proc_total: 10,
+            proc_running: 1,
+            gpus: vec![make_gpu(0, 10000, 24576), make_gpu(1, 12000, 24576)],
+            slurm: None,
+            command_groups: Vec::new(),
+            processes: Vec::new(),
+            top_procs: Vec::new(),
+            error: None,
+            updated_ms: 1,
+        };
+        let mut offline_node = online_node.clone();
+        offline_node.alias = "down-box".into();
+        offline_node.status = "offline".into();
+        offline_node.cpu_pct = 0.0;
+        offline_node.mem_total_kib = 0;
+        offline_node.gpus.clear();
+
+        let snap = DashboardSnapshot {
+            timestamp_ms: 1,
+            interval_ms: 1000,
+            self_rss_kib: 2048,
+            local: LocalSnapshot {
+                hostname: "local".into(),
+                kernel: "6.8".into(),
+                uptime_sec: 100,
+                load_1: 0.1,
+                load_5: 0.1,
+                load_15: 0.1,
+                cpu_total_pct: 5.0,
+                cpu_cores_pct: vec![5.0],
+                mem: MemInfo {
+                    total_kib: 16 * 1024 * 1024,
+                    used_kib: 4 * 1024 * 1024,
+                    available_kib: 12 * 1024 * 1024,
+                    cached_kib: 0,
+                    buffers_kib: 0,
+                    swap_total_kib: 0,
+                    swap_used_kib: 0,
+                },
+                proc_total: 1,
+                proc_running: 1,
+                command_groups: Vec::new(),
+                processes: Vec::new(),
+            },
+            gpus: vec![make_gpu(0, 1000, 8192)],
+            nodes: vec![online_node, offline_node],
+        };
+
+        // 1. Multi-GPU aggregation & offline --% in render_snapshot_ext
+        let tui_out = render_snapshot_ext(&snap, SortBy::Mem, false, true, 0);
+        assert!(tui_out.contains("2× 22000/49152M"), "tui_out: {tui_out}");
+        let down_line = tui_out.lines().find(|l| l.starts_with("down-box")).unwrap();
+        assert!(down_line.contains("--%"), "down_line: {down_line}");
+        assert!(!down_line.contains("0.0%"), "down_line: {down_line}");
+        // Interactive hint line fits within 80 columns
+        let hint_line = tui_out.lines().find(|l| l.contains("[q/Esc]")).unwrap();
+        assert!(hint_line.chars().count() <= 80, "hint len {}: {hint_line}", hint_line.chars().count());
+
+        // 2. Multi-GPU aggregation & offline --% in render_ssh_cli
+        let ssh_out = render_ssh_cli(&snap, None);
+        assert!(ssh_out.contains("2× 22000/49152M"), "ssh_out: {ssh_out}");
+        let ssh_down = ssh_out.lines().find(|l| l.starts_with("down-box")).unwrap();
+        assert!(ssh_down.contains("--%"), "ssh_down: {ssh_down}");
+        assert!(!ssh_down.contains("0.0%"), "ssh_down: {ssh_down}");
+
+        // 3. Consistent M formatting (no mixed MiB)
+        let gpu_out = render_gpu_cli(&snap);
+        assert!(gpu_out.contains("1000/8192M"));
+        assert!(!gpu_out.contains("MiB"));
     }
 }

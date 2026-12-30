@@ -402,6 +402,7 @@ impl RemoteNodeSnapshot {
 /// `ppid`, `cwd`, and `cmdline` so remote nodes render the exact same dashboard view as local.
 const REMOTE_PROBE_SCRIPT: &str = r#"sh -c '
 export LC_ALL=C
+SEP=$(printf "\037")
 H=$(hostname 2>/dev/null || echo unknown)
 K=$(uname -r 2>/dev/null || echo linux)
 U=$(awk "{print int(\$1)}" /proc/uptime 2>/dev/null || echo 0)
@@ -416,12 +417,17 @@ CPU=$(awk -v a1="$a1" -v b1="$b1" -v c1="$c1" -v d1="$d1" -v e1="$e1" -v f1="$f1
 MEM=$(awk "/^MemTotal:/{t=\$2} /^MemAvailable:/{a=\$2} /^MemFree:/{f=\$2} /^Buffers:/{b=\$2} /^Cached:/{c=\$2} /^SwapTotal:/{st=\$2} /^SwapFree:/{sf=\$2} END{if(a==0)a=f; printf \"%d|%d|%d|%d|%d|%d\", t-a, t, a, b+c, st-sf, st}" /proc/meminfo 2>/dev/null || echo "0|0|0|0|0|0")
 echo "META2|$H|$K|$U|$L|$CPU|$MEM|$NCPU"
 HAS_LOCAL_GPU=0
+PMON_PIDS=""
 if command -v nvidia-smi >/dev/null 2>&1; then
   GPU_OUT=$(nvidia-smi --query-gpu=index,name,utilization.gpu,utilization.memory,memory.used,memory.total,temperature.gpu,power.draw,power.limit,fan.speed --format=csv,noheader,nounits 2>/dev/null)
   if [ -n "$GPU_OUT" ]; then
     HAS_LOCAL_GPU=1
     printf "%s\n" "$GPU_OUT" | sed "s/^/GPU|/"
-    nvidia-smi pmon -c 1 -s m 2>/dev/null | awk "!/^#/ && NF>=5 && \$2~/^[0-9]+$/ {printf \"PMON|%s|%s|%s|%s\n\", \$1, \$2, \$3, \$4}"
+    PMON_OUT=$(nvidia-smi pmon -c 1 -s m 2>/dev/null | awk "!/^#/ && NF>=5 && \$2~/^[0-9]+$/ {printf \"PMON|%s|%s|%s|%s\n\", \$1, \$2, \$3, \$4}")
+    if [ -n "$PMON_OUT" ]; then
+      printf "%s\n" "$PMON_OUT"
+      PMON_PIDS=$(printf "%s\n" "$PMON_OUT" | awk -F"|" '\''!u[$3]++{s=(s==""?$3:s","$3)} END{print s}'\'')
+    fi
   fi
 fi
 if command -v scontrol >/dev/null 2>&1 && command -v squeue >/dev/null 2>&1; then
@@ -442,7 +448,7 @@ if command -v scontrol >/dev/null 2>&1 && command -v squeue >/dev/null 2>&1; the
         ct = (f["CPUEfctv"] != "" ? f["CPUEfctv"] : f["CPUTot"]) + 0
         printf "SLURM_NODE|%s|%s|%s|%d|%d|%s|%d|%d|%d|%d|%d|%s\n", f["NodeName"], f["Partitions"], f["State"], f["CPUAlloc"]+0, ct, (f["CPULoad"] != "" ? f["CPULoad"] : "0"), f["AllocMem"]+0, f["RealMemory"]+0, f["FreeMem"]+0, gnum(f["GresUsed"]), gnum(f["Gres"]), f["Gres"]
       }'\''
-    SJOBS=$(squeue -h -o "%i|%u|%P|%T|%M|%l|%C|%m|%b|%N|%r|%j|%Z" 2>/dev/null)
+    SJOBS=$(squeue -h -o "%i${SEP}%u${SEP}%P${SEP}%T${SEP}%M${SEP}%l${SEP}%C${SEP}%m${SEP}%b${SEP}%N${SEP}%r${SEP}%j${SEP}%Z" 2>/dev/null | tr "|" " " | tr "$SEP" "|")
     if [ -n "$SJOBS" ]; then
       printf "%s\n" "$SJOBS" | awk -F"|" '\''{if($4=="PENDING")p++; else r++} END{printf "SLURM_JOB_SUM|%d|%d\n", r+0, p+0}'\''
       printf "%s\n" "$SJOBS" | head -n 80 | sed "s/^/SLURM_JOB|/"
@@ -467,14 +473,31 @@ if command -v scontrol >/dev/null 2>&1 && command -v squeue >/dev/null 2>&1; the
   fi
 fi
 {
-  ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,comm=,args= --sort=-rss 2>/dev/null | head -n 90
-  ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,comm=,args= --sort=-pcpu 2>/dev/null | head -n 40
-} | awk '\''!seen[$1]++'\'' | while IFS= read -r line; do
-  set -- $line
-  pid=$1; ppid=$2; usr=$3; st=$4; thr=$5; cpu=$6; rss=$7; comm=$8
-  shift 8 2>/dev/null || true
+  ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,args= --sort=-rss 2>/dev/null | head -n 90
+  ps -eo pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,args= --sort=-pcpu 2>/dev/null | head -n 40
+  if [ -n "$PMON_PIDS" ]; then
+    ps -p "$PMON_PIDS" -o pid=,ppid=,user:16=,stat=,nlwp=,pcpu=,rss=,args= 2>/dev/null
+  fi
+} | awk '\''!seen[$1]++ && $1~/^[0-9]+$/ {
+  pid=$1; ppid=$2; usr=$3; st=$4; thr=$5; cpu=$6; rss=$7
+  sub(/^[ \t]+/, "")
+  for (i=1; i<=7; i++) sub(/^[^ \t]+[ \t]*/, "")
+  gsub(/\|/, " ", usr)
+  gsub(/\037/, " ")
+  printf "%s\037%s\037%s\037%s\037%s\037%s\037%s\037%s\n", pid, ppid, usr, st, thr, cpu, rss, $0
+}'\'' | while IFS="$SEP" read -r pid ppid usr st thr cpu rss args; do
+  comm=""
+  if [ -r "/proc/$pid/comm" ]; then
+    { IFS= read -r comm < "/proc/$pid/comm"; } 2>/dev/null || comm=""
+  fi
+  if [ -z "$comm" ]; then
+    comm=${args%% *}
+    comm=${comm##*/}
+  fi
   cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null || true)
-  printf "PROC2|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$pid" "$ppid" "$usr" "$st" "$thr" "$cpu" "$rss" "$comm" "$cwd" "$*"
+  case "$comm" in *\|*) comm=$(printf "%s" "$comm" | tr "|" " ") ;; esac
+  case "$cwd" in *\|*) cwd=$(printf "%s" "$cwd" | tr "|" " ") ;; esac
+  printf "PROC2|%s|%s|%s|%s|%s|%s|%s|%s|%s|%s\n" "$pid" "$ppid" "$usr" "$st" "$thr" "$cpu" "$rss" "$comm" "$cwd" "$args"
 done
 '"#;
 
@@ -569,7 +592,7 @@ pub fn parse_ssh_config(content: &str) -> Vec<SshHostConfig> {
 /// Extracts the destination host alias from an `ssh` / `ssh.exe` client command-line argv.
 pub fn extract_ssh_target(argv: &[String]) -> Option<String> {
     let bin = argv.first()?;
-    let exe = bin.rsplit(|c| c == '/' || c == '\\').next().unwrap_or(bin);
+    let exe = bin.rsplit(['/', '\\']).next().unwrap_or(bin);
     if !exe.eq_ignore_ascii_case("ssh") && !exe.eq_ignore_ascii_case("ssh.exe") {
         return None;
     }
@@ -1054,11 +1077,17 @@ pub fn parse_remote_probe_output(out: &str, snap: &mut RemoteNodeSnapshot) -> Re
             info.total_gpus = info.total_gpus.saturating_add(n.gpu_total);
             info.used_gpus = info.used_gpus.saturating_add(n.gpu_used);
             let st_up = n.state.to_ascii_uppercase();
-            let offline = st_up.contains("DOWN")
+            let unavailable = st_up.contains("DOWN")
                 || st_up.contains("DRAIN")
                 || st_up.contains("FAIL")
-                || st_up.contains("NOT_RESP");
-            if !offline {
+                || st_up.contains("NOT_RESP")
+                || st_up.contains("MAINT")
+                || st_up.contains("RESV")
+                || st_up.contains("RESERVED")
+                || st_up.contains("POWER_DOWN")
+                || st_up.contains("PLANNED")
+                || st_up.contains("INVAL");
+            if !unavailable {
                 info.avail_cpus = info.avail_cpus.saturating_add(n.cpu_total.saturating_sub(n.cpu_alloc));
                 info.avail_mem_mib = info
                     .avail_mem_mib
@@ -1785,5 +1814,86 @@ PROC2|100|1|root|Ss|1|0.1|12000|sshd|/root|/usr/sbin/sshd
         assert_eq!(snap.gpus[0].processes[0].pid, 70083);
         assert_eq!(first_slurm_node("node[01-04]").as_deref(), Some("node01"));
         assert_eq!(first_slurm_node("(Resources)"), None);
+    }
+
+    #[test]
+    fn parses_proc2_with_spaces_in_comm_and_pipes_in_cmdline() {
+        let cfg = SshHostConfig {
+            alias: "node-02".into(),
+            hostname: None,
+            user: None,
+            port: None,
+            source: "config".into(),
+        };
+        let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 0);
+        let payload = "\
+META2|worker-02|6.8.0|1200|0.50|0.40|0.30|10.0|4000000|16000000|12000000|1000000|0|0|16
+PROC2|4242|100|alice|Sl|12|5.2|512000|Web Content|/home/alice/my dir|/usr/lib/firefox/firefox -contentproc | cat
+";
+        parse_remote_probe_output(payload, &mut snap).expect("ok");
+        assert_eq!(snap.processes.len(), 1);
+        let p = &snap.processes[0];
+        assert_eq!(p.pid, 4242);
+        assert_eq!(p.ppid, 100);
+        assert_eq!(p.user, "alice");
+        assert_eq!(p.threads, 12);
+        assert_eq!(p.rss_kib, 512000);
+        assert_eq!(p.comm, "Web Content");
+        assert_eq!(p.cwd, "/home/alice/my dir");
+        assert_eq!(p.cmdline, "/usr/lib/firefox/firefox -contentproc | cat");
+    }
+
+    #[test]
+    fn slurm_job_sum_overrides_truncated_job_list_totals() {
+        let cfg = SshHostConfig {
+            alias: "head-02".into(),
+            hostname: None,
+            user: None,
+            port: None,
+            source: "config".into(),
+        };
+        let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 1);
+        let payload = "\
+META2|head-02|6.8.0|10000|0.10|0.10|0.10|1.0|1000000|64000000|63000000|0|0|0|16
+SLURM_NODE|cpu-01|compute|IDLE|0|32|0.01|0|128000|120000|0|0|(null)
+SLURM_JOB_SUM|120|45
+SLURM_JOB|101|alice|compute|RUNNING|0:10:00|1:00:00|4|8G|N/A|cpu-01|None|job_a|/home/alice
+SLURM_JOB|102|bob|compute|PENDING|0:00|1:00:00|8|16G|N/A||Resources|job_b|/home/bob
+";
+        parse_remote_probe_output(payload, &mut snap).expect("ok");
+        let slurm = snap.slurm.as_ref().expect("slurm parsed");
+        assert_eq!(slurm.jobs.len(), 2);
+        assert_eq!(slurm.running_jobs, 120);
+        assert_eq!(slurm.pending_jobs, 45);
+    }
+
+    #[test]
+    fn slurm_avail_excludes_maint_resv_power_down_planned_inval() {
+        let cfg = SshHostConfig {
+            alias: "head-03".into(),
+            hostname: None,
+            user: None,
+            port: None,
+            source: "config".into(),
+        };
+        let mut snap = RemoteNodeSnapshot::new_idle(&cfg, 0);
+        let payload = "\
+META2|head-03|6.8.0|10000|0.10|0.10|0.10|1.0|1000000|64000000|63000000|0|0|0|16
+SLURM_NODE|ok-node|gpu|MIXED|8|32|1.0|32000|128000|96000|1|4|gpu:4
+SLURM_NODE|maint-node|gpu|IDLE+MAINT|0|32|0.0|0|128000|128000|0|4|gpu:4
+SLURM_NODE|resv-node|gpu|IDLE+RESERVED|0|32|0.0|0|128000|128000|0|4|gpu:4
+SLURM_NODE|resv2-node|gpu|RESV|0|16|0.0|0|64000|64000|0|2|gpu:2
+SLURM_NODE|pdown-node|gpu|IDLE~POWER_DOWN|0|16|0.0|0|64000|64000|0|2|gpu:2
+SLURM_NODE|plan-node|gpu|PLANNED|0|16|0.0|0|64000|64000|0|2|gpu:2
+SLURM_NODE|inval-node|gpu|INVAL|0|16|0.0|0|64000|64000|0|2|gpu:2
+";
+        parse_remote_probe_output(payload, &mut snap).expect("ok");
+        let slurm = snap.slurm.as_ref().expect("slurm parsed");
+        assert_eq!(slurm.total_cpus, 160);
+        assert_eq!(slurm.total_gpus, 20);
+        // Only ok-node (32-8=24 CPUs, 128000-32000=96000 MiB, 4-1=3 GPUs) is available
+        assert_eq!(slurm.avail_cpus, 24);
+        assert_eq!(slurm.avail_mem_mib, 96_000);
+        assert_eq!(slurm.avail_gpus, 3);
     }
 }

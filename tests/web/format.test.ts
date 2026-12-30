@@ -52,4 +52,45 @@ describe("format helpers", () => {
     expect(expanded.map((r) => r.proc.pid)).toEqual([10, 20, 30]);
     expect(expanded[2].depth).toBe(1);
   });
+
+  test("buildProcessTree unwraps up to 8 virtual container hops (parity with src/tree.rs)", () => {
+    const mk = (pid: number, ppid: number, comm: string, cmdline: string, rss_kib: number): ProcessInfo => ({
+      pid,
+      ppid,
+      user: "alice",
+      comm,
+      cmdline,
+      cwd: "/work",
+      state: "S",
+      threads: 1,
+      rss_kib,
+      swap_kib: 0,
+      mem_pct: 1,
+      cpu_pct: 1,
+      gpu_mem_mib: 0,
+      gpu_kind: "",
+      gpu_devs: "",
+    });
+
+    // 7 virtual containers between root (100) and worker (200) -> attaches at hop 7 (< 8)
+    const chain7: ProcessInfo[] = [mk(100, 1, "sshd", "sshd: alice", 20_000)];
+    for (let i = 1; i <= 7; i++) {
+      chain7.push(mk(100 + i, 100 + i - 1, "systemd", "/lib/systemd/systemd --user", 5_000));
+    }
+    chain7.push(mk(200, 107, "worker", "worker --run", 100_000));
+
+    const collapsed7 = buildProcessTree(chain7, "mem", new Set(), false, "", null);
+    expect(collapsed7.map((r) => r.proc.pid)).toEqual([100]);
+    expect(collapsed7[0].hasChildren).toBe(true);
+    expect(collapsed7[0].descendants).toBe(1);
+    expect(collapsed7[0].displayRssKib).toBe(120_000);
+
+    const expanded7 = buildProcessTree(chain7, "mem", new Set([100]), false, "", null);
+    expect(expanded7.map((r) => [r.proc.pid, r.depth])).toEqual([[100, 0], [200, 1]]);
+
+    // 8 virtual containers exceeds 8-hop limit -> worker stays an independent root
+    const chain8 = [...chain7.slice(0, 8), mk(108, 107, "systemd", "/lib/systemd/systemd --user", 5_000), mk(200, 108, "worker", "worker --run", 100_000)];
+    const collapsed8 = buildProcessTree(chain8, "mem", new Set(), false, "", null);
+    expect(collapsed8.map((r) => r.proc.pid)).toEqual([200, 100]);
+  });
 });
