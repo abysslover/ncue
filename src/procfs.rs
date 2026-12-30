@@ -1115,6 +1115,10 @@ pub fn is_ignored_storage_mount(mount: &str, source: &str, fs_type: &str) -> boo
     if mount.is_empty() {
         return true;
     }
+    // Explicitly allow POSIX shared memory (/dev/shm) while keeping other tmpfs and /dev/* filtered.
+    if mount == "/dev/shm" {
+        return false;
+    }
     if mount.starts_with("/tmp/.mount_") {
         return true;
     }
@@ -1394,8 +1398,15 @@ SwapFree:        3500000 kB
     #[test]
     fn filters_pseudo_fs_appimage_snap_and_system_prefixes() {
         assert!(is_ignored_storage_mount("/run", "tmpfs", "tmpfs"));
+        assert!(is_ignored_storage_mount("/run/lock", "tmpfs", "tmpfs"));
         assert!(is_ignored_storage_mount("/run/user/1000", "tmpfs", "tmpfs"));
-        assert!(is_ignored_storage_mount("/dev/shm", "tmpfs", "tmpfs"));
+        assert!(is_ignored_storage_mount("/dev", "udev", "devtmpfs"));
+        assert!(is_ignored_storage_mount("/dev/pts", "devpts", "devpts"));
+        assert!(is_ignored_storage_mount(
+            "/sys/firmware/efi/efivars",
+            "efivarfs",
+            "efivarfs"
+        ));
         assert!(is_ignored_storage_mount(
             "/snap/firefox/9322",
             "/dev/loop12",
@@ -1427,7 +1438,9 @@ SwapFree:        3500000 kB
             "ext4"
         ));
 
-        // Real mounts must pass through
+        // Real mounts and /dev/shm (POSIX shared memory) must pass through
+        assert!(!is_ignored_storage_mount("/dev/shm", "tmpfs", "tmpfs"));
+        assert!(!is_ignored_storage_mount("/dev/shm", "tmpfs", ""));
         assert!(!is_ignored_storage_mount("/", "/dev/nvme1n1p3", "ext4"));
         assert!(!is_ignored_storage_mount("/data", "/dev/sda1", "ext4"));
         assert!(!is_ignored_storage_mount(
