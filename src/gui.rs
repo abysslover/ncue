@@ -120,6 +120,95 @@ fn command_exists(name: &str) -> bool {
     env::split_paths(&path).any(|dir| dir.join(name).is_file())
 }
 
+/// Active display monitor geometry in virtual desktop coordinates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub primary: bool,
+}
+
+impl MonitorRect {
+    pub fn contains(&self, px: i32, py: i32) -> bool {
+        px >= self.x
+            && px < self.x.saturating_add(self.w)
+            && py >= self.y
+            && py < self.y.saturating_add(self.h)
+    }
+
+    pub fn area(&self) -> i64 {
+        (self.w.max(0) as i64) * (self.h.max(0) as i64)
+    }
+
+    pub fn dist2_to(&self, px: i32, py: i32) -> i64 {
+        let clamped_x = px.clamp(self.x, self.x.saturating_add(self.w.saturating_sub(1)));
+        let clamped_y = py.clamp(self.y, self.y.saturating_add(self.h.saturating_sub(1)));
+        let dx = (px as i64) - (clamped_x as i64);
+        let dy = (py as i64) - (clamped_y as i64);
+        dx * dx + dy * dy
+    }
+}
+
+/// Parse `"<x>,<y>"` caller window center coordinates (e.g. from `NCUE_CALLER_XY`).
+pub fn parse_caller_xy(raw: &str) -> Option<(i32, i32)> {
+    let (xs, ys) = raw.trim().split_once(',')?;
+    let x = xs.trim().parse::<i32>().ok()?;
+    let y = ys.trim().parse::<i32>().ok()?;
+    Some((x, y))
+}
+
+/// Read `NCUE_CALLER_XY="<x>,<y>"` from the environment if set and valid.
+pub fn caller_xy_from_env() -> Option<(i32, i32)> {
+    std::env::var("NCUE_CALLER_XY")
+        .ok()
+        .and_then(|s| parse_caller_xy(&s))
+}
+
+/// Choose which monitor `ncue` should open maximized on:
+/// - 0 monitors -> `None` (caller falls back to screen dimensions).
+/// - 1 monitor  -> that single monitor.
+/// - 2+ monitors -> a monitor **other than** the one containing `caller_xy` (so launching `ncue`
+///   from a caller window like Lico does not cover it). Among remaining monitors, prefers the
+///   primary monitor (if not the caller monitor), then largest area, then earliest index.
+pub fn select_target_monitor(
+    monitors: &[MonitorRect],
+    caller_xy: Option<(i32, i32)>,
+) -> Option<MonitorRect> {
+    if monitors.is_empty() {
+        return None;
+    }
+    if monitors.len() == 1 {
+        return Some(monitors[0]);
+    }
+    let caller_idx = match caller_xy {
+        Some((cx, cy)) => monitors
+            .iter()
+            .position(|m| m.contains(cx, cy))
+            .unwrap_or_else(|| {
+                monitors
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, m)| m.dist2_to(cx, cy))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0)
+            }),
+        None => monitors.iter().position(|m| m.primary).unwrap_or(0),
+    };
+    monitors
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != caller_idx)
+        .max_by(|(ia, a), (ib, b)| {
+            a.primary
+                .cmp(&b.primary)
+                .then_with(|| a.area().cmp(&b.area()))
+                .then_with(|| ib.cmp(ia))
+        })
+        .map(|(_, m)| *m)
+}
+
 /// Platform-agnostic native GUI engine shared by Linux X11 (`x11_gui`) and Windows Win32 (`win_gui`).
 ///
 /// All coordinates passed through `DrawSurface` and `Canvas` are logical 96-DPI pixels:

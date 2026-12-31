@@ -1,4 +1,9 @@
+use std::env;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -9,17 +14,231 @@ use crate::gui::common::{
     launch_web_companion, now_ms, render_frame, scroll_target_at, ActionEffect, Canvas,
     DrawSurface, HitRect, HoverZone, NavKey, ScrollTarget, ScrollZone, UiState, ViewTab, BG,
 };
-use crate::gui::has_x11_display;
+use crate::gui::{caller_xy_from_env, has_x11_display, select_target_monitor, MonitorRect};
 use crate::procfs::{self_rss_kib, ProcCollector};
 use crate::ssh::SshManager;
 use crate::DashboardSnapshot;
 
 const RTLD_LAZY: c_int = 1;
+const LOCK_EX: c_int = 2;
+const LOCK_NB: c_int = 4;
+const LOCK_UN: c_int = 8;
+const SIGINT: c_int = 2;
+const SIGTERM: c_int = 15;
 
 extern "C" {
     fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> c_int;
+    fn flock(fd: c_int, operation: c_int) -> c_int;
+    fn geteuid() -> c_uint;
+    fn signal(signum: c_int, handler: usize) -> usize;
+}
+
+static GUI_STOP_SIGNALED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_gui_stop_signal(_sig: c_int) {
+    GUI_STOP_SIGNALED.store(true, Ordering::Relaxed);
+}
+
+struct SignalStopGuard {
+    prev_term: usize,
+    prev_int: usize,
+}
+
+impl SignalStopGuard {
+    fn install() -> Self {
+        GUI_STOP_SIGNALED.store(false, Ordering::Relaxed);
+        let handler = handle_gui_stop_signal as *const () as usize;
+        let prev_term = unsafe { signal(SIGTERM, handler) };
+        let prev_int = unsafe { signal(SIGINT, handler) };
+        Self { prev_term, prev_int }
+    }
+}
+
+impl Drop for SignalStopGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = signal(SIGTERM, self.prev_term);
+            let _ = signal(SIGINT, self.prev_int);
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExistingGuiInstance {
+    pub pid: u32,
+    pub win: u64,
+}
+
+pub enum GuiLockAcquire {
+    Acquired(GuiInstanceLock),
+    AlreadyRunning(ExistingGuiInstance),
+}
+
+pub struct GuiInstanceLock {
+    file: File,
+}
+
+impl GuiInstanceLock {
+    pub fn try_acquire() -> Result<GuiLockAcquire, String> {
+        Self::try_acquire_at(&gui_lock_path())
+    }
+
+    pub fn try_acquire_at(path: &Path) -> Result<GuiLockAcquire, String> {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| format!("failed to open GUI lock {}: {e}", path.display()))?;
+
+        let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if rc == 0 {
+            let mut guard = Self { file };
+            guard.write_metadata(std::process::id(), 0);
+            return Ok(GuiLockAcquire::Acquired(guard));
+        }
+
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock {
+            let existing = read_lock_metadata_with_retry(&mut file);
+            return Ok(GuiLockAcquire::AlreadyRunning(existing));
+        }
+        Err(format!("flock failed on {}: {err}", path.display()))
+    }
+
+    pub fn record_window(&mut self, win: u64) {
+        self.write_metadata(std::process::id(), win);
+    }
+
+    fn write_metadata(&mut self, pid: u32, win: u64) {
+        let _ = self.file.set_len(0);
+        let _ = self.file.seek(SeekFrom::Start(0));
+        let _ = write!(self.file, "pid={pid}\nwin={win}\n");
+        let _ = self.file.flush();
+    }
+}
+
+impl Drop for GuiInstanceLock {
+    fn drop(&mut self) {
+        let _ = self.file.set_len(0);
+        let _ = self.file.flush();
+        unsafe {
+            let _ = flock(self.file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
+pub fn sanitize_display_tag(display: &str) -> String {
+    let trimmed = display.trim();
+    if trimmed.is_empty() {
+        return "default".to_string();
+    }
+    // Normalize `:0.0` -> `:0` so both share one lock per X11 display
+    let normalized = trimmed.strip_suffix(".0").unwrap_or(trimmed);
+    let mut out = String::with_capacity(normalized.len() + 1);
+    for ch in normalized.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+        } else if !out.is_empty() && !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let out = out.trim_matches('_');
+    if out.is_empty() {
+        "default".to_string()
+    } else {
+        format!("d{out}")
+    }
+}
+
+pub fn gui_lock_path() -> PathBuf {
+    if let Ok(custom) = env::var("NCUE_GUI_LOCK_PATH") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let base_dir = env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(env::temp_dir);
+    let display = env::var("DISPLAY").unwrap_or_default();
+    let tag = sanitize_display_tag(&display);
+    let uid = unsafe { geteuid() };
+    base_dir.join(format!("ncue-gui-{uid}-{tag}.lock"))
+}
+
+pub fn parse_lock_metadata(text: &str) -> ExistingGuiInstance {
+    let mut pid = 0u32;
+    let mut win = 0u64;
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("pid=") {
+            if let Ok(parsed) = v.trim().parse::<u32>() {
+                pid = parsed;
+            }
+        } else if let Some(v) = line.strip_prefix("win=") {
+            if let Ok(parsed) = v.trim().parse::<u64>() {
+                win = parsed;
+            }
+        }
+    }
+    ExistingGuiInstance { pid, win }
+}
+
+fn read_lock_metadata_with_retry(file: &mut File) -> ExistingGuiInstance {
+    let mut latest = ExistingGuiInstance { pid: 0, win: 0 };
+    for attempt in 0..5 {
+        let mut buf = String::new();
+        let _ = file.seek(SeekFrom::Start(0));
+        if file.read_to_string(&mut buf).is_ok() {
+            latest = parse_lock_metadata(&buf);
+            if latest.win != 0 {
+                break;
+            }
+        }
+        if attempt < 4 {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    latest
+}
+
+pub fn probe_existing_gui_at(path: &Path) -> Option<ExistingGuiInstance> {
+    let mut file = OpenOptions::new().read(true).write(true).open(path).ok()?;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc == 0 {
+        unsafe {
+            let _ = flock(file.as_raw_fd(), LOCK_UN);
+        }
+        return None;
+    }
+    if io::Error::last_os_error().kind() == io::ErrorKind::WouldBlock {
+        return Some(read_lock_metadata_with_retry(&mut file));
+    }
+    None
+}
+
+pub fn focus_existing_gui_if_running() -> Option<ExistingGuiInstance> {
+    let existing = probe_existing_gui_at(&gui_lock_path())?;
+    if existing.win != 0 {
+        focus_x11_window(existing.win as Window);
+    }
+    Some(existing)
+}
+
+pub fn compute_initial_window_size(screen_w: i32, screen_h: i32) -> (i32, i32) {
+    let sw = if screen_w > 0 { screen_w } else { 1920 };
+    let sh = if screen_h > 0 { screen_h } else { 1080 };
+    let w = sw.saturating_sub(64).clamp(760, 1760);
+    let h = sh.saturating_sub(88).clamp(480, 1020);
+    (w, h)
 }
 
 type Display = c_void;
@@ -41,6 +260,64 @@ const LEAVE_WINDOW_MASK: c_long = 1 << 5;
 const POINTER_MOTION_MASK: c_long = 1 << 6;
 const EXPOSURE_MASK: c_long = 1 << 15;
 const STRUCTURE_NOTIFY_MASK: c_long = 1 << 17;
+const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
+const SUBSTRUCTURE_REDIRECT_MASK: c_long = 1 << 20;
+
+const XA_ATOM: Atom = 4;
+const XA_CARDINAL: Atom = 6;
+const XA_WM_NORMAL_HINTS: Atom = 40;
+const XA_WM_SIZE_HINTS: Atom = 41;
+const NET_WM_STATE_ADD: c_long = 1;
+const US_POSITION: c_long = 1 << 0;
+const P_POSITION: c_long = 1 << 2;
+const P_SIZE: c_long = 1 << 3;
+const P_MIN_SIZE: c_long = 1 << 4;
+
+#[repr(C)]
+struct XrrMonitorInfo {
+    name: Atom,
+    primary: c_int,
+    automatic: c_int,
+    noutput: c_int,
+    x: c_int,
+    y: c_int,
+    width: c_int,
+    height: c_int,
+    mwidth: c_int,
+    mheight: c_int,
+    outputs: *mut c_ulong,
+}
+
+type FnXrrGetMonitors =
+    unsafe extern "C" fn(*mut Display, Window, c_int, *mut c_int) -> *mut XrrMonitorInfo;
+type FnXrrFreeMonitors = unsafe extern "C" fn(*mut XrrMonitorInfo);
+
+fn query_xrandr_monitors(x11: &X11Lib, dpy: *mut Display, root: Window) -> Vec<MonitorRect> {
+    let mut out = Vec::new();
+    let (Some(get_mons), Some(free_mons)) = (x11.xrr_get_monitors, x11.xrr_free_monitors) else {
+        return out;
+    };
+    unsafe {
+        let mut count: c_int = 0;
+        let ptr = get_mons(dpy, root, 1, &mut count);
+        if !ptr.is_null() && count > 0 {
+            let slice = std::slice::from_raw_parts(ptr, count as usize);
+            for m in slice {
+                if m.width > 0 && m.height > 0 {
+                    out.push(MonitorRect {
+                        x: m.x,
+                        y: m.y,
+                        w: m.width,
+                        h: m.height,
+                        primary: m.primary != 0,
+                    });
+                }
+            }
+            free_mons(ptr);
+        }
+    }
+    out
+}
 
 const KEY_PRESS: c_int = 2;
 const BUTTON_PRESS: c_int = 4;
@@ -199,6 +476,8 @@ type FnXCloseDisplay = unsafe extern "C" fn(*mut Display) -> c_int;
 type FnXDefaultScreen = unsafe extern "C" fn(*mut Display) -> c_int;
 type FnXRootWindow = unsafe extern "C" fn(*mut Display, c_int) -> Window;
 type FnXDefaultDepth = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
+type FnXDisplayWidth = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
+type FnXDisplayHeight = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
 type FnXCreateSimpleWindow = unsafe extern "C" fn(
     *mut Display,
     Window,
@@ -214,6 +493,23 @@ type FnXDestroyWindow = unsafe extern "C" fn(*mut Display, Window) -> c_int;
 type FnXStoreName = unsafe extern "C" fn(*mut Display, Window, *const c_char) -> c_int;
 type FnXSelectInput = unsafe extern "C" fn(*mut Display, Window, c_long) -> c_int;
 type FnXMapWindow = unsafe extern "C" fn(*mut Display, Window) -> c_int;
+type FnXMapRaised = unsafe extern "C" fn(*mut Display, Window) -> c_int;
+type FnXMoveWindow = unsafe extern "C" fn(*mut Display, Window, c_int, c_int) -> c_int;
+type FnXQueryPointer = unsafe extern "C" fn(
+    *mut Display,
+    Window,
+    *mut Window,
+    *mut Window,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_int,
+    *mut c_uint,
+) -> c_int;
+type FnXSendEvent = unsafe extern "C" fn(*mut Display, Window, c_int, c_long, *mut XEvent) -> c_int;
+type FnXSync = unsafe extern "C" fn(*mut Display, c_int) -> c_int;
+type FnXErrorHandler = unsafe extern "C" fn(*mut Display, *mut c_void) -> c_int;
+type FnXSetErrorHandler = unsafe extern "C" fn(Option<FnXErrorHandler>) -> Option<FnXErrorHandler>;
 type FnXFlush = unsafe extern "C" fn(*mut Display) -> c_int;
 type FnXPending = unsafe extern "C" fn(*mut Display) -> c_int;
 type FnXNextEvent = unsafe extern "C" fn(*mut Display, *mut XEvent) -> c_int;
@@ -269,16 +565,27 @@ type FnXFreeCursor = unsafe extern "C" fn(*mut Display, Cursor) -> c_int;
 
 struct X11Lib {
     handle: *mut c_void,
+    xrandr_handle: *mut c_void,
+    xrr_get_monitors: Option<FnXrrGetMonitors>,
+    xrr_free_monitors: Option<FnXrrFreeMonitors>,
     open_display: FnXOpenDisplay,
     close_display: FnXCloseDisplay,
     default_screen: FnXDefaultScreen,
     root_window: FnXRootWindow,
     default_depth: FnXDefaultDepth,
+    display_width: Option<FnXDisplayWidth>,
+    display_height: Option<FnXDisplayHeight>,
     create_simple_window: FnXCreateSimpleWindow,
     destroy_window: FnXDestroyWindow,
     store_name: FnXStoreName,
     select_input: FnXSelectInput,
     map_window: FnXMapWindow,
+    map_raised: Option<FnXMapRaised>,
+    move_window: Option<FnXMoveWindow>,
+    query_pointer: Option<FnXQueryPointer>,
+    send_event: Option<FnXSendEvent>,
+    sync: Option<FnXSync>,
+    set_error_handler: Option<FnXSetErrorHandler>,
     flush: FnXFlush,
     pending: FnXPending,
     next_event: FnXNextEvent,
@@ -310,6 +617,11 @@ struct X11Lib {
 
 impl Drop for X11Lib {
     fn drop(&mut self) {
+        if !self.xrandr_handle.is_null() {
+            unsafe {
+                let _ = dlclose(self.xrandr_handle);
+            }
+        }
         if !self.handle.is_null() {
             unsafe {
                 let _ = dlclose(self.handle);
@@ -339,19 +651,47 @@ impl X11Lib {
         if handle.is_null() {
             return None;
         }
+        let mut xrandr_handle = std::ptr::null_mut();
+        for name in [b"libXrandr.so.2\0".as_slice(), b"libXrandr.so\0".as_slice()] {
+            xrandr_handle = unsafe { dlopen(name.as_ptr() as *const c_char, RTLD_LAZY) };
+            if !xrandr_handle.is_null() {
+                break;
+            }
+        }
+        let (xrr_get_monitors, xrr_free_monitors) = if !xrandr_handle.is_null() {
+            unsafe {
+                (
+                    sym(xrandr_handle, b"XRRGetMonitors\0"),
+                    sym(xrandr_handle, b"XRRFreeMonitors\0"),
+                )
+            }
+        } else {
+            (None, None)
+        };
         unsafe {
             Some(Self {
                 handle,
+                xrandr_handle,
+                xrr_get_monitors,
+                xrr_free_monitors,
                 open_display: sym(handle, b"XOpenDisplay\0")?,
                 close_display: sym(handle, b"XCloseDisplay\0")?,
                 default_screen: sym(handle, b"XDefaultScreen\0")?,
                 root_window: sym(handle, b"XRootWindow\0")?,
                 default_depth: sym(handle, b"XDefaultDepth\0")?,
+                display_width: sym(handle, b"XDisplayWidth\0"),
+                display_height: sym(handle, b"XDisplayHeight\0"),
                 create_simple_window: sym(handle, b"XCreateSimpleWindow\0")?,
                 destroy_window: sym(handle, b"XDestroyWindow\0")?,
                 store_name: sym(handle, b"XStoreName\0")?,
                 select_input: sym(handle, b"XSelectInput\0")?,
                 map_window: sym(handle, b"XMapWindow\0")?,
+                map_raised: sym(handle, b"XMapRaised\0"),
+                move_window: sym(handle, b"XMoveWindow\0"),
+                query_pointer: sym(handle, b"XQueryPointer\0"),
+                send_event: sym(handle, b"XSendEvent\0"),
+                sync: sym(handle, b"XSync\0"),
+                set_error_handler: sym(handle, b"XSetErrorHandler\0"),
                 flush: sym(handle, b"XFlush\0")?,
                 pending: sym(handle, b"XPending\0")?,
                 next_event: sym(handle, b"XNextEvent\0")?,
@@ -623,10 +963,89 @@ fn update_hand_cursor(
     }
 }
 
+unsafe extern "C" fn ignore_x11_error(_dpy: *mut Display, _ev: *mut c_void) -> c_int {
+    0
+}
+
+fn focus_x11_window(win: Window) {
+    if win == 0 || !has_x11_display() {
+        return;
+    }
+    let Some(x11) = X11Lib::open() else {
+        return;
+    };
+    let dpy = unsafe { (x11.open_display)(std::ptr::null()) };
+    if dpy.is_null() {
+        return;
+    }
+    unsafe {
+        let prev_handler = x11
+            .set_error_handler
+            .map(|set_err| set_err(Some(ignore_x11_error)));
+        let screen = (x11.default_screen)(dpy);
+        let root = (x11.root_window)(dpy, screen);
+        if let Some(map_raised) = x11.map_raised {
+            let _ = map_raised(dpy, win);
+        } else {
+            let _ = (x11.map_window)(dpy, win);
+        }
+        if let Some(send_event) = x11.send_event {
+            let net_active = (x11.intern_atom)(dpy, c"_NET_ACTIVE_WINDOW".as_ptr(), 0);
+            if net_active != 0 {
+                let mut ev = XEvent { pad: [0; 24] };
+                ev.xclient = XClientMessageEvent {
+                    r#type: CLIENT_MESSAGE,
+                    serial: 0,
+                    send_event: 1,
+                    display: dpy,
+                    window: win,
+                    message_type: net_active,
+                    format: 32,
+                    data: [2, 0, 0, 0, 0],
+                };
+                let _ = send_event(
+                    dpy,
+                    root,
+                    0,
+                    SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                    &mut ev,
+                );
+            }
+        }
+        if let Some(sync) = x11.sync {
+            let _ = sync(dpy, 0);
+        } else {
+            let _ = (x11.flush)(dpy);
+        }
+        if let (Some(set_err), Some(prev)) = (x11.set_error_handler, prev_handler) {
+            let _ = set_err(prev);
+        }
+        let _ = (x11.close_display)(dpy);
+    }
+}
+
 pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh: bool) -> Result<(), String> {
     if !has_x11_display() {
         return Err("no X11 DISPLAY available".to_string());
     }
+
+    let mut instance_lock = match GuiInstanceLock::try_acquire() {
+        Ok(GuiLockAcquire::Acquired(lock)) => Some(lock),
+        Ok(GuiLockAcquire::AlreadyRunning(existing)) => {
+            if existing.win != 0 {
+                focus_x11_window(existing.win as Window);
+            }
+            eprintln!(
+                "ncue: native X11 GUI already running (pid {}); focused existing window.",
+                existing.pid
+            );
+            return Ok(());
+        }
+        Err(_) => None,
+    };
+
+    let _sig_guard = SignalStopGuard::install();
+
     let x11 = X11Lib::open().ok_or("failed to load libX11.so.6")?;
     let dpy = unsafe { (x11.open_display)(std::ptr::null()) };
     if dpy.is_null() {
@@ -636,16 +1055,64 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
     let screen = unsafe { (x11.default_screen)(dpy) };
     let root = unsafe { (x11.root_window)(dpy, screen) };
     let depth = unsafe { (x11.default_depth)(dpy, screen) };
+    let screen_w = x11
+        .display_width
+        .map(|f| unsafe { f(dpy, screen) })
+        .unwrap_or(1920);
+    let screen_h = x11
+        .display_height
+        .map(|f| unsafe { f(dpy, screen) })
+        .unwrap_or(1080);
 
-    let mut win_w: i32 = 1320;
-    let mut win_h: i32 = 820;
+    let monitors = query_xrandr_monitors(&x11, dpy, root);
+    let caller_xy = caller_xy_from_env().or_else(|| {
+        let query_ptr = x11.query_pointer?;
+        let mut root_ret: Window = 0;
+        let mut child_ret: Window = 0;
+        let mut root_x: c_int = 0;
+        let mut root_y: c_int = 0;
+        let mut win_x: c_int = 0;
+        let mut win_y: c_int = 0;
+        let mut mask: c_uint = 0;
+        let ok = unsafe {
+            query_ptr(
+                dpy,
+                root,
+                &mut root_ret,
+                &mut child_ret,
+                &mut root_x,
+                &mut root_y,
+                &mut win_x,
+                &mut win_y,
+                &mut mask,
+            )
+        };
+        if ok != 0 {
+            Some((root_x, root_y))
+        } else {
+            None
+        }
+    });
+    let target_mon = select_target_monitor(&monitors, caller_xy);
+    let (win_x, win_y, mut win_w, mut win_h) = match target_mon {
+        Some(mon) => {
+            let (w, h) = compute_initial_window_size(mon.w, mon.h);
+            let x = mon.x.saturating_add(((mon.w - w) / 2).max(0));
+            let y = mon.y.saturating_add(((mon.h - h) / 2).max(0));
+            (x, y, w, h)
+        }
+        None => {
+            let (w, h) = compute_initial_window_size(screen_w, screen_h);
+            (24, 24, w, h)
+        }
+    };
 
     let win = unsafe {
         (x11.create_simple_window)(
             dpy,
             root,
-            60,
-            40,
+            win_x,
+            win_y,
             win_w as c_uint,
             win_h as c_uint,
             0,
@@ -653,8 +1120,14 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
             BG as c_ulong,
         )
     };
+    if let Some(ref mut lock) = instance_lock {
+        lock.record_window(win as u64);
+    }
     // Use pure ASCII for legacy XStoreName (Latin-1 only) and UTF8_STRING for _NET_WM_NAME
     let ascii_title = CString::new("ncue - Node + CUE").unwrap();
+    let mut net_wm_state: Atom = 0;
+    let mut max_horz: Atom = 0;
+    let mut max_vert: Atom = 0;
     unsafe {
         (x11.store_name)(dpy, win, ascii_title.as_ptr());
         if let Some(change_prop) = x11.change_property {
@@ -689,6 +1162,62 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
                     class_bytes.len() as c_int,
                 );
             }
+            let net_wm_pid = (x11.intern_atom)(dpy, c"_NET_WM_PID".as_ptr(), 0);
+            if net_wm_pid != 0 {
+                let pid_val: [c_ulong; 1] = [std::process::id() as c_ulong];
+                change_prop(
+                    dpy,
+                    win,
+                    net_wm_pid,
+                    XA_CARDINAL,
+                    32,
+                    prop_mode_replace,
+                    pid_val.as_ptr() as *const u8,
+                    1,
+                );
+            }
+            // ICCCM WM_NORMAL_HINTS (18 CARD32s): pin target monitor position + min size
+            // so EWMH WMs (GNOME Mutter, KWin, xfwm4) maximize on the chosen target monitor.
+            let mut size_hints: [c_long; 18] = [0; 18];
+            let pos_flags = if monitors.len() >= 2 {
+                US_POSITION | P_POSITION | P_SIZE | P_MIN_SIZE
+            } else {
+                P_POSITION | P_SIZE | P_MIN_SIZE
+            };
+            size_hints[0] = pos_flags;
+            size_hints[1] = win_x as c_long;
+            size_hints[2] = win_y as c_long;
+            size_hints[3] = win_w as c_long;
+            size_hints[4] = win_h as c_long;
+            size_hints[5] = 760;
+            size_hints[6] = 480;
+            change_prop(
+                dpy,
+                win,
+                XA_WM_NORMAL_HINTS,
+                XA_WM_SIZE_HINTS,
+                32,
+                prop_mode_replace,
+                size_hints.as_ptr() as *const u8,
+                18,
+            );
+            // Request maximized initial window state before mapping (EWMH)
+            net_wm_state = (x11.intern_atom)(dpy, c"_NET_WM_STATE".as_ptr(), 0);
+            max_horz = (x11.intern_atom)(dpy, c"_NET_WM_STATE_MAXIMIZED_HORZ".as_ptr(), 0);
+            max_vert = (x11.intern_atom)(dpy, c"_NET_WM_STATE_MAXIMIZED_VERT".as_ptr(), 0);
+            if net_wm_state != 0 && max_horz != 0 && max_vert != 0 {
+                let states: [Atom; 2] = [max_horz, max_vert];
+                change_prop(
+                    dpy,
+                    win,
+                    net_wm_state,
+                    XA_ATOM,
+                    32,
+                    prop_mode_replace,
+                    states.as_ptr() as *const u8,
+                    2,
+                );
+            }
         }
         (x11.select_input)(
             dpy,
@@ -706,7 +1235,41 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
     let mut wm_delete = unsafe { (x11.intern_atom)(dpy, wm_delete_name.as_ptr(), 0) };
     unsafe {
         (x11.set_wm_protocols)(dpy, win, &mut wm_delete, 1);
+        if monitors.len() >= 2 {
+            if let Some(move_win) = x11.move_window {
+                let _ = move_win(dpy, win, win_x, win_y);
+            }
+        }
         (x11.map_window)(dpy, win);
+        // Also send EWMH _NET_WM_STATE ClientMessage for WMs that ignore pre-map property alone
+        if let Some(send_event) = x11.send_event {
+            if net_wm_state != 0 && max_horz != 0 && max_vert != 0 {
+                let mut ev = XEvent { pad: [0; 24] };
+                ev.xclient = XClientMessageEvent {
+                    r#type: CLIENT_MESSAGE,
+                    serial: 0,
+                    send_event: 1,
+                    display: dpy,
+                    window: win,
+                    message_type: net_wm_state,
+                    format: 32,
+                    data: [
+                        NET_WM_STATE_ADD,
+                        max_horz as c_long,
+                        max_vert as c_long,
+                        1,
+                        0,
+                    ],
+                };
+                let _ = send_event(
+                    dpy,
+                    root,
+                    0,
+                    SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                    &mut ev,
+                );
+            }
+        }
         (x11.flush)(dpy);
     }
 
@@ -823,7 +1386,7 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
     let mut hits: Vec<HitRect> = Vec::new();
     let mut hovers: Vec<HoverZone> = Vec::new();
     let mut scroll_zones: Vec<ScrollZone> = Vec::new();
-    let mut running = true;
+    let mut running = !GUI_STOP_SIGNALED.load(Ordering::Relaxed);
     let mut ev = XEvent { pad: [0; 24] };
 
     let apply_effect = |eff: ActionEffect,
@@ -852,7 +1415,7 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
         }
     };
 
-    while running {
+    while running && !GUI_STOP_SIGNALED.load(Ordering::Relaxed) {
         while unsafe { (x11.pending)(dpy) } > 0 {
             unsafe {
                 (x11.next_event)(dpy, &mut ev);

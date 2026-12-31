@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -9,6 +9,7 @@ use crate::gui::common::{
     launch_web_companion, now_ms, render_frame, ActionEffect, Canvas, DrawSurface, HitRect,
     HoverZone, NavKey, ScrollZone, UiState, BG,
 };
+use crate::gui::{caller_xy_from_env, select_target_monitor, MonitorRect};
 use crate::procfs::{self_rss_kib, ProcCollector};
 use crate::ssh::SshManager;
 use crate::DashboardSnapshot;
@@ -35,18 +36,23 @@ type ColorRef = u32;
 const CS_HREDRAW: Uint = 0x0002;
 const CS_VREDRAW: Uint = 0x0001;
 const WS_OVERLAPPEDWINDOW: Dword = 0x00CF_0000;
-const WS_VISIBLE: Dword = 0x1000_0000;
 const CW_USEDEFAULT: i32 = -2_147_483_648;
+const SW_MAXIMIZE: i32 = 3;
 const SW_SHOW: i32 = 5;
+const SW_RESTORE: i32 = 9;
 const IDC_ARROW: usize = 32512;
 const IDC_HAND: usize = 32649;
 const HTCLIENT: u16 = 1;
+const ERROR_ALREADY_EXISTS: Dword = 183;
+const CTRL_C_EVENT: Dword = 0;
+const CTRL_BREAK_EVENT: Dword = 1;
+const CTRL_CLOSE_EVENT: Dword = 2;
 
 const BASE_DPI: i32 = 96;
 const MIN_DPI: i32 = 72;
 const MAX_DPI: i32 = 384;
-const INIT_LOGICAL_W: i32 = 1320;
-const INIT_LOGICAL_H: i32 = 820;
+const INIT_LOGICAL_W: i32 = 1600;
+const INIT_LOGICAL_H: i32 = 960;
 const MIN_LOGICAL_W: i32 = 760;
 const MIN_LOGICAL_H: i32 = 480;
 const LOGPIXELSX: i32 = 88;
@@ -58,6 +64,7 @@ const SWP_NOACTIVATE: Uint = 0x0010;
 const WM_DESTROY: Uint = 0x0002;
 const WM_SIZE: Uint = 0x0005;
 const WM_PAINT: Uint = 0x000F;
+const WM_CLOSE: Uint = 0x0010;
 const WM_ERASEBKGND: Uint = 0x0014;
 const WM_SETCURSOR: Uint = 0x0020;
 const WM_GETMINMAXINFO: Uint = 0x0024;
@@ -183,6 +190,16 @@ struct PaintStruct {
 }
 
 #[repr(C)]
+struct MonitorInfo {
+    cb_size: Dword,
+    rc_monitor: Rect,
+    rc_work: Rect,
+    dw_flags: Dword,
+}
+
+type MonitorEnumProc = unsafe extern "system" fn(*mut c_void, Hdc, *mut Rect, Lparam) -> Bool;
+
+#[repr(C)]
 struct TrackMouseEventStruct {
     cb_size: Dword,
     dw_flags: Dword,
@@ -195,12 +212,31 @@ extern "system" {
     fn GetModuleHandleA(name: *const u8) -> Hinstance;
     fn GetModuleHandleW(name: *const u16) -> Hinstance;
     fn GetProcAddress(module: Hinstance, name: *const u8) -> *mut c_void;
+    fn CreateMutexW(attrs: *mut c_void, initial_owner: Bool, name: *const u16) -> *mut c_void;
+    fn CloseHandle(handle: *mut c_void) -> Bool;
+    fn GetLastError() -> Dword;
+    fn SetConsoleCtrlHandler(
+        handler: Option<unsafe extern "system" fn(Dword) -> Bool>,
+        add: Bool,
+    ) -> Bool;
 }
 
 #[link(name = "user32")]
 extern "system" {
     fn SetProcessDPIAware() -> Bool;
     fn RegisterClassExW(wc: *const WndClassExW) -> u16;
+    fn FindWindowW(class_name: *const u16, window_name: *const u16) -> Hwnd;
+    fn SetForegroundWindow(hwnd: Hwnd) -> Bool;
+    fn IsIconic(hwnd: Hwnd) -> Bool;
+    fn PostMessageW(hwnd: Hwnd, msg: Uint, wp: Wparam, lp: Lparam) -> Bool;
+    fn EnumDisplayMonitors(
+        hdc: Hdc,
+        clip: *const Rect,
+        enum_fn: MonitorEnumProc,
+        data: Lparam,
+    ) -> Bool;
+    fn GetMonitorInfoW(hmonitor: *mut c_void, info: *mut MonitorInfo) -> Bool;
+    fn GetCursorPos(pt: *mut Point) -> Bool;
     fn CreateWindowExW(
         ex_style: Dword,
         class_name: *const u16,
@@ -589,11 +625,136 @@ impl DrawSurface for WinSurface<'_> {
     }
 }
 
+static ACTIVE_HWND: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: Dword) -> Bool {
+    if matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT) {
+        let raw = ACTIVE_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            let _ = PostMessageW(raw as Hwnd, WM_CLOSE, 0, 0);
+            return 1;
+        }
+    }
+    0
+}
+
+struct WinInstanceLock {
+    handle: *mut c_void,
+}
+
+impl Drop for WinInstanceLock {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+fn focus_existing_win_window() -> bool {
+    let class_name = to_wide("NcueNativeWindowClass");
+    let existing = unsafe { FindWindowW(class_name.as_ptr(), std::ptr::null()) };
+    if existing.is_null() {
+        return false;
+    }
+    unsafe {
+        if IsIconic(existing) != 0 {
+            let _ = ShowWindow(existing, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(existing, SW_SHOW);
+        }
+        let _ = SetForegroundWindow(existing);
+    }
+    true
+}
+
+fn try_acquire_win_instance_lock() -> Option<WinInstanceLock> {
+    let mutex_name = to_wide("Local\\NcueNativeGuiSingleton");
+    let handle = unsafe { CreateMutexW(std::ptr::null_mut(), 0, mutex_name.as_ptr()) };
+    if handle.is_null() {
+        return Some(WinInstanceLock {
+            handle: std::ptr::null_mut(),
+        });
+    }
+    let already = unsafe { GetLastError() == ERROR_ALREADY_EXISTS };
+    if already {
+        unsafe {
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(WinInstanceLock { handle })
+}
+
+pub fn focus_existing_gui_if_running() -> bool {
+    match try_acquire_win_instance_lock() {
+        Some(lock) => {
+            drop(lock);
+            false
+        }
+        None => {
+            let _ = focus_existing_win_window();
+            true
+        }
+    }
+}
+
+unsafe extern "system" fn enum_monitors_cb(
+    hmon: *mut c_void,
+    _hdc: Hdc,
+    _rc: *mut Rect,
+    data: Lparam,
+) -> Bool {
+    if data == 0 {
+        return 0;
+    }
+    let out = &mut *(data as *mut Vec<MonitorRect>);
+    let mut info = MonitorInfo {
+        cb_size: std::mem::size_of::<MonitorInfo>() as Dword,
+        rc_monitor: Rect::default(),
+        rc_work: Rect::default(),
+        dw_flags: 0,
+    };
+    if GetMonitorInfoW(hmon, &mut info) != 0 {
+        let w = info.rc_work.right - info.rc_work.left;
+        let h = info.rc_work.bottom - info.rc_work.top;
+        if w > 0 && h > 0 {
+            out.push(MonitorRect {
+                x: info.rc_work.left,
+                y: info.rc_work.top,
+                w,
+                h,
+                primary: (info.dw_flags & 1) != 0,
+            });
+        }
+    }
+    1
+}
+
+fn query_win_monitors() -> Vec<MonitorRect> {
+    let mut out = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            enum_monitors_cb,
+            (&mut out as *mut Vec<MonitorRect>) as Lparam,
+        );
+    }
+    out
+}
+
 pub fn run_native_win_gui(
     interval_ms: u64,
     ssh_mgr: Arc<SshManager>,
     probe_ssh: bool,
 ) -> Result<(), String> {
+    let Some(_instance_lock) = try_acquire_win_instance_lock() else {
+        let _ = focus_existing_win_window();
+        eprintln!("ncue: native Win32 GUI already running; focused existing window.");
+        return Ok(());
+    };
     enable_dpi_awareness();
 
     let mut proc = ProcCollector::new();
@@ -738,16 +899,39 @@ pub fn run_native_win_gui(
         return Err("RegisterClassExW failed".to_string());
     }
 
-    let init_w = scale_dim(INIT_LOGICAL_W, init_dpi);
-    let init_h = scale_dim(INIT_LOGICAL_H, init_dpi);
+    let monitors = query_win_monitors();
+    let caller_xy = caller_xy_from_env().or_else(|| {
+        let mut pt = Point::default();
+        if unsafe { GetCursorPos(&mut pt) } != 0 {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    });
+    let target_mon = select_target_monitor(&monitors, caller_xy);
+    let (init_x, init_y, init_w, init_h) = match target_mon {
+        Some(mon) => {
+            let w = scale_dim(INIT_LOGICAL_W, init_dpi).min(mon.w.max(480));
+            let h = scale_dim(INIT_LOGICAL_H, init_dpi).min(mon.h.max(360));
+            let x = mon.x.saturating_add(((mon.w - w) / 2).max(0));
+            let y = mon.y.saturating_add(((mon.h - h) / 2).max(0));
+            (x, y, w, h)
+        }
+        None => (
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            scale_dim(INIT_LOGICAL_W, init_dpi),
+            scale_dim(INIT_LOGICAL_H, init_dpi),
+        ),
+    };
     let hwnd = unsafe {
         CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            WS_OVERLAPPEDWINDOW,
+            init_x,
+            init_y,
             init_w,
             init_h,
             std::ptr::null_mut(),
@@ -782,10 +966,12 @@ pub fn run_native_win_gui(
     }
 
     let ctx_ptr = Box::into_raw(ctx);
+    ACTIVE_HWND.store(hwnd as usize, Ordering::Release);
     unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 1);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ctx_ptr as isize);
         SetTimer(hwnd, 1, 100, std::ptr::null_mut());
-        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, SW_MAXIMIZE);
         UpdateWindow(hwnd);
     }
 
@@ -797,8 +983,10 @@ pub fn run_native_win_gui(
         }
     }
 
+    ACTIVE_HWND.store(0, Ordering::Release);
     stop_flag.store(true, Ordering::Relaxed);
     unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
         let _ = KillTimer(hwnd, 1);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let mut ctx = Box::from_raw(ctx_ptr);

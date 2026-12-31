@@ -163,6 +163,23 @@ fn main() {
             println!("ncue: no X11 DISPLAY found; run 'ncue tui', 'ncue web --no-open', or 'ncue -h'.");
             return;
         }
+        #[cfg(unix)]
+        if let Some(existing) = x11_gui::focus_existing_gui_if_running() {
+            println!(
+                "ncue: {} already running (pid {}); focused existing window.",
+                native_gui_label(),
+                existing.pid
+            );
+            return;
+        }
+        #[cfg(windows)]
+        if win_gui::focus_existing_gui_if_running() {
+            println!(
+                "ncue: {} already running; focused existing window.",
+                native_gui_label()
+            );
+            return;
+        }
         match spawn_detached(&["--fg"], &cli.raw_args) {
             Ok(mut child) => {
                 let pid = child.id();
@@ -176,6 +193,11 @@ fn main() {
                         );
                         std::process::exit(1);
                     }
+                    println!(
+                        "ncue: {} already running; focused existing window.",
+                        native_gui_label()
+                    );
+                    return;
                 }
                 println!(
                     "ncue: {} opened (pid {pid}). Run 'ncue -h' for CLI commands.",
