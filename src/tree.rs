@@ -63,9 +63,35 @@ pub fn process_matches_query(p: &ProcessInfo, query_lower: &str) -> bool {
         || p.pid.to_string().contains(query_lower)
 }
 
-fn proc_matches(p: &ProcessInfo, group_filter: Option<&str>, query_lower: &str) -> bool {
-    let g_ok = group_filter.map(|f| p.comm == f).unwrap_or(true);
-    g_ok && process_matches_query(p, query_lower)
+/// Click-selected restrictions: a command group and/or one GPU index.
+#[derive(Clone, Copy, Default)]
+pub struct ProcPick<'a> {
+    pub group: Option<&'a str>,
+    pub gpu: Option<u32>,
+}
+
+impl ProcPick<'_> {
+    pub fn is_active(&self) -> bool {
+        self.group.is_some() || self.gpu.is_some()
+    }
+
+    /// `gpu_devs` is the collector's `G0,G3` list; tokens must match exactly (`G1` != `G10`).
+    pub fn accepts(&self, p: &ProcessInfo) -> bool {
+        let group_ok = self.group.map(|f| p.comm == f).unwrap_or(true);
+        let gpu_ok = self
+            .gpu
+            .map(|idx| {
+                p.gpu_devs
+                    .split(',')
+                    .any(|d| d.strip_prefix('G').and_then(|n| n.parse().ok()) == Some(idx))
+            })
+            .unwrap_or(true);
+        group_ok && gpu_ok
+    }
+}
+
+fn proc_matches(p: &ProcessInfo, pick: ProcPick<'_>, query_lower: &str) -> bool {
+    pick.accepts(p) && process_matches_query(p, query_lower)
 }
 
 pub fn build_process_tree<'a>(
@@ -86,8 +112,23 @@ pub fn build_process_tree_filtered<'a>(
     group_filter: Option<&str>,
     search_query: &str,
 ) -> Vec<TreeRow<'a>> {
+    let pick = ProcPick {
+        group: group_filter,
+        gpu: None,
+    };
+    build_process_tree_picked(procs, sort, expanded, expand_all, pick, search_query)
+}
+
+pub fn build_process_tree_picked<'a>(
+    procs: &'a [ProcessInfo],
+    sort: TreeSort,
+    expanded: &HashSet<u32>,
+    expand_all: bool,
+    pick: ProcPick<'_>,
+    search_query: &str,
+) -> Vec<TreeRow<'a>> {
     let query_lower = search_query.trim().to_ascii_lowercase();
-    let has_filter = group_filter.is_some() || !query_lower.is_empty();
+    let has_filter = pick.is_active() || !query_lower.is_empty();
     let by_pid: HashMap<u32, usize> = procs
         .iter()
         .enumerate()
@@ -135,7 +176,7 @@ pub fn build_process_tree_filtered<'a>(
                 i,
                 procs,
                 &children,
-                group_filter,
+                pick,
                 &query_lower,
                 &mut stats,
                 &mut computed,
@@ -191,7 +232,7 @@ pub fn build_process_tree_filtered<'a>(
             &stats,
             expanded,
             expand_all,
-            group_filter,
+            pick,
             &query_lower,
             &mut visited_emit,
             &mut out,
@@ -205,7 +246,7 @@ fn compute_stats(
     idx: usize,
     procs: &[ProcessInfo],
     children: &HashMap<u32, Vec<usize>>,
-    group_filter: Option<&str>,
+    pick: ProcPick<'_>,
     query_lower: &str,
     stats: &mut [SubtreeStats],
     computed: &mut [bool],
@@ -222,12 +263,12 @@ fn compute_stats(
         has_c: p.gpu_kind.contains('C'),
         has_g: p.gpu_kind.contains('G'),
         descendants: 0,
-        subtree_matches: proc_matches(p, group_filter, query_lower),
+        subtree_matches: proc_matches(p, pick, query_lower),
     };
 
     if let Some(kids) = children.get(&p.pid) {
         for &k in kids {
-            compute_stats(k, procs, children, group_filter, query_lower, stats, computed, visiting);
+            compute_stats(k, procs, children, pick, query_lower, stats, computed, visiting);
             let ks = &stats[k];
             st.rss_kib = st.rss_kib.saturating_add(ks.rss_kib);
             st.gpu_mib = st.gpu_mib.saturating_add(ks.gpu_mib);
@@ -255,7 +296,7 @@ fn emit_node<'a>(
     stats: &[SubtreeStats],
     expanded: &HashSet<u32>,
     expand_all: bool,
-    group_filter: Option<&str>,
+    pick: ProcPick<'_>,
     query_lower: &str,
     visited: &mut HashSet<usize>,
     out: &mut Vec<TreeRow<'a>>,
@@ -267,8 +308,8 @@ fn emit_node<'a>(
     let st = &stats[idx];
     let kids = children.get(&p.pid);
     let has_children = kids.map(|v| !v.is_empty()).unwrap_or(false);
-    let has_filter = group_filter.is_some() || !query_lower.is_empty();
-    let self_matches = proc_matches(p, group_filter, query_lower);
+    let has_filter = pick.is_active() || !query_lower.is_empty();
+    let self_matches = proc_matches(p, pick, query_lower);
     // Auto-expand ancestors along filtered branches so matching children are immediately visible
     let filter_auto_expand = has_filter && has_children && st.subtree_matches;
     let is_expanded = has_children && (expand_all || filter_auto_expand || expanded.contains(&p.pid));
@@ -327,7 +368,7 @@ fn emit_node<'a>(
                     stats,
                     expanded,
                     expand_all,
-                    group_filter,
+                    pick,
                     query_lower,
                     visited,
                     out,

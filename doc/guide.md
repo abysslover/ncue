@@ -33,6 +33,8 @@ ncue help             # All CLI commands and options
 
 On Linux, multi-process command groups use kernel **PSS** (`/proc/<pid>/smaps_rollup`, cached with automatic `VmRSS` fallback) so shared binaries/libraries are not double-counted across `TOP MEMORY`, `PROCESS TREE`, and `FLAT` views. On Windows, GPU monitoring falls back automatically from `nvidia-smi` to **DXGI** for Intel and AMD GPUs.
 
+In the native GUI, click a GPU card to show only the processes on that GPU (with their parents) in `PROCESS TREE` / `FLAT`. Click it again or press `Clear` to release. Aggregated Slurm head cards are not filterable because their processes run on other nodes.
+
 ## Keyboard Shortcuts
 
 Works across Native GUI, TUI, and Web UI:

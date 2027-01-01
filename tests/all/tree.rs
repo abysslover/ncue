@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 
 use ncue::procfs::ProcessInfo;
-use ncue::tree::{build_process_tree, build_process_tree_filtered, process_matches_query, TreeSort};
+use ncue::tree::{
+    build_process_tree, build_process_tree_filtered, build_process_tree_picked,
+    process_matches_query, ProcPick, TreeSort,
+};
 
 fn mk_proc(pid: u32, ppid: u32, comm: &str, rss_kib: u64) -> ProcessInfo {
     ProcessInfo {
@@ -217,4 +220,36 @@ fn tree_sorting_modes_and_search_group_filters() {
     assert!(process_matches_query(&procs[1], "alice"));
     assert!(process_matches_query(&procs[1], "11"));
     assert!(!process_matches_query(&procs[1], "carol"));
+}
+
+#[test]
+fn gpu_pick_keeps_only_processes_on_that_gpu_and_their_ancestors() {
+    let on = |mut p: ProcessInfo, devs: &str| {
+        p.gpu_devs = devs.to_string();
+        p
+    };
+    let procs = vec![
+        mk_proc(10, 1, "launcher", 1_000),
+        on(mk_proc(11, 10, "train", 2_000), "G1,G3"),
+        on(mk_proc(12, 10, "other", 3_000), "G10"),
+        mk_proc(13, 10, "idle", 4_000),
+        on(mk_proc(20, 1, "serve", 5_000), "G0"),
+    ];
+    let pids = |gpu: u32, group: Option<&str>| {
+        let pick = ProcPick {
+            group,
+            gpu: Some(gpu),
+        };
+        build_process_tree_picked(&procs, TreeSort::Pid, &HashSet::new(), false, pick, "")
+            .iter()
+            .map(|r| r.proc.pid)
+            .collect::<Vec<_>>()
+    };
+
+    // Ancestor is auto-expanded; `G1` must not match `G10`.
+    assert_eq!(pids(1, None), vec![10, 11]);
+    assert_eq!(pids(3, None), vec![10, 11]);
+    assert_eq!(pids(10, None), vec![10, 12]);
+    assert_eq!(pids(0, None), vec![20]);
+    assert_eq!(pids(1, Some("serve")), Vec::<u32>::new());
 }

@@ -223,7 +223,7 @@ pub mod common {
     use crate::gpu::GpuInfo;
     use crate::procfs::{LocalSnapshot, StorageMount};
     use crate::ssh::{first_slurm_node, RemoteNodeSnapshot, SlurmClusterInfo, SshManager};
-    use crate::tree::{build_process_tree_filtered, process_matches_query, TreeSort};
+    use crate::tree::{build_process_tree_picked, process_matches_query, ProcPick, TreeSort};
     use crate::DashboardSnapshot;
 
     // -------------------------------------------------------------------------
@@ -575,6 +575,7 @@ pub mod common {
         OpenWeb,
         SelectGroup(String),
         ClearFilter,
+        SelectGpu(u32),
         ToggleTreeNode(u32),
         ToggleTreeMode,
         SetProcMode(ProcMode),
@@ -728,6 +729,7 @@ pub mod common {
         pub paused: bool,
         pub probe_ssh: bool,
         pub group_filter: Option<String>,
+        pub gpu_filter: Option<u32>,
         pub search_active: bool,
         pub search_query: String,
         pub show_help: bool,
@@ -754,6 +756,7 @@ pub mod common {
                 paused: false,
                 probe_ssh,
                 group_filter: None,
+                gpu_filter: None,
                 search_active: false,
                 search_query: String::new(),
                 show_help: false,
@@ -781,6 +784,7 @@ pub mod common {
 
         pub fn reset_host_view_state(&mut self) {
             self.group_filter = None;
+            self.gpu_filter = None;
             self.search_query.clear();
             self.search_active = false;
             self.expanded_pids.clear();
@@ -891,8 +895,16 @@ pub mod common {
                     }
                     self.proc_scroll = 0;
                 }
+                HitAction::SelectGpu(idx) => {
+                    self.gpu_filter = (self.gpu_filter != Some(*idx)).then_some(*idx);
+                    if self.proc_mode == ProcMode::Storage {
+                        self.proc_mode = ProcMode::Tree;
+                    }
+                    self.proc_scroll = 0;
+                }
                 HitAction::ClearFilter => {
                     self.group_filter = None;
+                    self.gpu_filter = None;
                     self.search_query.clear();
                     self.search_active = false;
                     self.proc_scroll = 0;
@@ -1094,7 +1106,12 @@ pub mod common {
                             redraw: true,
                             ..ActionEffect::default()
                         }
-                    } else if self.group_filter.take().is_some() || !self.search_query.is_empty() {
+                    } else if self.group_filter.is_some()
+                        || self.gpu_filter.is_some()
+                        || !self.search_query.is_empty()
+                    {
+                        self.group_filter = None;
+                        self.gpu_filter = None;
                         self.search_query.clear();
                         self.proc_scroll = 0;
                         ActionEffect {
@@ -2152,7 +2169,7 @@ pub mod common {
             138
         };
 
-        render_kpi_row(c, host, pad, cursor_y, kpi_h, gap);
+        render_kpi_row(c, host, ui, pad, cursor_y, kpi_h, gap);
         let mut next_y = cursor_y + kpi_h + gap;
 
         if let Some(rn) = host.remote_meta {
@@ -2226,9 +2243,33 @@ pub mod common {
         );
     }
 
+    /// Slurm head views aggregate `node:model` GPUs whose processes live on other
+    /// nodes, so there is nothing in this process list to filter by.
+    fn gpu_is_pickable(remote_meta: Option<&RemoteNodeSnapshot>, g: &GpuInfo) -> bool {
+        !(remote_meta.and_then(|rn| rn.slurm.as_ref()).is_some() && g.name.contains(':'))
+    }
+
+    /// `(background, border)` of a GPU card: selected, hovered, or idle.
+    fn gpu_card_colors<D: DrawSurface>(
+        c: &Canvas<'_, D>,
+        ui: &UiState,
+        pickable: bool,
+        gpu_index: u32,
+        [x, y, w, h]: [i32; 4],
+    ) -> (u32, u32) {
+        if pickable && ui.gpu_filter == Some(gpu_index) {
+            (ACCENT_BG, ACCENT)
+        } else if pickable && c.is_hovered(x, y, w, h) {
+            (HOVER_BG, ACCENT)
+        } else {
+            (BG, SUBCARD_BORDER)
+        }
+    }
+
     fn render_kpi_row<D: DrawSurface>(
         c: &mut Canvas<'_, D>,
         host: &HostView<'_>,
+        ui: &UiState,
         pad: i32,
         kpi_y: i32,
         kpi_h: i32,
@@ -2544,7 +2585,10 @@ pub mod common {
                 } else {
                     0.0
                 };
-                c.round_box(inner_x, sy, inner_w, sub_h, BG, SUBCARD_BORDER, PANEL);
+                let pickable = gpu_is_pickable(remote_meta, g);
+                let (card_bg, card_brd) =
+                    gpu_card_colors(c, ui, pickable, g.index, [inner_x, sy, inner_w, sub_h]);
+                c.round_box(inner_x, sy, inner_w, sub_h, card_bg, card_brd, PANEL);
 
                 // Top line: bold GPU name (left) | bold util% + MiB (right)
                 let util_s = format!("{}%", g.util_pct);
@@ -2673,6 +2717,15 @@ pub mod common {
                         px += chip_w + 5;
                     }
                 }
+                if pickable {
+                    c.hits.push(HitRect {
+                        x: inner_x,
+                        y: sy,
+                        w: inner_w,
+                        h: sub_h,
+                        action: HitAction::SelectGpu(g.index),
+                    });
+                }
                 sy += sub_h + sub_gap;
             }
         } else {
@@ -2693,7 +2746,19 @@ pub mod common {
                 } else {
                     0.0
                 };
-                c.round_box(cx0, cy0, cell_w, cell_h, BG, SUBCARD_BORDER, PANEL);
+                let pickable = gpu_is_pickable(remote_meta, g);
+                let (card_bg, card_brd) =
+                    gpu_card_colors(c, ui, pickable, g.index, [cx0, cy0, cell_w, cell_h]);
+                c.round_box(cx0, cy0, cell_w, cell_h, card_bg, card_brd, PANEL);
+                if pickable {
+                    c.hits.push(HitRect {
+                        x: cx0,
+                        y: cy0,
+                        w: cell_w,
+                        h: cell_h,
+                        action: HitAction::SelectGpu(g.index),
+                    });
+                }
                 let lbl = format!(
                     "G{} {:>2}% {}/{} {}C",
                     g.index,
@@ -3467,7 +3532,8 @@ pub mod common {
         }
 
         // 4) Inline Search box (Web UI `#searchInput` style when wide, compact `/` when narrow)
-        let show_clear = (ui.proc_mode != ProcMode::Storage && ui.group_filter.is_some())
+        let show_clear = (ui.proc_mode != ProcMode::Storage
+            && (ui.group_filter.is_some() || ui.gpu_filter.is_some()))
             || !ui.search_query.is_empty();
         if show_clear {
             let clr_w = if compact_hdr { 44 } else { 50 };
@@ -3621,6 +3687,12 @@ pub mod common {
                 format!("SEARCH: /{}|", ui.search_query)
             } else if !ui.search_query.is_empty() {
                 format!("FILTER: /{}", ui.search_query)
+            } else if let Some(idx) = ui.gpu_filter {
+                let mode = if is_tree { "TREE" } else { "FLAT" };
+                match ui.group_filter {
+                    Some(ref gf) => format!("{mode} [GPU{idx} | {gf}]"),
+                    None => format!("{mode} [GPU{idx} ONLY]"),
+                }
             } else if let Some(ref gf) = ui.group_filter {
                 let mode = if is_tree { "TREE" } else { "FLAT" };
                 if let Some(g) = l.command_groups.iter().find(|g| g.name == *gf) {
@@ -3679,12 +3751,15 @@ pub mod common {
         let hdr_y = split_y + 47;
         let p_row_h = 25;
         let visible_rows = ((split_h - 62) / p_row_h).max(1) as usize;
-        let tree_rows = build_process_tree_filtered(
+        let tree_rows = build_process_tree_picked(
             &l.processes,
             ui.sort.to_tree_sort(),
             &ui.expanded_pids,
             ui.expand_all,
-            ui.group_filter.as_deref(),
+            ProcPick {
+                group: ui.group_filter.as_deref(),
+                gpu: ui.gpu_filter,
+            },
             &ui.search_query,
         );
         let max_scroll = tree_rows.len().saturating_sub(visible_rows);
@@ -4009,16 +4084,14 @@ pub mod common {
         let p_row_h = 25;
         let visible_rows = ((split_h - 62) / p_row_h).max(1) as usize;
         let q_lower = ui.search_query.trim().to_ascii_lowercase();
+        let pick = ProcPick {
+            group: ui.group_filter.as_deref(),
+            gpu: ui.gpu_filter,
+        };
         let mut procs: Vec<_> = l
             .processes
             .iter()
-            .filter(|p| {
-                ui.group_filter
-                    .as_deref()
-                    .map(|f| p.comm == f)
-                    .unwrap_or(true)
-                    && process_matches_query(p, &q_lower)
-            })
+            .filter(|p| pick.accepts(p) && process_matches_query(p, &q_lower))
             .collect();
         match ui.sort {
             SortKey::Mem => procs.sort_by(|a, b| {
@@ -5150,7 +5223,7 @@ pub mod common {
             "Up/Dn/Wheel Scroll hovered panel (Groups / Slurm / Tree / Disk)",
             "? / h       Toggle this shortcut guide",
             "Esc / q     Close help/search, or quit ncue window",
-            "Click       Command group = filter | Slurm node = ProxyJump",
+            "Click       GPU | command = filter | Slurm node = ProxyJump",
         ];
         let mut ly = by + 58;
         for line in lines {
@@ -5714,6 +5787,50 @@ mod tests {
                 hr.action
             );
         }
+    }
+
+    #[test]
+    fn clicking_a_gpu_cell_filters_the_tree_to_that_gpu() {
+        let mut snap = stress_snapshot();
+        let proto = snap.gpus[1].clone();
+        snap.gpus = (0..8u32)
+            .map(|index| GpuInfo {
+                index,
+                processes: vec![],
+                ..proto.clone()
+            })
+            .collect();
+        for (i, p) in snap.local.processes.iter_mut().enumerate() {
+            p.ppid = 1;
+            p.gpu_devs = if i == 7 { "G5".to_string() } else { String::new() };
+        }
+        let ssh = test_ssh_manager();
+        let mut ui = UiState::new(false);
+
+        let mut surf = MockSurface::new(false);
+        let mut canvas = Canvas::new(&mut surf, 1440, 900, -1, -1);
+        render_frame(&mut canvas, &snap, &mut ui);
+        let cell = canvas
+            .hits
+            .iter()
+            .find(|h| h.action == HitAction::SelectGpu(5))
+            .cloned()
+            .expect("every GPU cell is clickable");
+        let (cx, cy) = (cell.x + cell.w / 2, cell.y + cell.h / 2);
+        let hits = canvas.hits.clone();
+        ui.apply_click(cx, cy, &hits, &ssh);
+        assert_eq!(ui.gpu_filter, Some(5));
+
+        let mut surf = MockSurface::new(false);
+        let mut canvas = Canvas::new(&mut surf, 1440, 900, -1, -1);
+        render_frame(&mut canvas, &snap, &mut ui);
+        assert!(canvas.hits.iter().any(|h| h.action == HitAction::ClearFilter));
+        assert!(surf.has_text("TREE [GPU5 ONLY]") || surf.has_text("GPU5"));
+        assert!(surf.has_text("1007"));
+        assert!(!surf.has_text("1008"));
+
+        ui.apply_click(cx, cy, &hits, &ssh);
+        assert_eq!(ui.gpu_filter, None, "second click releases the filter");
     }
 
     #[test]
