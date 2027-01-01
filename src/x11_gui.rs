@@ -5,19 +5,17 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::gpu::GpuCollector;
 use crate::gui::common::{
-    launch_web_companion, now_ms, render_frame, scroll_target_at, ActionEffect, Canvas,
+    launch_web_companion, render_frame, scroll_target_at, ActionEffect, Canvas,
     DrawSurface, HitRect, HoverZone, NavKey, ScrollTarget, ScrollZone, UiState, ViewTab, BG,
 };
 use crate::gui::{caller_xy_from_env, has_x11_display, select_target_monitor, MonitorRect};
-use crate::procfs::{self_rss_kib, ProcCollector};
+use crate::gui_sampler::Sampler;
 use crate::ssh::SshManager;
-use crate::DashboardSnapshot;
 
 const RTLD_LAZY: c_int = 1;
 const LOCK_EX: c_int = 2;
@@ -1287,100 +1285,11 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
         (x11.create_pixmap)(dpy, win, win_w as c_uint, win_h as c_uint, depth as c_uint)
     };
 
-    // Prime collectors & optionally probe SSH nodes
-    let mut proc = ProcCollector::new();
-    let mut gpu = GpuCollector::new();
-    proc.prime();
-    if probe_ssh {
-        ssh_mgr.probe_all_async();
-    } else {
-        ssh_mgr.probe_active_async();
-    }
-    thread::sleep(Duration::from_millis(90));
-    let (init_gpus, init_gpu_pids) = gpu.sample();
-    let init_local = proc.sample(&init_gpu_pids);
-    let init_snap = DashboardSnapshot {
-        timestamp_ms: now_ms(),
-        interval_ms,
-        self_rss_kib: self_rss_kib(),
-        local: init_local,
-        gpus: init_gpus,
-        nodes: ssh_mgr.snapshot_list(),
-    };
-
-    let shared_snap = Arc::new(Mutex::new(init_snap));
     let dirty = Arc::new(AtomicBool::new(true));
-    let paused_flag = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let focused_remote: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-    let wake_pair = Arc::new((Mutex::new(false), Condvar::new()));
-
-    // Background telemetry sampler (never blocks X11 UI thread)
-    let sampler_snap = Arc::clone(&shared_snap);
     let sampler_dirty = Arc::clone(&dirty);
-    let sampler_paused = Arc::clone(&paused_flag);
-    let sampler_stop = Arc::clone(&stop_flag);
-    let sampler_ssh = Arc::clone(&ssh_mgr);
-    let sampler_remote = Arc::clone(&focused_remote);
-    let sampler_wake = Arc::clone(&wake_pair);
-    let sampler_handle = thread::Builder::new()
-        .name("ncue-gui-poll".into())
-        .stack_size(512 * 1024)
-        .spawn(move || {
-            let mut last_disc = Instant::now();
-            let mut last_active_probe = Instant::now();
-            let mut last_focused_probe = Instant::now() - Duration::from_secs(10);
-            while !sampler_stop.load(Ordering::Relaxed) {
-                let forced = {
-                    let (lock, cvar) = &*sampler_wake;
-                    let mut wake = lock.lock().unwrap();
-                    if !*wake {
-                        let (guard, _) = cvar
-                            .wait_timeout(wake, Duration::from_millis(interval_ms))
-                            .unwrap();
-                        wake = guard;
-                    }
-                    std::mem::replace(&mut *wake, false)
-                };
-                if sampler_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if sampler_paused.load(Ordering::Relaxed) {
-                    if forced {
-                        sampler_snap.lock().unwrap().nodes = sampler_ssh.snapshot_list();
-                        sampler_dirty.store(true, Ordering::Release);
-                    }
-                    continue;
-                }
-                if last_disc.elapsed() >= Duration::from_secs(5) {
-                    sampler_ssh.refresh_discovery();
-                    last_disc = Instant::now();
-                }
-                if last_active_probe.elapsed() >= Duration::from_secs(12) {
-                    sampler_ssh.probe_active_async();
-                    last_active_probe = Instant::now();
-                }
-                if last_focused_probe.elapsed() >= Duration::from_secs(3) {
-                    if let Some(ref alias) = *sampler_remote.lock().unwrap() {
-                        sampler_ssh.probe_one_async(alias);
-                    }
-                    last_focused_probe = Instant::now();
-                }
-                let (gpus, gpu_pids) = gpu.sample();
-                let local = proc.sample(&gpu_pids);
-                let next = DashboardSnapshot {
-                    timestamp_ms: now_ms(),
-                    interval_ms,
-                    self_rss_kib: self_rss_kib(),
-                    local,
-                    gpus,
-                    nodes: sampler_ssh.snapshot_list(),
-                };
-                *sampler_snap.lock().unwrap() = next;
-                sampler_dirty.store(true, Ordering::Release);
-            }
-        })
-        .map_err(|e| format!("failed to spawn sampler: {e}"))?;
+    let sampler = Sampler::start(interval_ms, Arc::clone(&ssh_mgr), probe_ssh, move || {
+        sampler_dirty.store(true, Ordering::Release);
+    })?;
 
     let mut ui = UiState::new(probe_ssh);
     let mut hits: Vec<HitRect> = Vec::new();
@@ -1399,16 +1308,13 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
             launch_web_companion();
         }
         if let Some(paused) = eff.paused_changed {
-            paused_flag.store(paused, Ordering::Relaxed);
+            sampler.set_paused(paused);
         }
         if eff.focused_remote_changed {
-            *focused_remote.lock().unwrap() = ui.active_remote_owned();
+            sampler.set_focused_remote(ui.active_remote_owned());
         }
         if eff.force_refresh {
-            let (lock, cvar) = &*wake_pair;
-            let mut wake = lock.lock().unwrap();
-            *wake = true;
-            cvar.notify_one();
+            sampler.refresh_now();
         }
         if eff.redraw {
             dirty.store(true, Ordering::Release);
@@ -1525,7 +1431,7 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
         }
 
         if dirty.swap(false, Ordering::Acquire) {
-            let snap = shared_snap.lock().unwrap();
+            let snap = sampler.snapshot();
             let mut surf = X11Surface {
                 x11: &x11,
                 dpy,
@@ -1572,13 +1478,6 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
         thread::sleep(Duration::from_millis(20));
     }
 
-    stop_flag.store(true, Ordering::Relaxed);
-    {
-        let (lock, cvar) = &*wake_pair;
-        let mut wake = lock.lock().unwrap();
-        *wake = true;
-        cvar.notify_one();
-    }
     unsafe {
         if hand_cursor != 0 {
             if let Some(undefine) = x11.undefine_cursor {
@@ -1604,6 +1503,6 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
         (x11.destroy_window)(dpy, win);
         (x11.close_display)(dpy);
     }
-    let _ = sampler_handle.join();
+    drop(sampler);
     Ok(())
 }

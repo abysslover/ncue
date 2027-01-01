@@ -311,6 +311,11 @@ pub mod common {
         fn is_windows(&self) -> bool {
             false
         }
+
+        /// Inside a host tab there is no companion web server to open.
+        fn is_embedded(&self) -> bool {
+            false
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1714,8 +1719,10 @@ pub mod common {
         let mut rx = w - 14;
         rx -= 28;
         c.button(rx, 10, 28, 24, "?", ui.show_help, HitAction::ToggleHelp);
-        rx -= 52;
-        c.button(rx, 10, 46, 24, "Web", false, HitAction::OpenWeb);
+        if !c.surf.is_embedded() {
+            rx -= 52;
+            c.button(rx, 10, 46, 24, "Web", false, HitAction::OpenWeb);
+        }
         let pause_lbl = if ui.paused { "Resume" } else { "Pause" };
         let pause_w = if ui.paused { 66 } else { 58 };
         rx -= pause_w + 6;

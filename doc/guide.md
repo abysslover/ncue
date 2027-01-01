@@ -86,3 +86,7 @@ cargo xtask budget        # Verify <= 1 MiB binary & <= 5 MiB runtime RSS
 - **Port `:8792` already in use:** `ncue web` reuses an existing `ncue web` instance automatically; if another app owns `:8792`, pass `ncue web --port 8793` or `ncue web --fg --port 0`.
 - **SSH node shows `offline`:** `ncue` runs non-interactively (`BatchMode=yes`, `ConnectTimeout=2`) and never prompts for passwords. Verify with `ssh -vvv -o BatchMode=yes -o ConnectTimeout=2 <host> hostname`, or skip idle hosts with `--no-probe-ssh`.
 - **Wayland-only Linux & WSL2:** When `DISPLAY` is unset (pure Wayland without XWayland, SSH, or WSL2 without WSLg), use `ncue web --no-open` or `ncue tui`.
+
+## Embedded tab (`ncue --embed`)
+
+A host application can show the dashboard inside its own tab: `ncue --embed --width <px> --height <px> --scale <s> --theme <dark|light>`. No window or web server is opened. The host sends one JSON object per line on `stdin` (`resize`, `theme`, `mouse_move`, `mouse_down`, `wheel`, `key`, `focus`, `close`) and reads packets from `stdout`: a 12-byte header (`LCEM`, version `1`, kind, two reserved bytes, payload length as `u32` LE) followed by a raw XRGB32 frame (kind 1), a run-length frame (kind 2) or a JSON event (kind 3). `stderr` carries logs only. Collection stops completely while the tab is unfocused, and `ncue` exits on `close` or end of input.

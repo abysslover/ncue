@@ -1,4 +1,5 @@
 mod cli;
+mod embed;
 mod gui;
 mod http;
 mod snapshot;

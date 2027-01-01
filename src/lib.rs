@@ -1,5 +1,8 @@
+pub mod embed;
+mod embed_font;
 pub mod gpu;
 pub mod gui;
+pub mod gui_sampler;
 pub mod json;
 pub mod procfs;
 pub mod server;
@@ -61,9 +64,12 @@ impl DashboardSnapshot {
 pub mod cli {
     use std::path::PathBuf;
 
+    use crate::embed::EmbedOptions;
+
     #[derive(Clone, Debug, PartialEq, Eq)]
     pub enum Mode {
         Gui,
+        Embed,
         Web,
         Tui,
         Top,
@@ -73,9 +79,10 @@ pub mod cli {
         Json,
     }
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq)]
     pub struct Cli {
         pub mode: Mode,
+        pub embed: EmbedOptions,
         pub fg: bool,
         pub bind: String,
         pub port: u16,
@@ -89,7 +96,7 @@ pub mod cli {
         pub raw_args: Vec<String>,
     }
 
-    #[derive(Clone, Debug, PartialEq, Eq)]
+    #[derive(Clone, Debug, PartialEq)]
     pub enum CliAction {
         Help,
         Version,
@@ -122,6 +129,7 @@ COMMANDS:
   ncue tui | --tui         Live interactive terminal dashboard
   ncue once | --once       One-shot full terminal snapshot & exit
   ncue json | --json       One-shot JSON snapshot & exit
+  ncue --embed             Host tab protocol on stdin/stdout (no window or server)
   ncue version | -V        Show version
   ncue help | -h | --help  Show this help
 
@@ -137,6 +145,9 @@ OPTIONS:
   --probe-ssh              Probe all ~/.ssh/config nodes at startup
   --no-probe-ssh           Skip startup probing of idle ~/.ssh/config nodes
   --no-open                Do not auto-open browser in web/serve mode
+  --width/--height <PX>    Embed mode: initial tab size (default: 1200x800)
+  --scale <S>              Embed mode: UI scale factor (default: 1.0)
+  --theme <dark|light>     Embed mode: initial theme (default: dark)
   -V, --version            Show version",
             env!("CARGO_PKG_VERSION"),
             gui_lbl,
@@ -167,6 +178,7 @@ OPTIONS:
         let mut probe_ssh: Option<bool> = None;
         let mut ssh_config: Option<PathBuf> = None;
         let mut nodes: Vec<String> = Vec::new();
+        let mut embed = EmbedOptions::default();
 
         let mut i = 0;
         while i < raw_args.len() {
@@ -181,6 +193,34 @@ OPTIONS:
                 "tui" | "--tui" => set_mode(&mut mode_opt, Mode::Tui, arg)?,
                 "once" | "--once" => set_mode(&mut mode_opt, Mode::Once, arg)?,
                 "json" | "--json" => set_mode(&mut mode_opt, Mode::Json, arg)?,
+                "--embed" => set_mode(&mut mode_opt, Mode::Embed, arg)?,
+                "--width" | "--height" => {
+                    i += 1;
+                    let v = raw_args.get(i).ok_or(format!("{arg} requires a value"))?;
+                    let px: u32 = v.parse().map_err(|_| format!("invalid {arg}: {v}"))?;
+                    if arg == "--width" {
+                        embed.width = px;
+                    } else {
+                        embed.height = px;
+                    }
+                }
+                "--scale" => {
+                    i += 1;
+                    let v = raw_args.get(i).ok_or("--scale requires a value")?;
+                    embed.scale = v
+                        .parse()
+                        .ok()
+                        .filter(|s: &f64| s.is_finite() && *s > 0.0)
+                        .ok_or(format!("invalid --scale: {v}"))?;
+                }
+                "--theme" => {
+                    i += 1;
+                    embed.light = match raw_args.get(i).map(String::as_str) {
+                        Some("light") => true,
+                        Some("dark") => false,
+                        _ => return Err("--theme requires `dark` or `light`".to_string()),
+                    };
+                }
                 "--fg" | "--gui-fg" => fg = true,
                 "--no-open" => no_open = true,
                 "--read-only" => read_only = true,
@@ -243,10 +283,11 @@ OPTIONS:
             None => Mode::Gui,
         };
         let resolved_probe =
-            probe_ssh.unwrap_or(matches!(mode, Mode::Gui | Mode::Web | Mode::Ssh(None)));
+            probe_ssh.unwrap_or(matches!(mode, Mode::Gui | Mode::Embed | Mode::Web | Mode::Ssh(None)));
 
         Ok(CliAction::Run(Cli {
             mode,
+            embed,
             fg,
             bind,
             port,

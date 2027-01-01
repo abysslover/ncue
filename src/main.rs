@@ -293,6 +293,13 @@ fn main() {
     let ssh_mgr = Arc::new(SshManager::new(cli.ssh_config, cli.nodes));
 
     match cli.mode {
+        Mode::Embed => {
+            if let Err(e) = ncue::embed::run_embed(cli.interval_ms, ssh_mgr, cli.probe_ssh, cli.embed)
+            {
+                eprintln!("ncue embed: {e}");
+                std::process::exit(1);
+            }
+        }
         Mode::Top => {
             let snap = collect_once(cli.interval_ms, &ssh_mgr, false, None, false);
             print!("{}", tui::render_top_cli(&snap, 15));
