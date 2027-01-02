@@ -220,6 +220,8 @@ pub mod common {
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use crate::broker::LOCAL_HOST;
+    use crate::compute_view::ComputeView;
     use crate::gpu::GpuInfo;
     use crate::procfs::{LocalSnapshot, StorageMount};
     use crate::ssh::{first_slurm_node, RemoteNodeSnapshot, SlurmClusterInfo, SshManager};
@@ -581,6 +583,12 @@ pub mod common {
         SelectGroup(String),
         ClearFilter,
         SelectGpu(u32),
+        /// Reserves or frees a host (`gpu == None`) or one of its GPUs.
+        ToggleReserve {
+            host: String,
+            machine: String,
+            gpu: Option<u32>,
+        },
         ToggleTreeNode(u32),
         ToggleTreeMode,
         SetProcMode(ProcMode),
@@ -735,6 +743,8 @@ pub mod common {
         pub probe_ssh: bool,
         pub group_filter: Option<String>,
         pub gpu_filter: Option<u32>,
+        /// Reservations and leases; disabled unless a frontend turns it on.
+        pub compute: ComputeView,
         pub search_active: bool,
         pub search_query: String,
         pub show_help: bool,
@@ -762,6 +772,7 @@ pub mod common {
                 probe_ssh,
                 group_filter: None,
                 gpu_filter: None,
+                compute: ComputeView::default(),
                 search_active: false,
                 search_query: String::new(),
                 show_help: false,
@@ -906,6 +917,9 @@ pub mod common {
                         self.proc_mode = ProcMode::Tree;
                     }
                     self.proc_scroll = 0;
+                }
+                HitAction::ToggleReserve { host, machine, gpu } => {
+                    self.compute.toggle(host, machine, *gpu);
                 }
                 HitAction::ClearFilter => {
                     self.group_filter = None;
@@ -1637,6 +1651,7 @@ pub mod common {
         snap: &DashboardSnapshot,
         ui: &mut UiState,
     ) {
+        ui.compute.refresh();
         let orig_mx = ui.mouse_x;
         let orig_my = ui.mouse_y;
         if ui.show_help {
@@ -1740,6 +1755,28 @@ pub mod common {
         let probe_w = 84;
         rx -= probe_w + 6;
         c.button(rx, 10, probe_w, 24, "Probe SSH", false, HitAction::ProbeAll);
+        if ui.compute.enabled() && ui.tab == ViewTab::Local {
+            let (host, machine) = match active_remote_node {
+                Some(n) => (n.alias.as_str(), n.hostname.as_str()),
+                None => (LOCAL_HOST, snap.local.hostname.as_str()),
+            };
+            let reserved = ui.compute.reserved(host, machine, None);
+            let label = if reserved { "Reserved" } else { "Reserve" };
+            rx -= 72 + 6;
+            c.button(
+                rx,
+                10,
+                72,
+                24,
+                label,
+                reserved,
+                HitAction::ToggleReserve {
+                    host: host.to_string(),
+                    machine: machine.to_string(),
+                    gpu: None,
+                },
+            );
+        }
 
         let left_limit = (rx - 10).max(120);
 
@@ -2273,6 +2310,56 @@ pub mod common {
         }
     }
 
+    /// `(alias, hostname)` of the host whose GPUs are on screen.
+    fn shown_host<'a>(host: &'a HostView<'_>) -> (&'a str, &'a str) {
+        match host.remote_meta {
+            Some(n) => (&n.alias, &n.hostname),
+            None => (LOCAL_HOST, &host.local.hostname),
+        }
+    }
+
+    fn gpu_lease(ui: &UiState, host: &HostView<'_>, gpu: u32) -> Option<(String, u64)> {
+        let (alias, machine) = shown_host(host);
+        ui.compute
+            .lease(alias, machine, gpu)
+            .map(|(owner, mins)| (trunc_chars(owner, 10), mins))
+    }
+
+    /// The `R` box of a GPU card, lit while reserved. A GPU of a reserved host
+    /// cannot be freed on its own, so there it does not react.
+    fn reserve_toggle<D: DrawSurface>(
+        c: &mut Canvas<'_, D>,
+        ui: &UiState,
+        host: &HostView<'_>,
+        gpu: u32,
+        [x, y]: [i32; 2],
+    ) {
+        let (alias, machine) = shown_host(host);
+        let by_host = ui.compute.reserved(alias, machine, None);
+        let reserved = by_host || ui.compute.reserved(alias, machine, Some(gpu));
+        let (bg, border, fg) = if reserved {
+            (HOT_BG, HOT_BORDER, HOT_TEXT)
+        } else {
+            (PANEL, SUBCARD_BORDER, MUTED)
+        };
+        c.round_box(x, y, 14, 13, bg, border, BG);
+        let cw = c.surf.char_w().max(1);
+        c.text(x + (14 - cw) / 2, y + 10, "R", fg);
+        if !by_host {
+            c.hits.push(HitRect {
+                x,
+                y,
+                w: 14,
+                h: 13,
+                action: HitAction::ToggleReserve {
+                    host: alias.to_string(),
+                    machine: machine.to_string(),
+                    gpu: Some(gpu),
+                },
+            });
+        }
+    }
+
     fn render_kpi_row<D: DrawSurface>(
         c: &mut Canvas<'_, D>,
         host: &HostView<'_>,
@@ -2601,7 +2688,12 @@ pub mod common {
                 let util_s = format!("{}%", g.util_pct);
                 let mem_s = format!(" | {}/{} MiB", g.mem_used_mib, g.mem_total_mib);
                 let right_w = ((util_s.len() + mem_s.len()) as i32) * cw;
-                let right_x = (inner_x + inner_w - right_w - 10).max(inner_x + 70);
+                let reserve = pickable && ui.compute.enabled();
+                let toggle_w = if reserve { 20 } else { 0 };
+                let right_x = (inner_x + inner_w - right_w - 10 - toggle_w).max(inner_x + 70);
+                if reserve {
+                    reserve_toggle(c, ui, host, g.index, [inner_x + inner_w - 22, sy + 5]);
+                }
                 let title = format!("GPU{} {}", g.index, g.name);
                 c.text_trunc(
                     inner_x + 10,
@@ -2648,6 +2740,10 @@ pub mod common {
                     )
                 } else {
                     format!("VRAM {:.0}%", vram_pct)
+                };
+                let stats_lbl = match gpu_lease(ui, host, g.index) {
+                    Some((owner, mins)) => format!("LEASED {owner} {mins}m  {stats_lbl}"),
+                    None => stats_lbl,
                 };
                 let stats_y = bar_y + bar_h + 13;
                 if stats_y <= sy + sub_h - 4 {
@@ -2757,6 +2853,11 @@ pub mod common {
                 let (card_bg, card_brd) =
                     gpu_card_colors(c, ui, pickable, g.index, [cx0, cy0, cell_w, cell_h]);
                 c.round_box(cx0, cy0, cell_w, cell_h, card_bg, card_brd, PANEL);
+                let reserve = pickable && ui.compute.enabled();
+                if reserve {
+                    // Registered before the card so that it wins the click.
+                    reserve_toggle(c, ui, host, g.index, [cx0 + cell_w - 18, cy0 + 3]);
+                }
                 if pickable {
                     c.hits.push(HitRect {
                         x: cx0,
@@ -2766,19 +2867,22 @@ pub mod common {
                         action: HitAction::SelectGpu(g.index),
                     });
                 }
+                let tail = match gpu_lease(ui, host, g.index) {
+                    Some((owner, mins)) => format!("{owner} {mins}m"),
+                    None => format!("{}C", g.temp_c),
+                };
                 let lbl = format!(
-                    "G{} {:>2}% {}/{} {}C",
+                    "G{} {:>2}% {}/{} {tail}",
                     g.index,
                     g.util_pct,
                     fmt_mib(g.mem_used_mib),
                     fmt_mib(g.mem_total_mib),
-                    g.temp_c
                 );
                 c.text_trunc(
                     cx0 + 6,
                     cy0 + 13,
                     &lbl,
-                    cell_w - 12,
+                    cell_w - if reserve { 28 } else { 12 },
                     if vp >= 50.0 { GPU_TEXT } else { TEXT },
                     false,
                 );

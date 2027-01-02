@@ -12,6 +12,7 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ncue::cli::{native_gui_label, parse_cli_args, print_help, CliAction, Mode};
+use ncue::compute_cli;
 use ncue::gpu::GpuCollector;
 use ncue::gui;
 use ncue::procfs::{self_rss_kib, ProcCollector};
@@ -134,7 +135,14 @@ fn collect_once(
 }
 
 fn main() {
-    let cli = match parse_cli_args(env::args().skip(1).collect()) {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args
+        .first()
+        .is_some_and(|a| compute_cli::COMMANDS.contains(&a.as_str()))
+    {
+        std::process::exit(compute_cli::run(&args));
+    }
+    let cli = match parse_cli_args(args) {
         Ok(CliAction::Help) => {
             print_help();
             return;

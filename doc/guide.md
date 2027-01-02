@@ -90,3 +90,19 @@ cargo xtask budget        # Verify <= 1 MiB binary & <= 5 MiB runtime RSS
 ## Embedded tab (`ncue --embed`)
 
 A host application can show the dashboard inside its own tab: `ncue --embed --width <px> --height <px> --scale <s> --theme <dark|light>`. No window or web server is opened. The host sends one JSON object per line on `stdin` (`resize`, `theme`, `mouse_move`, `mouse_down`, `wheel`, `key`, `focus`, `close`) and reads packets from `stdout`: a 12-byte header (`LCEM`, version `1`, kind, two reserved bytes, payload length as `u32` LE) followed by a raw XRGB32 frame (kind 1), a run-length frame (kind 2) or a JSON event (kind 3). `stderr` carries logs only. Collection stops completely while the tab is unfocused, and `ncue` exits on `close` or end of input.
+
+## Resource broker (`pool` / `pick` / `release` / `policy`)
+
+Scripts and agents can ask which CPU or GPU is free. Every answer is one line of JSON and exit code `0` means `"ok":true`.
+
+```sh
+ncue pool                                                   # Cached hosts, GPUs, reservations, leases
+ncue pick --kind gpu --vram-gb 8 --claim --owner job1       # Choose and lease (default TTL 1800 s, max 14400 s)
+ncue release --owner job1                                   # Give the leases back
+ncue policy reserve --host box --gpu 7 --reason "llm"       # Never hand out this GPU
+ncue policy reserve --host shared-pc --reason "ask first"   # Never hand out or connect to this host
+```
+
+`--owner` defaults to `$LICO_SESSION`. The first request starts `ncue daemon`, which keeps host data in memory, listens on a Unix socket (`$NCUE_CACHE_SOCK`, else `/run/user/<uid>/ncue/cache.sock`) and exits after 30 idle minutes. An open window or `--embed` tab serves the socket itself. The same request can be sent to the socket as one JSON line with `op` set to `pool`, `pick`, `release`, `policy_list` or `policy_set`.
+
+Reservations are stored in `~/.config/ncue/policy.json` (`$NCUE_POLICY_PATH` overrides it) and can be toggled with the `Reserve` and `R` buttons in the window. If the file cannot be read, nothing is picked and no remote host is probed. `pick` never chooses Slurm heads, jump-host nodes or hosts without Linux metrics. `reserve_cores` (default `1`) cores of every host are never handed out. Without a host reservation the broker probes every host it discovers and may pick it, so reserve the ones that must not run jobs. A window that is open probes hosts as before. The broker needs Unix sockets; on Windows `pool` and `pick` answer once and cannot claim.

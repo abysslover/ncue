@@ -14,6 +14,7 @@ use crate::gui::common::{
     DrawSurface, HitRect, HoverZone, NavKey, ScrollTarget, ScrollZone, UiState, ViewTab, BG,
 };
 use crate::gui::{caller_xy_from_env, has_x11_display, select_target_monitor, MonitorRect};
+use crate::compute_view::ComputeView;
 use crate::gui_sampler::Sampler;
 use crate::ssh::SshManager;
 
@@ -1291,7 +1292,9 @@ pub fn run_native_x11_gui(interval_ms: u64, ssh_mgr: Arc<SshManager>, probe_ssh:
         sampler_dirty.store(true, Ordering::Release);
     })?;
 
+    let _broker = crate::cache_sock::serve_from_dashboard(Arc::clone(&ssh_mgr));
     let mut ui = UiState::new(probe_ssh);
+    ui.compute = ComputeView::system();
     let mut hits: Vec<HitRect> = Vec::new();
     let mut hovers: Vec<HoverZone> = Vec::new();
     let mut scroll_zones: Vec<ScrollZone> = Vec::new();

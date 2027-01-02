@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::compute_view::ComputeView;
 use crate::gpu::GpuCollector;
 use crate::gui::common::{
     launch_web_companion, now_ms, render_frame, ActionEffect, Canvas, DrawSurface, HitRect,
@@ -855,7 +856,11 @@ pub fn run_native_win_gui(
         paused_flag,
         focused_remote,
         ssh_mgr,
-        ui: UiState::new(probe_ssh),
+        ui: {
+            let mut ui = UiState::new(probe_ssh);
+            ui.compute = ComputeView::system();
+            ui
+        },
         hits: Vec::new(),
         hovers: Vec::new(),
         scroll_zones: Vec::new(),

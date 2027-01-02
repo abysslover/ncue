@@ -2092,6 +2092,11 @@ impl SshManager {
         self.probe_one_async_mode(alias, ProbeMode::Full);
     }
 
+    /// Refreshes host metrics only, without the full process list.
+    pub fn refresh_one(&self, alias: &str) {
+        self.probe_one_async_mode(alias, ProbeMode::Summary);
+    }
+
     fn probe_one_async_mode(&self, alias: &str, mode: ProbeMode) {
         if !is_valid_probe_target(alias) {
             return;

@@ -1,10 +1,17 @@
+pub mod broker;
+#[cfg(unix)]
+pub mod cache_sock;
+pub mod compute_cli;
+pub mod compute_view;
 pub mod embed;
 mod embed_font;
 pub mod gpu;
 pub mod gui;
 pub mod gui_sampler;
 pub mod json;
+pub mod policy;
 pub mod procfs;
+pub mod schedule;
 pub mod server;
 pub mod ssh;
 pub mod tree;
@@ -130,6 +137,9 @@ COMMANDS:
   ncue once | --once       One-shot full terminal snapshot & exit
   ncue json | --json       One-shot JSON snapshot & exit
   ncue --embed             Host tab protocol on stdin/stdout (no window or server)
+  ncue pool | pick         Resource broker: cached state / claim a CPU or GPU
+  ncue release | policy    Give a lease back / reserve hosts and GPUs (`ncue pool -h`)
+  ncue daemon [--fg]       Serve the broker socket without a window
   ncue version | -V        Show version
   ncue help | -h | --help  Show this help
 

@@ -10,6 +10,7 @@ use std::thread;
 
 use crate::embed_font as font;
 use crate::gui::common::*;
+use crate::compute_view::ComputeView;
 use crate::gui_sampler::Sampler;
 use crate::ssh::SshManager;
 
@@ -731,12 +732,16 @@ pub fn run_embed(
         light: options.light,
         ..Theme::default()
     };
+    #[cfg(unix)]
+    let _broker = crate::cache_sock::serve_from_dashboard(Arc::clone(&ssh));
+    let mut ui = UiState::new(probe_ssh);
+    ui.compute = ComputeView::system();
     let mut session = Session {
         options,
         theme,
         ssh,
         sampler,
-        ui: UiState::new(probe_ssh),
+        ui,
         hits: Vec::new(),
         hovers: Vec::new(),
         scroll_zones: Vec::new(),

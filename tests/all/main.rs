@@ -1,4 +1,5 @@
 mod cli;
+mod compute;
 mod embed;
 mod gui;
 mod http;

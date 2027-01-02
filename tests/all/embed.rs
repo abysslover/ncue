@@ -120,9 +120,13 @@ fn frame_of(rx: &Receiver<(u8, Vec<u8>)>, w: u32, corner: u32) {
 
 #[test]
 fn embed_session_speaks_the_protocol_end_to_end() {
+    let dir = std::env::temp_dir().join(format!("ncue-embed-{}", std::process::id()));
     let mut child = Command::new(env!("CARGO_BIN_EXE_ncue"))
         .args(["--embed", "--width", "800", "--height", "600", "--interval", "250"])
         .args(["--no-probe-ssh", "--ssh-config", "/nonexistent/ncue_embed_test"])
+        // Keeps the test off the socket and policy of the person running it.
+        .env("NCUE_CACHE_SOCK", dir.join("cache.sock"))
+        .env("NCUE_POLICY_PATH", dir.join("policy.json"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
