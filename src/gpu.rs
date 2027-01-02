@@ -182,6 +182,16 @@ impl GpuCollector {
     }
 
     pub fn sample(&mut self) -> (Vec<GpuInfo>, HashMap<u32, GpuPidUsage>) {
+        self.collect(true)
+    }
+
+    /// GPU cards without their process lists: skips the second, slower
+    /// `nvidia-smi` call so a first frame is not held back by it.
+    pub fn sample_cards(&mut self) -> (Vec<GpuInfo>, HashMap<u32, GpuPidUsage>) {
+        self.collect(false)
+    }
+
+    fn collect(&mut self, with_processes: bool) -> (Vec<GpuInfo>, HashMap<u32, GpuPidUsage>) {
         let can_try_nvidia = self
             .nvidia_backoff_until
             .map(|until| Instant::now() >= until)
@@ -201,6 +211,9 @@ impl GpuCollector {
                         parse_gpu_csv(&String::from_utf8_lossy(&gpu_out.stdout));
                     if !gpus.is_empty() {
                         self.nvidia_backoff_until = None;
+                        if !with_processes {
+                            return (gpus, HashMap::new());
+                        }
                         let mut pid_usage: HashMap<u32, GpuPidUsage> = HashMap::new();
                         let mut pmon_ok = false;
 

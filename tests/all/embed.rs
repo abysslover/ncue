@@ -199,3 +199,87 @@ fn every_palette_color_has_a_light_replacement() {
     }
     assert!(checked >= 40, "palette scan found only {checked} colors");
 }
+
+/// `ncue --embed` against a stand-in `nvidia-smi` whose process query is slow.
+#[cfg(unix)]
+struct SlowProcessQuery {
+    child: std::process::Child,
+    rx: Receiver<(u8, Vec<u8>)>,
+    dir: std::path::PathBuf,
+    spawned: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl SlowProcessQuery {
+    fn spawn(tag: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ncue-slow-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let smi = dir.join("nvidia-smi");
+        std::fs::write(
+            &smi,
+            "#!/bin/sh\ncase \"$1\" in\n\
+             --query-gpu=*) echo '0, Fake GPU, 7, 3, 100, 1000, 30, 10.0, 100.0, 30, GPU-x' ;;\n\
+             pmon) sleep 1.8; echo '    0     1    C    100     0    fake' ;;\n\
+             esac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&smi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var("PATH").unwrap_or_default();
+        let spawned = std::time::Instant::now();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ncue"))
+            // No periodic tick: every frame comes from the start-up collection.
+            .args(["--embed", "--width", "800", "--height", "600", "--interval", "60000"])
+            .args(["--no-probe-ssh", "--ssh-config", "/nonexistent/ncue_embed_test"])
+            .env("PATH", format!("{}:{path}", dir.display()))
+            .env("NCUE_CACHE_SOCK", dir.join("cache.sock"))
+            .env("NCUE_POLICY_PATH", dir.join("policy.json"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn embed");
+        let rx = packets(child.stdout.take().unwrap());
+        Self {
+            child,
+            rx,
+            dir,
+            spawned,
+        }
+    }
+
+    fn frame(&self) -> Vec<u8> {
+        wait(&self.rx, |kind, body| (kind != 3).then(|| body.to_vec()))
+    }
+
+    fn finish(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn embed_paints_before_the_slow_process_query_and_completes_it_without_waiting_a_tick() {
+    let embed = SlowProcessQuery::spawn("first");
+    let first = embed.frame();
+    let waited = embed.spawned.elapsed();
+    assert!(waited < Duration::from_millis(1500), "first frame took {waited:?}");
+    assert_ne!(embed.frame(), first, "the full collection repaints");
+    embed.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn embed_close_does_not_wait_for_a_collection_in_progress() {
+    let mut embed = SlowProcessQuery::spawn("close");
+    embed.frame();
+    std::thread::sleep(Duration::from_millis(600));
+    let asked = std::time::Instant::now();
+    writeln!(embed.child.stdin.take().unwrap(), r#"{{"op":"close"}}"#).unwrap();
+    assert_eq!(embed.child.wait().unwrap().code(), Some(0));
+    let waited = asked.elapsed();
+    assert!(waited < Duration::from_millis(500), "close took {waited:?}");
+    embed.finish();
+}

@@ -330,6 +330,7 @@ pub struct ProcCollector {
     pss_cache: HashMap<u32, PssCacheEntry>,
     pss_denied: HashMap<u32, (u64, Instant)>,
     pss_primed: bool,
+    pss_deferred: bool,
 }
 
 #[cfg(unix)]
@@ -371,7 +372,14 @@ impl ProcCollector {
             pss_cache: HashMap::with_capacity(256),
             pss_denied: HashMap::with_capacity(64),
             pss_primed: false,
+            pss_deferred: false,
         }
+    }
+
+    /// Gives the next sample only the per-tick PSS budget and leaves the large
+    /// initial pass to the one after, for callers that repaint.
+    pub fn defer_initial_pss(&mut self) {
+        self.pss_deferred = true;
     }
 
     pub fn prime(&mut self) {
@@ -630,7 +638,8 @@ impl ProcCollector {
             (true, true) => b.1.cmp(&a.1),
         });
 
-        let budget = Duration::from_millis(if self.pss_primed {
+        let deferred = std::mem::take(&mut self.pss_deferred);
+        let budget = Duration::from_millis(if deferred || self.pss_primed {
             PSS_STEADY_BUDGET_MS
         } else {
             PSS_INITIAL_BUDGET_MS
@@ -669,7 +678,7 @@ impl ProcCollector {
             }
         }
 
-        self.pss_primed = true;
+        self.pss_primed |= !deferred;
         // Prune exited or recycled PIDs to keep cache memory tiny and bounded
         self.pss_cache
             .retain(|pid, e| starttimes.get(pid).copied() == Some(e.starttime));

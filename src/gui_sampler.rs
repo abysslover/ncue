@@ -1,15 +1,23 @@
 //! Background telemetry sampler shared by the native X11 window and `--embed`.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::gpu::GpuCollector;
+use crate::gpu::{GpuCollector, GpuInfo, GpuPidUsage};
 use crate::gui::common::now_ms;
 use crate::procfs::{self_rss_kib, ProcCollector};
 use crate::ssh::SshManager;
 use crate::DashboardSnapshot;
+
+/// CPU usage needs two readings this far apart before the first frame.
+const PRIME_WINDOW: Duration = Duration::from_millis(90);
+/// Delay before the complete collection that follows the quick first one.
+const FOLLOW_UP_MS: u64 = 250;
+
+type GpuSample = (Vec<GpuInfo>, HashMap<u32, GpuPidUsage>);
 
 #[derive(Default)]
 struct Shared {
@@ -32,12 +40,13 @@ impl Shared {
 pub struct Sampler {
     snapshot: Arc<Mutex<DashboardSnapshot>>,
     shared: Arc<Shared>,
-    handle: Option<JoinHandle<()>>,
 }
 
 impl Sampler {
     /// Collects one snapshot synchronously, then keeps refreshing it every
-    /// `interval_ms`, calling `on_update` after each change. Dropping stops it.
+    /// `interval_ms`, calling `on_update` after each change. The first snapshot
+    /// has no GPU process lists and only partial PSS; a complete one follows
+    /// shortly. Dropping stops it.
     pub fn start(
         interval_ms: u64,
         ssh: Arc<SshManager>,
@@ -52,9 +61,14 @@ impl Sampler {
         } else {
             ssh.probe_active_async();
         }
-        thread::sleep(Duration::from_millis(90));
-        let mut collect = move |ssh: &SshManager| {
-            let (gpus, gpu_pids) = gpu.sample();
+        // The first snapshot feeds the first frame, so it skips the slow parts
+        // (GPU process lists, the full PSS pass); the thread fills them in next.
+        #[cfg(unix)]
+        proc.defer_initial_pss();
+        let primed = Instant::now();
+        let first_gpu = gpu.sample_cards();
+        thread::sleep(PRIME_WINDOW.saturating_sub(primed.elapsed()));
+        let mut collect = move |ssh: &SshManager, (gpus, gpu_pids): GpuSample| {
             let local = proc.sample(&gpu_pids);
             DashboardSnapshot {
                 timestamp_ms: now_ms(),
@@ -65,11 +79,12 @@ impl Sampler {
                 nodes: ssh.snapshot_list(),
             }
         };
-        let snapshot = Arc::new(Mutex::new(collect(&ssh)));
+        let snapshot = Arc::new(Mutex::new(collect(&ssh, first_gpu)));
         let shared = Arc::new(Shared::default());
+        let mut next_wait_ms = interval_ms.min(FOLLOW_UP_MS);
         let thread_snapshot = Arc::clone(&snapshot);
         let state = Arc::clone(&shared);
-        let handle = thread::Builder::new()
+        thread::Builder::new()
             .name("ncue-gui-poll".into())
             .stack_size(512 * 1024)
             .spawn(move || {
@@ -86,7 +101,13 @@ impl Sampler {
                             } else {
                                 state
                                     .signal
-                                    .wait_timeout(wake, Duration::from_millis(interval_ms))
+                                    .wait_timeout(
+                                        wake,
+                                        Duration::from_millis(std::mem::replace(
+                                            &mut next_wait_ms,
+                                            interval_ms,
+                                        )),
+                                    )
                                     .unwrap()
                                     .0
                             };
@@ -120,17 +141,16 @@ impl Sampler {
                         }
                         last_focused_probe = Instant::now();
                     }
-                    let next = collect(&ssh);
+                    let next = collect(&ssh, gpu.sample());
+                    if state.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
                     *thread_snapshot.lock().unwrap() = next;
                     on_update();
                 }
             })
             .map_err(|e| format!("failed to spawn sampler: {e}"))?;
-        Ok(Self {
-            snapshot,
-            shared,
-            handle: Some(handle),
-        })
+        Ok(Self { snapshot, shared })
     }
 
     pub fn snapshot(&self) -> MutexGuard<'_, DashboardSnapshot> {
@@ -159,9 +179,8 @@ impl Sampler {
 impl Drop for Sampler {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
+        // Not joined: a collection in progress can take over a second, and a
+        // closing window or tab must not wait for it. The thread then exits.
         self.shared.notify();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
     }
 }
