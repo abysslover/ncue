@@ -318,6 +318,7 @@ pub struct ProcCollector {
     user_cache: HashMap<u32, String>,
     cached_storage: Vec<StorageMount>,
     storage_refreshed_at: Option<Instant>,
+    defer_initial_details: bool,
 }
 
 impl ProcCollector {
@@ -376,7 +377,14 @@ impl ProcCollector {
             user_cache: HashMap::with_capacity(256),
             cached_storage: Vec::new(),
             storage_refreshed_at: None,
+            defer_initial_details: false,
         }
+    }
+
+    /// Skips slow per-process PEB/SID lookups on the very next `sample` so the
+    /// first GUI or `--embed` frame paints immediately; the follow-up tick fills them in.
+    pub fn defer_initial_details(&mut self) {
+        self.defer_initial_details = true;
     }
 
     pub fn prime(&mut self) {
@@ -421,8 +429,9 @@ impl ProcCollector {
         let mem = read_meminfo();
         let uptime_sec = unsafe { GetTickCount64() } / 1000;
 
+        let fast_first = std::mem::replace(&mut self.defer_initial_details, false);
         let (mut all_procs, new_ticks, proc_total, proc_running) =
-            self.scan_processes(elapsed_sec, mem.total_kib, gpu_pid_usage);
+            self.scan_processes(elapsed_sec, mem.total_kib, gpu_pid_usage, fast_first);
         self.prev_proc_ticks = new_ticks;
         self.prev_instant = Some(now);
 
@@ -464,6 +473,7 @@ impl ProcCollector {
         elapsed_sec: f64,
         mem_total_kib: u64,
         gpu_pid_usage: &HashMap<u32, GpuPidUsage>,
+        fast_first: bool,
     ) -> (Vec<ProcessInfo>, HashMap<u32, u64>, u32, u32) {
         let mut procs = Vec::with_capacity(384);
         let mut new_ticks = HashMap::with_capacity(512);
@@ -510,10 +520,15 @@ impl ProcCollector {
                     let mut cwd = String::new();
                     let mut user = self.user_cache.get(&pid).cloned();
 
-                    // Try query + VM_READ first (for cmdline & cwd), fallback to query-only
-                    let mut has_vm_read = true;
-                    let mut h = unsafe {
-                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid)
+                    // Try query + VM_READ first (for cmdline & cwd), fallback to query-only.
+                    // On the quick first paint, skip VM_READ and SID lookup to keep startup fast.
+                    let mut has_vm_read = !fast_first;
+                    let mut h = if has_vm_read {
+                        unsafe {
+                            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid)
+                        }
+                    } else {
+                        std::ptr::null_mut()
                     };
                     if h.is_null() {
                         has_vm_read = false;
@@ -558,9 +573,13 @@ impl ProcCollector {
                         }
 
                         if cmdline.is_empty() {
-                            cmdline = query_image_path(h).unwrap_or_else(|| raw_exe.clone());
+                            cmdline = if fast_first {
+                                raw_exe.clone()
+                            } else {
+                                query_image_path(h).unwrap_or_else(|| raw_exe.clone())
+                            };
                         }
-                        if user.is_none() {
+                        if user.is_none() && !fast_first {
                             let u = lookup_process_user(h).unwrap_or_else(|| "SYSTEM".to_string());
                             self.user_cache.insert(pid, u.clone());
                             user = Some(u);

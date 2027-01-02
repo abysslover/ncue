@@ -2140,6 +2140,8 @@ mod tests {
             status: "online".into(),
             latency_ms: 12,
             hostname: "gpu-box".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
             kernel: "6.8".into(),
             cpu_model: String::new(),
             uptime_sec: 3600,

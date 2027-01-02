@@ -62,9 +62,11 @@ impl Sampler {
             ssh.probe_active_async();
         }
         // The first snapshot feeds the first frame, so it skips the slow parts
-        // (GPU process lists, the full PSS pass); the thread fills them in next.
+        // (GPU process lists, the full PSS/PEB pass); the thread fills them in next.
         #[cfg(unix)]
         proc.defer_initial_pss();
+        #[cfg(windows)]
+        proc.defer_initial_details();
         let primed = Instant::now();
         let first_gpu = gpu.sample_cards();
         thread::sleep(PRIME_WINDOW.saturating_sub(primed.elapsed()));

@@ -15,6 +15,8 @@ fn blank_remote(alias: &str) -> RemoteNodeSnapshot {
         status: "idle".to_string(),
         latency_ms: 0,
         hostname: String::new(),
+        os: String::new(),
+        arch: String::new(),
         kernel: String::new(),
         cpu_model: String::new(),
         uptime_sec: 0,

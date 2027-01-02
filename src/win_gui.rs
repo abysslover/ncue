@@ -1,19 +1,15 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
 
 use crate::compute_view::ComputeView;
-use crate::gpu::GpuCollector;
 use crate::gui::common::{
-    launch_web_companion, now_ms, render_frame, ActionEffect, Canvas, DrawSurface, HitRect,
-    HoverZone, NavKey, ScrollZone, UiState, BG,
+    launch_web_companion, render_frame, ActionEffect, Canvas, DrawSurface, HitRect, HoverZone,
+    NavKey, ScrollZone, UiState, BG,
 };
 use crate::gui::{caller_xy_from_env, select_target_monitor, MonitorRect};
-use crate::procfs::{self_rss_kib, ProcCollector};
+use crate::gui_sampler::Sampler;
 use crate::ssh::SshManager;
-use crate::DashboardSnapshot;
 
 type Hwnd = *mut c_void;
 type Hdc = *mut c_void;
@@ -77,6 +73,7 @@ const WM_LBUTTONDOWN: Uint = 0x0201;
 const WM_MOUSEWHEEL: Uint = 0x020A;
 const WM_MOUSELEAVE: Uint = 0x02A3;
 const WM_DPICHANGED: Uint = 0x02E0;
+const WM_APP_SAMPLE: Uint = 0x8001;
 
 const VK_BACK: usize = 0x08;
 const VK_RETURN: usize = 0x0D;
@@ -420,10 +417,8 @@ impl Drop for GdiCache {
 }
 
 struct AppContext {
-    snap: Arc<Mutex<DashboardSnapshot>>,
+    sampler: Sampler,
     dirty: Arc<AtomicBool>,
-    paused_flag: Arc<AtomicBool>,
-    focused_remote: Arc<Mutex<Option<String>>>,
     ssh_mgr: Arc<SshManager>,
     ui: UiState,
     hits: Vec<HitRect>,
@@ -758,83 +753,18 @@ pub fn run_native_win_gui(
     };
     enable_dpi_awareness();
 
-    let mut proc = ProcCollector::new();
-    let mut gpu = GpuCollector::new();
-    proc.prime();
-    if probe_ssh {
-        ssh_mgr.probe_all_async();
-    } else {
-        ssh_mgr.probe_active_async();
-    }
-    thread::sleep(Duration::from_millis(90));
-    let (init_gpus, init_gpu_pids) = gpu.sample();
-    let init_local = proc.sample(&init_gpu_pids);
-    let init_snap = DashboardSnapshot {
-        timestamp_ms: now_ms(),
-        interval_ms,
-        self_rss_kib: self_rss_kib(),
-        local: init_local,
-        gpus: init_gpus,
-        nodes: ssh_mgr.snapshot_list(),
-    };
-
-    let shared_snap = Arc::new(Mutex::new(init_snap));
     let dirty = Arc::new(AtomicBool::new(true));
-    let paused_flag = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::new(AtomicBool::new(false));
-    let focused_remote: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-
-    // Background telemetry sampler
-    let sampler_snap = Arc::clone(&shared_snap);
     let sampler_dirty = Arc::clone(&dirty);
-    let sampler_paused = Arc::clone(&paused_flag);
-    let sampler_stop = Arc::clone(&stop_flag);
-    let sampler_ssh = Arc::clone(&ssh_mgr);
-    let sampler_remote = Arc::clone(&focused_remote);
-    let sampler_handle = thread::Builder::new()
-        .name("ncue-gui-poll".into())
-        .stack_size(512 * 1024)
-        .spawn(move || {
-            let mut last_disc = Instant::now();
-            let mut last_active_probe = Instant::now();
-            let mut last_focused_probe = Instant::now() - Duration::from_secs(10);
-            while !sampler_stop.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(interval_ms));
-                if sampler_stop.load(Ordering::Relaxed) {
-                    break;
-                }
-                if sampler_paused.load(Ordering::Relaxed) {
-                    continue;
-                }
-                if last_disc.elapsed() >= Duration::from_secs(5) {
-                    sampler_ssh.refresh_discovery();
-                    last_disc = Instant::now();
-                }
-                if last_active_probe.elapsed() >= Duration::from_secs(12) {
-                    sampler_ssh.probe_active_async();
-                    last_active_probe = Instant::now();
-                }
-                if last_focused_probe.elapsed() >= Duration::from_secs(3) {
-                    if let Some(ref alias) = *sampler_remote.lock().unwrap() {
-                        sampler_ssh.probe_viewed_async(alias);
-                    }
-                    last_focused_probe = Instant::now();
-                }
-                let (gpus, gpu_pids) = gpu.sample();
-                let local = proc.sample(&gpu_pids);
-                let next = DashboardSnapshot {
-                    timestamp_ms: now_ms(),
-                    interval_ms,
-                    self_rss_kib: self_rss_kib(),
-                    local,
-                    gpus,
-                    nodes: sampler_ssh.snapshot_list(),
-                };
-                *sampler_snap.lock().unwrap() = next;
-                sampler_dirty.store(true, Ordering::Release);
+    let sampler = Sampler::start(interval_ms, Arc::clone(&ssh_mgr), probe_ssh, move || {
+        sampler_dirty.store(true, Ordering::Release);
+        let raw = ACTIVE_HWND.load(Ordering::Acquire);
+        if raw != 0 {
+            unsafe {
+                let _ = PostMessageW(raw as Hwnd, WM_APP_SAMPLE, 0, 0);
             }
-        })
-        .map_err(|e| format!("failed to spawn sampler: {e}"))?;
+        }
+    })?;
+    let _broker = crate::cache_sock::serve_from_dashboard(Arc::clone(&ssh_mgr));
 
     let init_dpi = query_dpi_for_window(std::ptr::null_mut());
     let font_reg = make_mono_font(scale_dim(15, init_dpi), FW_NORMAL);
@@ -851,10 +781,8 @@ pub fn run_native_win_gui(
     };
 
     let mut ctx = Box::new(AppContext {
-        snap: shared_snap,
+        sampler,
         dirty,
-        paused_flag,
-        focused_remote,
         ssh_mgr,
         ui: {
             let mut ui = UiState::new(probe_ssh);
@@ -897,10 +825,8 @@ pub fn run_native_win_gui(
     };
 
     if unsafe { RegisterClassExW(&wc) } == 0 {
-        stop_flag.store(true, Ordering::Relaxed);
         ctx.destroy_fonts();
         ctx.gdi.clear();
-        let _ = sampler_handle.join();
         return Err("RegisterClassExW failed".to_string());
     }
 
@@ -947,10 +873,8 @@ pub fn run_native_win_gui(
     };
 
     if hwnd.is_null() {
-        stop_flag.store(true, Ordering::Relaxed);
         ctx.destroy_fonts();
         ctx.gdi.clear();
-        let _ = sampler_handle.join();
         return Err("CreateWindowExW failed".to_string());
     }
 
@@ -989,7 +913,6 @@ pub fn run_native_win_gui(
     }
 
     ACTIVE_HWND.store(0, Ordering::Release);
-    stop_flag.store(true, Ordering::Relaxed);
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), 0);
         let _ = KillTimer(hwnd, 1);
@@ -998,21 +921,21 @@ pub fn run_native_win_gui(
         ctx.destroy_fonts();
         ctx.gdi.clear();
     }
-    let _ = sampler_handle.join();
     Ok(())
 }
 
 unsafe fn handle_effect(hwnd: Hwnd, ctx: &mut AppContext, eff: ActionEffect) {
     if let Some(paused) = eff.paused_changed {
-        ctx.paused_flag.store(paused, Ordering::Relaxed);
+        ctx.sampler.set_paused(paused);
     }
     if eff.focused_remote_changed {
-        *ctx.focused_remote.lock().unwrap() = ctx.ui.active_remote_owned();
+        ctx.sampler.set_focused_remote(ctx.ui.active_remote_owned());
     }
     if eff.launch_web {
         launch_web_companion();
     }
     if eff.force_refresh {
+        ctx.sampler.refresh_now();
         ctx.dirty.store(true, Ordering::Release);
     }
     if eff.quit {
@@ -1081,7 +1004,7 @@ unsafe extern "system" fn wnd_proc(
             }
             DefWindowProcW(hwnd, msg, wp, lp)
         }
-        WM_TIMER => {
+        WM_TIMER | WM_APP_SAMPLE => {
             if ctx.dirty.swap(false, Ordering::Acquire) {
                 InvalidateRect(hwnd, std::ptr::null(), 0);
             }
@@ -1237,7 +1160,7 @@ unsafe extern "system" fn wnd_proc(
             let log_w = unscale_px(phys_w, ctx.dpi).max(1);
             let log_h = unscale_px(phys_h, ctx.dpi).max(1);
             {
-                let snap = ctx.snap.lock().unwrap();
+                let snap = ctx.sampler.snapshot();
                 let mut surf = WinSurface {
                     hdc: mem_dc,
                     dpi: ctx.dpi,

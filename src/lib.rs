@@ -1,5 +1,5 @@
 pub mod broker;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod cache_sock;
 pub mod compute_cli;
 pub mod compute_view;

@@ -174,6 +174,8 @@ pub struct RemoteNodeSnapshot {
     pub status: String, // "idle", "probing", "online", "offline"
     pub latency_ms: u64,
     pub hostname: String,
+    pub os: String,
+    pub arch: String,
     pub kernel: String,
     pub cpu_model: String,
     pub uptime_sec: u64,
@@ -212,6 +214,8 @@ impl RemoteNodeSnapshot {
             status: "idle".to_string(),
             latency_ms: 0,
             hostname: String::new(),
+            os: String::new(),
+            arch: String::new(),
             kernel: String::new(),
             cpu_model: String::new(),
             uptime_sec: 0,
@@ -250,6 +254,8 @@ impl RemoteNodeSnapshot {
             status: "idle".to_string(),
             latency_ms: 0,
             hostname: String::new(),
+            os: String::new(),
+            arch: String::new(),
             kernel: String::new(),
             cpu_model: String::new(),
             uptime_sec: 0,
@@ -326,6 +332,8 @@ impl RemoteNodeSnapshot {
         j.field_str("status", &self.status);
         j.field_u64("latency_ms", self.latency_ms);
         j.field_str("hostname", &self.hostname);
+        j.field_str("os", &self.os);
+        j.field_str("arch", &self.arch);
         j.field_str("kernel", &self.kernel);
         j.field_str("cpu_model", &self.cpu_model);
         j.field_u64("uptime_sec", self.uptime_sec);
@@ -459,6 +467,8 @@ const REMOTE_SESSION_SCRIPT: &str = r#"sh -c '
 export LC_ALL=C
 SEP=$(printf "\037")
 H=$(hostname 2>/dev/null || echo unknown)
+OS=$(uname -s 2>/dev/null || echo linux)
+ARCH=$(uname -m 2>/dev/null || echo "")
 K=$(uname -r 2>/dev/null || echo linux)
 NCPU=$(nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1)
 CPUM=$(awk -F: "/^(model name|Hardware)[ \t]*:/{sub(/^[ \t]+/,\"\",\$2); gsub(/\|/,\" \",\$2); print \$2; exit}" /proc/cpuinfo 2>/dev/null)
@@ -531,8 +541,9 @@ while IFS=" " read -r MODE WANT_DF; do
   MEM=$(awk "/^MemTotal:/{t=\$2} /^MemAvailable:/{a=\$2} /^MemFree:/{f=\$2} /^Buffers:/{b=\$2} /^Cached:/{c=\$2} /^SwapTotal:/{st=\$2} /^SwapFree:/{sf=\$2} END{if(a==0)a=f; printf \"%d|%d|%d|%d|%d|%d\", t-a, t, a, b+c, st-sf, st}" /proc/meminfo 2>/dev/null || echo "0|0|0|0|0|0")
   echo "META2|$H|$K|$U|$L|$CPU|$MEM|$NCPU"
   echo "CPUSTAT|$CPU_TICKS"
-  if [ "$FIRST" = "1" ] && [ -n "$CPUM" ]; then
-    echo "CPUMODEL|$CPUM"
+  if [ "$FIRST" = "1" ]; then
+    echo "SYSINFO|$OS|$ARCH"
+    [ -n "$CPUM" ] && echo "CPUMODEL|$CPUM"
   fi
   FIRST=0
   if [ "$WANT_DF" = "1" ]; then
@@ -1154,6 +1165,20 @@ fn parse_remote_probe_output_with_state(
             }
         } else if let Some(rest) = line.strip_prefix("CPUMODEL|") {
             snap.cpu_model = clean_cpu_model(rest);
+        } else if let Some(rest) = line.strip_prefix("SYSINFO|") {
+            let mut parts = rest.split('|');
+            if let Some(os) = parts.next() {
+                let norm = os.trim().to_ascii_lowercase();
+                if !norm.is_empty() {
+                    snap.os = norm;
+                }
+            }
+            if let Some(arch) = parts.next() {
+                let trimmed = arch.trim();
+                if !trimmed.is_empty() {
+                    snap.arch = trimmed.to_string();
+                }
+            }
         } else if line == "DF_BEGIN" {
             saw_df_section = true;
         } else if let Some(rest) = line.strip_prefix("GPU|") {
@@ -2764,10 +2789,11 @@ SLURM_NODE|inval-node|gpu|INVAL|0|16|0.0|0|64000|64000|0|2|gpu:2
         let mut prev_ticks = None;
         let mut last_df = 0;
 
-        // Tick 1 (cold): carries CPUMODEL, CPUSTAT baseline, and DF_BEGIN + DF
+        // Tick 1 (cold): carries SYSINFO, CPUMODEL, CPUSTAT baseline, and DF_BEGIN + DF
         let tick1 = concat!(
             "META2|warm-01|6.8.0|1000|0.20|0.20|0.20|5.0|4000000|64000000|60000000|1000000|0|0|16\n",
             "CPUSTAT|1000|10000\n",
+            "SYSINFO|Linux|x86_64\n",
             "CPUMODEL|AMD EPYC 7352 24-Core Processor\n",
             "DF_BEGIN\n",
             "DF\x1f/dev/nvme0n1p1\x1fext4\x1f500000000\x1f100000000\x1f400000000\x1f/\n",
@@ -2775,12 +2801,14 @@ SLURM_NODE|inval-node|gpu|INVAL|0|16|0.0|0|64000|64000|0|2|gpu:2
         parse_remote_probe_output_with_state(tick1, &mut snap, &mut prev_ticks, 10_000, &mut last_df)
             .expect("tick1");
         assert_eq!(snap.cpu_pct, 5.0);
+        assert_eq!(snap.os, "linux");
+        assert_eq!(snap.arch, "x86_64");
         assert_eq!(snap.cpu_model, "AMD EPYC 7352 24-Core");
         assert_eq!(snap.storage.len(), 1);
         assert_eq!(last_df, 10_000);
         assert_eq!(prev_ticks, Some((1000, 10000)));
 
-        // Tick 2 (warm, WANT_DF=0, no CPUMODEL): CPUSTAT delta computes exact 37.5%, preserves model & df
+        // Tick 2 (warm, WANT_DF=0, no CPUMODEL): CPUSTAT delta computes exact 37.5%, preserves os/arch/model & df
         let tick2 = concat!(
             "META2|warm-01|6.8.0|1003|0.50|0.30|0.20|0.0|4100000|64000000|59900000|1000000|0|0|16\n",
             "CPUSTAT|1300|10800\n",
@@ -2788,6 +2816,8 @@ SLURM_NODE|inval-node|gpu|INVAL|0|16|0.0|0|64000|64000|0|2|gpu:2
         parse_remote_probe_output_with_state(tick2, &mut snap, &mut prev_ticks, 13_000, &mut last_df)
             .expect("tick2");
         assert!((snap.cpu_pct - 37.5).abs() < 1e-6);
+        assert_eq!(snap.os, "linux");
+        assert_eq!(snap.arch, "x86_64");
         assert_eq!(snap.cpu_model, "AMD EPYC 7352 24-Core");
         assert_eq!(snap.storage.len(), 1);
         assert_eq!(last_df, 10_000);

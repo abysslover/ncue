@@ -13,19 +13,23 @@ pub const COMMANDS: [&str; 5] = ["pool", "pick", "release", "policy", "daemon"];
 
 const USAGE: &str = "\
 Resource broker (answers are JSON):
-  ncue pool                              Cached CPU/GPU state, reservations, leases
-  ncue pick --kind gpu|cpu [--vram-gb N] [--cores N] [--host H]
-            [--claim] [--owner ID] [--ttl-secs N] [--purpose TEXT]
+  ncue pool                              Cached HW spec, CPU/GPU/RAM/storage, reservations, leases
+  ncue pick --kind gpu|cpu [--vram-gb N] [--ram-gb N] [--cores N] [--storage-gb N]
+            [--host H] [--role R] [--gpu-model TEXT] [--strategy spread|pack|best-fit]
+            [--allow-slurm] [--claim] [--owner ID] [--ttl-secs N] [--purpose TEXT]
   ncue release [--owner ID] [--lease LEASE_ID]
   ncue policy list
   ncue policy reserve|unreserve --host H [--gpu N] [--reason TEXT]
   ncue policy block|unblock --host H [--reason TEXT]
                                          No automatic SSH connection to H
                                          from windows, tabs or the broker
-  ncue daemon [--fg]                     Serve the cache socket (exits after 30 idle minutes)
+  ncue policy role --host H --role NAME  Set an explicit role label on H
+  ncue policy unrole --host H            Clear the explicit role label on H
+  ncue daemon [--fg]                     Serve the broker IPC endpoint (exits after 30 idle minutes)
 
 OPTIONS:
   --owner defaults to $LICO_SESSION. `local` names this machine.
+  --strategy defaults to `spread` (spreads leases across eligible nodes).
   --ssh-config <PATH>, --nodes <H1,H2>, --no-ssh   Which hosts a new broker watches";
 
 #[derive(Default)]
@@ -34,8 +38,13 @@ struct Options {
     action: Option<String>,
     kind: Option<String>,
     vram_gb: Option<f64>,
+    ram_gb: Option<f64>,
+    storage_gb: Option<f64>,
     cores: Option<u64>,
     host: Option<String>,
+    role: Option<String>,
+    gpu_model: Option<String>,
+    strategy: Option<String>,
     gpu: Option<u64>,
     reason: Option<String>,
     owner: Option<String>,
@@ -43,6 +52,7 @@ struct Options {
     purpose: Option<String>,
     lease: Option<String>,
     claim: bool,
+    allow_slurm: bool,
     fg: bool,
     no_ssh: bool,
     ssh_config: Option<String>,
@@ -71,12 +81,18 @@ fn parse_options(args: &[String]) -> Result<Option<Options>, String> {
             // Output is always JSON.
             "--json" => {}
             "--claim" => o.claim = true,
+            "--allow-slurm" => o.allow_slurm = true,
             "--fg" => o.fg = true,
             "--no-ssh" => o.no_ssh = true,
             "--kind" => o.kind = Some(value()?),
             "--vram-gb" => o.vram_gb = Some(number(arg, &value()?)?),
+            "--ram-gb" => o.ram_gb = Some(number(arg, &value()?)?),
+            "--storage-gb" => o.storage_gb = Some(number(arg, &value()?)?),
             "--cores" => o.cores = Some(number(arg, &value()?)?),
             "--host" => o.host = Some(value()?),
+            "--role" => o.role = Some(value()?),
+            "--gpu-model" => o.gpu_model = Some(value()?),
+            "--strategy" => o.strategy = Some(value()?),
             "--gpu" => o.gpu = Some(number(arg, &value()?)?),
             "--reason" => o.reason = Some(value()?),
             "--owner" => o.owner = Some(value()?),
@@ -102,7 +118,9 @@ fn request_line(o: &Options) -> Result<String, String> {
         ("policy", Some("list")) => "policy_list",
         ("policy", Some("reserve" | "unreserve")) => "policy_set",
         ("policy", Some("block" | "unblock")) if o.gpu.is_none() => "policy_set",
-        _ => return Err("use: ncue policy list|reserve|unreserve|block|unblock".to_string()),
+        ("policy", Some("role")) if o.gpu.is_none() && o.role.is_some() => "policy_set",
+        ("policy", Some("unrole")) if o.gpu.is_none() => "policy_set",
+        _ => return Err("use: ncue policy list|reserve|unreserve|block|unblock|role|unrole".to_string()),
     };
     let owner = o.owner.clone().or_else(|| {
         std::env::var("LICO_SESSION")
@@ -115,6 +133,9 @@ fn request_line(o: &Options) -> Result<String, String> {
     for (key, value) in [
         ("kind", &o.kind),
         ("host", &o.host),
+        ("role", &o.role),
+        ("gpu_model", &o.gpu_model),
+        ("strategy", &o.strategy),
         ("reason", &o.reason),
         ("owner", &owner),
         ("purpose", &o.purpose),
@@ -129,15 +150,25 @@ fn request_line(o: &Options) -> Result<String, String> {
             j.field_u64(key, v);
         }
     }
-    if let Some(v) = o.vram_gb {
-        j.field_f64_2("vram_gb", v);
+    for (key, value) in [
+        ("vram_gb", o.vram_gb),
+        ("ram_gb", o.ram_gb),
+        ("storage_gb", o.storage_gb),
+    ] {
+        if let Some(v) = value {
+            j.field_f64_2(key, v);
+        }
     }
     if op == "pick" {
         j.field_bool("claim", o.claim);
+        if o.allow_slurm {
+            j.field_bool("allow_slurm", true);
+        }
     }
     match o.action.as_deref() {
         Some(a @ ("reserve" | "unreserve")) => j.field_bool("reserved", a == "reserve"),
         Some(a @ ("block" | "unblock")) => j.field_bool("blocked", a == "block"),
+        Some("unrole") => j.field_bool("clear_role", true),
         _ => {}
     }
     j.obj_end();
@@ -173,10 +204,13 @@ fn one_shot(o: &Options, line: &str) -> String {
     Broker::new(ssh, policy, lease_path(), false).handle(line)
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod transport {
     use std::io::ErrorKind;
+    #[cfg(unix)]
     use std::os::unix::process::CommandExt;
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::Arc;
@@ -198,9 +232,6 @@ mod transport {
     }
 
     fn spawn_daemon(o: &Options) -> std::io::Result<()> {
-        extern "C" {
-            fn setsid() -> i32;
-        }
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.args(["daemon", "--fg"]);
         if let Some(p) = &o.ssh_config {
@@ -212,16 +243,28 @@ mod transport {
         if o.no_ssh {
             cmd.arg("--no-ssh");
         }
-        cmd.current_dir("/")
-            .stdin(Stdio::null())
+        cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: setsid is async-signal-safe and touches no memory.
-        unsafe {
-            cmd.pre_exec(|| {
-                let _ = setsid();
-                Ok(())
-            });
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn setsid() -> i32;
+            }
+            cmd.current_dir("/");
+            // SAFETY: setsid is async-signal-safe and touches no memory.
+            unsafe {
+                cmd.pre_exec(|| {
+                    let _ = setsid();
+                    Ok(())
+                });
+            }
+        }
+        #[cfg(windows)]
+        {
+            // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+            const DETACHED_FLAGS: u32 = 0x0000_0008 | 0x0000_0200 | 0x0800_0000;
+            cmd.creation_flags(DETACHED_FLAGS);
         }
         cmd.spawn().map(drop)
     }
@@ -298,7 +341,7 @@ mod transport {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod transport {
     use super::{one_shot, Options};
 
@@ -307,7 +350,7 @@ mod transport {
     }
 
     pub fn daemon(_: &Options) -> i32 {
-        eprintln!("ncue daemon: needs Unix domain sockets");
+        eprintln!("ncue daemon: unsupported platform");
         1
     }
 }

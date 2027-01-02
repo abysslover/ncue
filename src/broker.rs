@@ -10,10 +10,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crate::gpu::GpuCollector;
 use crate::json::{parse, Json, Value};
 use crate::policy::{self, Policy};
-use crate::procfs::ProcCollector;
+use crate::procfs::{ProcCollector, StorageMount};
 use crate::schedule::{
-    aliases, free_cores, load_leases, save_leases, select, Choice, GpuState, HostState, Kind, Lease,
-    Request, Skip, DEFAULT_TTL_SECS, MAX_TTL_SECS,
+    active_lease_count, aliases, free_cores, free_mem_mib, load_leases, save_leases, select,
+    select_slurm, Choice, GpuState, HostState, Kind, Lease, Request, Skip, SlurmNodeSpec,
+    SlurmRecommendation, StorageSpec, Strategy, DEFAULT_TTL_SECS, MAX_TTL_SECS,
 };
 use crate::ssh::{RemoteNodeSnapshot, SshManager};
 
@@ -56,9 +57,16 @@ pub fn socket_path() -> PathBuf {
         if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
             return PathBuf::from(xdg).join("ncue/cache.sock");
         }
-        PathBuf::from(format!("/tmp/ncue-{uid}/cache.sock"))
+        std::env::temp_dir().join(format!("ncue-{uid}/cache.sock"))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local_app).join("ncue").join("cache.sock");
+        }
+        std::env::temp_dir().join("ncue").join("cache.sock")
+    }
+    #[cfg(not(any(unix, windows)))]
     std::env::temp_dir().join("ncue/cache.sock")
 }
 
@@ -82,6 +90,34 @@ fn field_opt_str(j: &mut Json, key: &str, value: Option<&str>) {
     match value {
         Some(v) => j.str_val(v),
         None => j.null_val(),
+    }
+}
+
+fn storage_specs(mounts: &[StorageMount]) -> Vec<StorageSpec> {
+    mounts
+        .iter()
+        .map(|m| StorageSpec {
+            mount: m.mount.clone(),
+            fs_type: m.fs_type.clone(),
+            total_mib: m.total_kib / 1024,
+            avail_mib: m.avail_kib / 1024,
+        })
+        .collect()
+}
+
+fn inferred_role(host: &str, gpu_count: usize, is_slurm: bool, is_jump: bool) -> String {
+    if is_slurm {
+        "slurm-head".to_string()
+    } else if is_jump {
+        "jump-node".to_string()
+    } else if gpu_count >= 2 {
+        "gpu-server".to_string()
+    } else if gpu_count == 1 {
+        "gpu-node".to_string()
+    } else if host == LOCAL_HOST {
+        "workstation".to_string()
+    } else {
+        "cpu-node".to_string()
     }
 }
 
@@ -118,15 +154,24 @@ impl LocalProbe {
             0 => thread::available_parallelism().map_or(1, |n| n.get()),
             n => n,
         };
+        let gpu_states: Vec<GpuState> = gpus.iter().map(gpu_state).collect();
         let state = HostState {
             host: LOCAL_HOST.to_string(),
             machine: snap.hostname.clone(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            kernel: snap.kernel.clone(),
+            cpu_model: snap.cpu_model.clone(),
+            role: inferred_role(LOCAL_HOST, gpu_states.len(), false, false),
             reachable: true,
             age_ms: 0,
             cpu_total: cores as u32,
             cpu_busy_pct: snap.cpu_total_pct,
+            mem_total_mib: snap.mem.total_kib / 1024,
             mem_avail_mib: snap.mem.available_kib / 1024,
-            gpus: gpus.iter().map(gpu_state).collect(),
+            storage: storage_specs(&snap.storage),
+            gpus: gpu_states,
+            slurm_nodes: Vec::new(),
             unschedulable: None,
         };
         self.cached = Some((Instant::now(), state.clone()));
@@ -141,6 +186,9 @@ fn gpu_state(g: &crate::gpu::GpuInfo) -> GpuState {
         vram_total_mib: g.mem_total_mib,
         vram_free_mib: g.mem_total_mib.saturating_sub(g.mem_used_mib),
         util_pct: g.util_pct,
+        temp_c: g.temp_c,
+        power_w: g.power_w,
+        power_limit_w: g.power_limit_w,
     }
 }
 
@@ -151,16 +199,59 @@ fn remote_state(n: &RemoteNodeSnapshot, now_ms: u64, blocked: bool) -> HostState
     } else {
         n.mem_total_kib.saturating_sub(n.mem_used_kib)
     };
+    let os = if !n.os.is_empty() {
+        n.os.clone()
+    } else if n.mem_total_kib > 0 {
+        "linux".to_string()
+    } else {
+        String::new()
+    };
     HostState {
         host: n.alias.clone(),
         machine: n.hostname.clone(),
+        os,
+        arch: n.arch.clone(),
+        kernel: n.kernel.clone(),
+        cpu_model: n.cpu_model.clone(),
+        role: inferred_role(&n.alias, n.gpus.len(), n.slurm.is_some(), n.jump_host.is_some()),
         reachable: !blocked && n.status == "online" && age_ms <= REMOTE_FRESH_MS,
         age_ms,
         // A host never probed has no known size.
         cpu_total: if n.updated_ms == 0 { 0 } else { n.cpu_count },
         cpu_busy_pct: n.cpu_pct,
+        mem_total_mib: n.mem_total_kib / 1024,
         mem_avail_mib: available / 1024,
+        storage: storage_specs(&n.storage),
         gpus: n.gpus.iter().map(gpu_state).collect(),
+        slurm_nodes: n
+            .slurm
+            .as_ref()
+            .map(|sl| {
+                sl.nodes
+                    .iter()
+                    .map(|sn| {
+                        let mem_alloc_free = sn.mem_total_mib.saturating_sub(sn.mem_alloc_mib);
+                        let mem_free = if sn.mem_free_mib > 0 {
+                            sn.mem_free_mib.min(mem_alloc_free)
+                        } else {
+                            mem_alloc_free
+                        };
+                        SlurmNodeSpec {
+                            name: sn.name.clone(),
+                            partitions: sn.partitions.clone(),
+                            state: sn.state.clone(),
+                            cpu_total: sn.cpu_total,
+                            cpu_free: sn.cpu_total.saturating_sub(sn.cpu_alloc),
+                            mem_total_mib: sn.mem_total_mib,
+                            mem_free_mib: mem_free,
+                            gpu_total: sn.gpu_total,
+                            gpu_free: sn.gpu_total.saturating_sub(sn.gpu_used),
+                            gres: sn.gres.clone(),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
         unschedulable: if blocked {
             Some("on the no-connect list")
         } else if n.slurm.is_some() {
@@ -355,7 +446,7 @@ impl Broker {
             Err(_) => Vec::new(),
         };
 
-        let mut j = Json::with_capacity(8 * 1024);
+        let mut j = Json::with_capacity(12 * 1024);
         j.obj_begin();
         j.field_bool("ok", true);
         j.field_bool("cached", self.claims);
@@ -375,9 +466,17 @@ impl Broker {
                 Err(_) => Some("policy_invalid".to_string()),
             };
             let host_reason = reason(None);
+            let role = host.effective_role(&policy, &hosts);
+            let mem_free = free_mem_mib(host, &leases);
+            let lease_count = active_lease_count(host, &leases);
             j.obj_begin();
             j.field_str("host", &host.host);
             j.field_str("machine", &host.machine);
+            j.field_str("os", &host.os);
+            j.field_str("arch", &host.arch);
+            j.field_str("kernel", &host.kernel);
+            j.field_str("role", role);
+            j.field_str("cpu_model", &host.cpu_model);
             j.field_bool("reachable", host.reachable);
             j.field_u64("age_ms", host.age_ms);
             j.field_bool("reserved", host_reason.is_some());
@@ -387,15 +486,24 @@ impl Broker {
             j.field_u64("cpu_usable", u64::from(policy.usable_cores(host.cpu_total)));
             j.field_u64("cpu_free", u64::from(free_cores(host, &policy, &leases)));
             j.field_f64("cpu_busy_pct", host.cpu_busy_pct);
+            j.field_u64("mem_total_mib", host.mem_total_mib);
             j.field_u64("mem_avail_mib", host.mem_avail_mib);
+            j.field_u64("mem_free_mib", mem_free);
+            j.field_u64("active_leases", u64::from(lease_count));
+            j.field_arr_begin("storage");
+            for s in &host.storage {
+                j.obj_begin();
+                j.field_str("mount", &s.mount);
+                j.field_str("fs_type", &s.fs_type);
+                j.field_u64("total_mib", s.total_mib);
+                j.field_u64("avail_mib", s.avail_mib);
+                j.obj_end();
+            }
+            j.arr_end();
             j.field_arr_begin("gpus");
             for gpu in &host.gpus {
                 let gpu_reason = reason(Some(gpu.index)).or_else(|| host_reason.clone());
-                let machine = if host.machine.is_empty() {
-                    &host.host
-                } else {
-                    &host.machine
-                };
+                let machine = host.machine_key();
                 let lease = leases
                     .iter()
                     .find(|l| l.on_machine(machine) && l.gpu_index == Some(gpu.index));
@@ -405,6 +513,9 @@ impl Broker {
                 j.field_u64("vram_total_mib", gpu.vram_total_mib);
                 j.field_u64("vram_free_mib", gpu.vram_free_mib);
                 j.field_u64("util_pct", u64::from(gpu.util_pct));
+                j.field_u64("temp_c", u64::from(gpu.temp_c));
+                j.field_f64("power_w", gpu.power_w);
+                j.field_f64("power_limit_w", gpu.power_limit_w);
                 j.field_bool("reserved", gpu_reason.is_some());
                 field_opt_str(&mut j, "reserve_reason", gpu_reason.as_deref());
                 field_opt_str(&mut j, "leased_by", lease.map(|l| l.owner.as_str()));
@@ -415,6 +526,34 @@ impl Broker {
                 j.obj_end();
             }
             j.arr_end();
+            if !host.slurm_nodes.is_empty() {
+                j.field_arr_begin("slurm_nodes");
+                for sn in &host.slurm_nodes {
+                    let scoped = format!("{}/{}", host.host, sn.name);
+                    let sn_reason = match &loaded {
+                        Ok(p) => p
+                            .find(&[scoped.as_str(), sn.name.as_str()], &sn.name, None)
+                            .map(|r| r.reason.clone())
+                            .or_else(|| host_reason.clone()),
+                        Err(_) => Some("policy_invalid".to_string()),
+                    };
+                    j.obj_begin();
+                    j.field_str("name", &sn.name);
+                    j.field_str("partitions", &sn.partitions);
+                    j.field_str("state", &sn.state);
+                    j.field_u64("cpu_free", u64::from(sn.cpu_free));
+                    j.field_u64("cpu_total", u64::from(sn.cpu_total));
+                    j.field_u64("mem_free_mib", sn.mem_free_mib);
+                    j.field_u64("mem_total_mib", sn.mem_total_mib);
+                    j.field_u64("gpu_free", u64::from(sn.gpu_free));
+                    j.field_u64("gpu_total", u64::from(sn.gpu_total));
+                    j.field_str("gres", &sn.gres);
+                    j.field_bool("reserved", sn_reason.is_some());
+                    field_opt_str(&mut j, "reserve_reason", sn_reason.as_deref());
+                    j.obj_end();
+                }
+                j.arr_end();
+            }
             j.obj_end();
         }
         j.arr_end();
@@ -423,6 +562,7 @@ impl Broker {
             lease.write_json(&mut j);
         }
         j.arr_end();
+        write_recommendations(&mut j, &hosts, &loaded, &leases);
         j.obj_end();
         j.finish()
     }
@@ -438,10 +578,32 @@ impl Broker {
             Some(Some(v)) if v >= 0.0 => v,
             Some(_) => return error_json("bad_request", "vram_gb must be a number >= 0"),
         };
+        let ram_gb = match given("ram_gb").map(Value::as_f64) {
+            None => 0.0,
+            Some(Some(v)) if v >= 0.0 => v,
+            Some(_) => return error_json("bad_request", "ram_gb must be a number >= 0"),
+        };
+        let storage_gb = match given("storage_gb").map(Value::as_f64) {
+            None => 0.0,
+            Some(Some(v)) if v >= 0.0 => v,
+            Some(_) => return error_json("bad_request", "storage_gb must be a number >= 0"),
+        };
         let cores = match given("cores").map(Value::as_u64) {
             None => None,
             Some(Some(n)) if n > 0 => Some(u32::try_from(n).unwrap_or(u32::MAX)),
             Some(_) => return error_json("bad_request", "cores must be a positive integer"),
+        };
+        let strategy = match given("strategy") {
+            None => Strategy::Spread,
+            Some(v) => match v.as_str().and_then(Strategy::parse) {
+                Some(s) => s,
+                None => {
+                    return error_json(
+                        "bad_request",
+                        "strategy must be \"spread\", \"pack\" or \"best-fit\"",
+                    )
+                }
+            },
         };
         let ttl = match given("ttl_secs").map(Value::as_u64) {
             None => DEFAULT_TTL_SECS,
@@ -449,6 +611,10 @@ impl Broker {
             Some(_) => return error_json("bad_request", "ttl_secs must be a positive integer"),
         };
         let claim = req.get("claim").and_then(Value::as_bool).unwrap_or(false);
+        let allow_slurm = req
+            .get("allow_slurm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let owner = text("owner").unwrap_or_default();
         if claim && owner.is_empty() {
             return error_json("owner_required", "a claim needs an owner");
@@ -459,8 +625,13 @@ impl Broker {
         let request = Request {
             kind,
             vram_gb,
+            ram_gb,
+            storage_gb,
             cores,
             host: text("host").map(str::to_string),
+            role: text("role").map(str::to_string),
+            gpu_model: text("gpu_model").map(str::to_string),
+            strategy,
         };
         let policy = match Policy::load(&self.policy_path) {
             Ok(p) => p,
@@ -480,7 +651,26 @@ impl Broker {
         leases.retain(|l| l.expires_at > now);
         let choice = match select(&hosts, &policy, leases, &request) {
             Ok(c) => c,
-            Err(skipped) => return no_resource_json(&skipped),
+            Err(skipped) => {
+                if allow_slurm {
+                    let min_ram_mib = if ram_gb > 0.0 {
+                        (ram_gb * 1024.0).ceil() as u64
+                    } else {
+                        0
+                    };
+                    if let Some(rec) = select_slurm(
+                        &hosts,
+                        &policy,
+                        kind,
+                        cores.unwrap_or(1),
+                        min_ram_mib,
+                        request.host.as_deref(),
+                    ) {
+                        return slurm_pick_json(kind, ram_gb, &rec);
+                    }
+                }
+                return no_resource_json(&skipped);
+            }
         };
         let mut lease = None;
         if claim {
@@ -494,6 +684,7 @@ impl Broker {
                 gpu_index: choice.gpu_index,
                 cores: choice.assigned_cores,
                 vram_gb,
+                ram_gb,
                 purpose: text("purpose").unwrap_or_default().to_string(),
                 created_at: now,
                 expires_at: now + ttl,
@@ -505,7 +696,7 @@ impl Broker {
             }
             lease = Some(new);
         }
-        pick_json(kind, &choice, lease.as_ref())
+        pick_json(kind, ram_gb, &choice, lease.as_ref())
     }
 
     fn release(&self, req: &Value) -> String {
@@ -563,8 +754,34 @@ impl Broker {
                 Err(e) => error_json("policy_invalid", &e),
             };
         }
+        if req.get("role").is_some() || req.get("clear_role").and_then(Value::as_bool) == Some(true)
+        {
+            let role = if req.get("clear_role").and_then(Value::as_bool) == Some(true) {
+                ""
+            } else {
+                match req.get("role").and_then(Value::as_str) {
+                    Some(r) => r,
+                    None => return error_json("bad_request", "role must be a string"),
+                }
+            };
+            let machine = self
+                .hosts()
+                .into_iter()
+                .find(|h| h.host == host)
+                .map(|h| h.machine)
+                .unwrap_or_default();
+            return match policy::update(&self.policy_path, |p| {
+                p.set_role(host, &machine, role);
+            }) {
+                Ok(p) => policy_json(&p),
+                Err(e) => error_json("policy_invalid", &e),
+            };
+        }
         let Some(reserved) = req.get("reserved").and_then(Value::as_bool) else {
-            return error_json("bad_request", "policy_set needs reserved or blocked: true or false");
+            return error_json(
+                "bad_request",
+                "policy_set needs reserved, blocked or role",
+            );
         };
         let gpu = match req.get("gpu").filter(|v| **v != Value::Null) {
             None => None,
@@ -617,25 +834,184 @@ fn no_resource_json(skipped: &[Skip]) -> String {
     j.finish()
 }
 
-fn pick_json(kind: Kind, choice: &Choice, lease: Option<&Lease>) -> String {
-    let device = choice.gpu_index.map(|i| i.to_string());
+fn write_slurm_rec(j: &mut Json, rec: &SlurmRecommendation) {
+    j.obj_begin();
+    j.field_str("head", &rec.head);
+    j.field_str("node", &rec.node);
+    j.field_str("partition", &rec.partition);
+    j.field_str("state", &rec.state);
+    j.field_u64("cpu_free", u64::from(rec.cpu_free));
+    j.field_u64("cpu_total", u64::from(rec.cpu_total));
+    j.field_u64("mem_free_mib", rec.mem_free_mib);
+    j.field_u64("mem_total_mib", rec.mem_total_mib);
+    j.field_u64("gpu_free", u64::from(rec.gpu_free));
+    j.field_u64("gpu_total", u64::from(rec.gpu_total));
+    j.field_str("gres", &rec.gres);
+    j.field_u64("load_bps", u64::from(rec.load_bps));
+    j.field_str("submit_hint", &rec.submit_hint);
+    j.obj_end();
+}
+
+fn write_recommendations(
+    j: &mut Json,
+    hosts: &[HostState],
+    loaded_policy: &Result<Policy, String>,
+    leases: &[Lease],
+) {
+    j.field_obj_begin("recommendations");
+    let Ok(policy) = loaded_policy else {
+        j.key("gpu");
+        j.null_val();
+        j.key("cpu");
+        j.null_val();
+        j.key("slurm_cpu");
+        j.null_val();
+        j.key("slurm_gpu");
+        j.null_val();
+        j.obj_end();
+        return;
+    };
+    let base = |kind: Kind| Request {
+        kind,
+        vram_gb: 0.0,
+        ram_gb: 0.0,
+        storage_gb: 0.0,
+        cores: Some(1),
+        host: None,
+        role: None,
+        gpu_model: None,
+        strategy: Strategy::Spread,
+    };
+    j.key("gpu");
+    if let Ok(c) = select(hosts, policy, leases, &base(Kind::Gpu)) {
+        j.obj_begin();
+        j.field_str("host", &c.host);
+        j.field_opt_u64("gpu_index", c.gpu_index.map(u64::from));
+        field_opt_str(j, "gpu_name", c.gpu_name.as_deref());
+        j.field_opt_u64("vram_free_mib", c.gpu_vram_free_mib);
+        j.field_u64("cpu_free", u64::from(c.free_cores_before));
+        j.field_u64("mem_free_mib", c.mem_free_mib);
+        j.field_u64("load_bps", u64::from(c.load_bps));
+        j.field_u64("eligible_candidates", u64::from(c.eligible_candidates));
+        j.obj_end();
+    } else {
+        j.null_val();
+    }
+    j.key("cpu");
+    if let Ok(c) = select(hosts, policy, leases, &base(Kind::Cpu)) {
+        j.obj_begin();
+        j.field_str("host", &c.host);
+        j.field_u64("cpu_free", u64::from(c.free_cores_before));
+        j.field_u64("mem_free_mib", c.mem_free_mib);
+        j.field_u64("load_bps", u64::from(c.load_bps));
+        j.field_u64("eligible_candidates", u64::from(c.eligible_candidates));
+        j.obj_end();
+    } else {
+        j.null_val();
+    }
+    j.key("slurm_cpu");
+    if let Some(rec) = select_slurm(hosts, policy, Kind::Cpu, 1, 0, None) {
+        write_slurm_rec(j, &rec);
+    } else {
+        j.null_val();
+    }
+    j.key("slurm_gpu");
+    if let Some(rec) = select_slurm(hosts, policy, Kind::Gpu, 1, 0, None) {
+        write_slurm_rec(j, &rec);
+    } else {
+        j.null_val();
+    }
+    j.obj_end();
+}
+
+fn slurm_pick_json(kind: Kind, ram_gb: f64, rec: &SlurmRecommendation) -> String {
+    let scoped = format!("{}/{}", rec.head, rec.node);
     let mut j = Json::with_capacity(512);
+    j.obj_begin();
+    j.field_bool("ok", true);
+    j.field_bool("claimed", false);
+    j.field_bool("slurm", true);
+    j.key("lease_id");
+    j.null_val();
+    j.field_str("host", &scoped);
+    j.field_str("slurm_head", &rec.head);
+    j.field_str("slurm_node", &rec.node);
+    j.field_str("slurm_partition", &rec.partition);
+    j.field_str("kind", kind.name());
+    j.field_str("submit_hint", &rec.submit_hint);
+    j.field_f64("ram_gb", ram_gb);
+    j.field_obj_begin("score");
+    j.field_u64("load_bps", u64::from(rec.load_bps));
+    j.obj_end();
+    j.key("slurm_spec");
+    write_slurm_rec(&mut j, rec);
+    j.field_obj_begin("env");
+    j.field_str("LICO_COMPUTE_HOST", &scoped);
+    j.field_str("LICO_SLURM_HEAD", &rec.head);
+    j.field_str("LICO_SLURM_PARTITION", &rec.partition);
+    j.field_str("LICO_SLURM_NODELIST", &rec.node);
+    j.obj_end();
+    j.obj_end();
+    j.finish()
+}
+
+fn pick_json(kind: Kind, ram_gb: f64, choice: &Choice, lease: Option<&Lease>) -> String {
+    let device = choice.gpu_index.map(|i| i.to_string());
+    let mut j = Json::with_capacity(1024);
     j.obj_begin();
     j.field_bool("ok", true);
     j.field_bool("claimed", lease.is_some());
     field_opt_str(&mut j, "lease_id", lease.map(|l| l.lease_id.as_str()));
     j.field_str("host", &choice.host);
     j.field_str("kind", kind.name());
+    j.field_str("strategy", choice.strategy.name());
     j.field_opt_u64("gpu_index", choice.gpu_index.map(u64::from));
     field_opt_str(&mut j, "cuda_visible_devices", device.as_deref());
     j.field_u64("usable_cores", u64::from(choice.usable_cores));
     j.field_u64("assigned_cores", u64::from(choice.assigned_cores));
+    j.field_f64("ram_gb", ram_gb);
     j.field_opt_u64("expires_at", lease.map(|l| l.expires_at));
     j.field_u64("cache_age_ms", choice.age_ms);
+    j.field_obj_begin("score");
+    j.field_u64("load_bps", u64::from(choice.load_bps));
+    j.field_u64("active_leases", u64::from(choice.active_leases));
+    j.field_u64("eligible_candidates", u64::from(choice.eligible_candidates));
+    j.obj_end();
+    j.field_obj_begin("hw_spec");
+    j.field_str("host", &choice.host);
+    j.field_str("machine", &choice.machine);
+    j.field_str("os", &choice.os);
+    j.field_str("arch", &choice.arch);
+    j.field_str("role", &choice.role);
+    j.field_str("cpu_model", &choice.cpu_model);
+    j.field_u64("cpu_total", u64::from(choice.cpu_total));
+    j.field_u64("cpu_usable", u64::from(choice.usable_cores));
+    j.field_u64("cpu_free", u64::from(choice.free_cores_before));
+    j.field_u64("mem_total_mib", choice.mem_total_mib);
+    j.field_u64("mem_avail_mib", choice.mem_avail_mib);
+    j.field_u64("mem_free_mib", choice.mem_free_mib);
+    j.field_u64("storage_avail_mib", choice.storage_avail_mib);
+    j.key("gpu");
+    if let Some(idx) = choice.gpu_index {
+        j.obj_begin();
+        j.field_u64("index", u64::from(idx));
+        j.field_str("name", choice.gpu_name.as_deref().unwrap_or_default());
+        j.field_u64("vram_total_mib", choice.gpu_vram_total_mib.unwrap_or(0));
+        j.field_u64("vram_free_mib", choice.gpu_vram_free_mib.unwrap_or(0));
+        j.field_u64("util_pct", u64::from(choice.gpu_util_pct.unwrap_or(0)));
+        j.obj_end();
+    } else {
+        j.null_val();
+    }
+    j.obj_end();
     j.key("env");
     j.obj_begin();
     j.field_str("LICO_COMPUTE_HOST", &choice.host);
     j.field_str("LICO_COMPUTE_CORES", &choice.assigned_cores.to_string());
+    if ram_gb > 0.0 {
+        let rounded = (ram_gb * 10.0).round() / 10.0;
+        j.field_str("LICO_COMPUTE_RAM_GB", &format!("{rounded:.1}"));
+    }
     if let Some(device) = &device {
         // Make CUDA number devices the way nvidia-smi does.
         j.field_str("CUDA_DEVICE_ORDER", "PCI_BUS_ID");
@@ -644,4 +1020,79 @@ fn pick_json(kind: Kind, choice: &Choice, lease: Option<&Lease>) -> String {
     j.obj_end();
     j.obj_end();
     j.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schedule::Strategy;
+
+    #[test]
+    fn pick_json_emits_hw_spec_score_and_env() {
+        let choice = Choice {
+            host: "gpu-box".to_string(),
+            machine: "gpu-box.lan".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            role: "gpu-server".to_string(),
+            cpu_model: "AMD EPYC 7543".to_string(),
+            cpu_total: 64,
+            gpu_index: Some(2),
+            gpu_name: Some("NVIDIA RTX 3090".to_string()),
+            gpu_vram_total_mib: Some(24_576),
+            gpu_vram_free_mib: Some(22_000),
+            gpu_util_pct: Some(5),
+            usable_cores: 63,
+            free_cores_before: 55,
+            assigned_cores: 8,
+            mem_total_mib: 262_144,
+            mem_avail_mib: 200_000,
+            mem_free_mib: 184_000,
+            storage_avail_mib: 500_000,
+            active_leases: 1,
+            load_bps: 1250,
+            eligible_candidates: 6,
+            strategy: Strategy::Spread,
+            age_ms: 42,
+        };
+        let lease = Lease {
+            lease_id: "L-demo".to_string(),
+            owner: "agent-1".to_string(),
+            host: "gpu-box".to_string(),
+            machine: "gpu-box.lan".to_string(),
+            kind: Kind::Gpu,
+            gpu_index: Some(2),
+            cores: 8,
+            vram_gb: 12.0,
+            ram_gb: 16.0,
+            purpose: "train".to_string(),
+            created_at: 1000,
+            expires_at: 2800,
+        };
+        let raw = pick_json(Kind::Gpu, 16.0, &choice, Some(&lease));
+        let v = parse(&raw).expect("valid JSON");
+        assert_eq!(v.get("ok").and_then(Value::as_bool), Some(true));
+        assert_eq!(v.get("strategy").and_then(Value::as_str), Some("spread"));
+        assert_eq!(v.get("ram_gb").and_then(Value::as_f64), Some(16.0));
+        let score = v.get("score").expect("score");
+        assert_eq!(score.get("load_bps").and_then(Value::as_u64), Some(1250));
+        assert_eq!(score.get("eligible_candidates").and_then(Value::as_u64), Some(6));
+        let spec = v.get("hw_spec").expect("hw_spec");
+        assert_eq!(spec.get("role").and_then(Value::as_str), Some("gpu-server"));
+        assert_eq!(spec.get("os").and_then(Value::as_str), Some("linux"));
+        assert_eq!(spec.get("arch").and_then(Value::as_str), Some("x86_64"));
+        assert_eq!(spec.get("mem_free_mib").and_then(Value::as_u64), Some(184_000));
+        let gpu = spec.get("gpu").expect("gpu");
+        assert_eq!(gpu.get("name").and_then(Value::as_str), Some("NVIDIA RTX 3090"));
+        assert_eq!(gpu.get("vram_free_mib").and_then(Value::as_u64), Some(22_000));
+        let env = v.get("env").expect("env");
+        assert_eq!(
+            env.get("LICO_COMPUTE_RAM_GB").and_then(Value::as_str),
+            Some("16.0")
+        );
+        assert_eq!(
+            env.get("CUDA_VISIBLE_DEVICES").and_then(Value::as_str),
+            Some("2")
+        );
+    }
 }

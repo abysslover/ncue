@@ -100,6 +100,8 @@ fn sample_dashboard() -> DashboardSnapshot {
         status: "online".to_string(),
         latency_ms: 12,
         hostname: "gpu-node.internal".to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
         kernel: "6.6.0".to_string(),
         cpu_model: "Intel Xeon Gold 6330".to_string(),
         uptime_sec: 3600,

@@ -1344,6 +1344,8 @@ const IGNORED_STORAGE_FS_TYPES: &[&str] = &[
 
 const IGNORED_STORAGE_MOUNT_PREFIXES: &[&str] = &[
     "/snap",
+    "/apex",
+    "/bootstrap-apex",
     "/run",
     "/sys",
     "/proc",

@@ -39,12 +39,29 @@ pub struct Block {
     pub reason: String,
 }
 
+/// An explicit hardware/scheduling role label for a host (e.g. `gpu-server`,
+/// `workstation`, `cpu-node`, `video-gen`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostRole {
+    pub host: String,
+    pub machine: String,
+    pub role: String,
+}
+
+impl HostRole {
+    fn covers(&self, aliases: &[&str], machine: &str) -> bool {
+        aliases.contains(&self.host.as_str())
+            || (!machine.is_empty() && (self.host == machine || self.machine == machine))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Policy {
     /// Cores of every host that are never handed out.
     pub reserve_cores: u32,
     pub reservations: Vec<Reservation>,
     pub blocked: Vec<Block>,
+    pub roles: Vec<HostRole>,
 }
 
 impl Default for Policy {
@@ -53,6 +70,7 @@ impl Default for Policy {
             reserve_cores: 1,
             reservations: Vec::new(),
             blocked: Vec::new(),
+            roles: Vec::new(),
         }
     }
 }
@@ -92,6 +110,27 @@ impl Policy {
             self.blocked.push(Block {
                 host: host.to_string(),
                 reason: reason.to_string(),
+            });
+        }
+    }
+
+    /// Explicit role label for a host, matched by any alias or machine name.
+    pub fn role(&self, aliases: &[&str], machine: &str) -> Option<&str> {
+        self.roles
+            .iter()
+            .find(|r| r.covers(aliases, machine))
+            .map(|r| r.role.as_str())
+    }
+
+    /// Sets or clears (when `role` is empty) the explicit role of one host.
+    pub fn set_role(&mut self, host: &str, machine: &str, role: &str) {
+        self.roles.retain(|r| !r.covers(&[host], machine));
+        let trimmed = role.trim();
+        if !trimmed.is_empty() {
+            self.roles.push(HostRole {
+                host: host.to_string(),
+                machine: machine.to_string(),
+                role: trimmed.to_string(),
             });
         }
     }
@@ -149,6 +188,23 @@ impl Policy {
                 policy.set_blocked(text("host"), true, text("reason"));
             }
         }
+        if let Some(list) = doc.get("host_roles") {
+            let Value::Arr(items) = list else {
+                return Err("host_roles must be an array".to_string());
+            };
+            for item in items {
+                let text = |name: &str| item.get(name).and_then(Value::as_str).unwrap_or_default();
+                let host = text("host");
+                let role = text("role");
+                if host.is_empty() {
+                    return Err("host_roles entry without a host".to_string());
+                }
+                if role.trim().is_empty() {
+                    return Err("host_roles entry without a role".to_string());
+                }
+                policy.set_role(host, text("machine"), role);
+            }
+        }
         Ok(policy)
     }
 
@@ -177,6 +233,17 @@ impl Policy {
             j.obj_begin();
             j.field_str("host", &b.host);
             j.field_str("reason", &b.reason);
+            j.obj_end();
+        }
+        j.arr_end();
+        j.field_arr_begin("host_roles");
+        for r in &self.roles {
+            j.obj_begin();
+            j.field_str("host", &r.host);
+            if !r.machine.is_empty() {
+                j.field_str("machine", &r.machine);
+            }
+            j.field_str("role", &r.role);
             j.obj_end();
         }
         j.arr_end();
@@ -238,6 +305,26 @@ fn private_options() -> OpenOptions {
     options
 }
 
+fn rename_replace(tmp: &Path, path: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        for _ in 0..9 {
+            match fs::rename(tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        fs::rename(tmp, path)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, path)
+    }
+}
+
 /// Writes a `0600` file by renaming a finished temporary file over `path`.
 pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     create_parent(path)?;
@@ -249,15 +336,15 @@ pub fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
         .create_new(true)
         .open(&tmp)
         .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all()))
-        .and_then(|()| fs::rename(&tmp, path));
+        .and_then(|()| rename_replace(&tmp, path));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     result
 }
 
-/// Takes an advisory lock that lasts until the file is dropped. With `wait` off,
-/// a lock held elsewhere is an error. Windows has no lock here.
+/// Takes an exclusive advisory lock that lasts until the file is dropped.
+/// With `wait` off, a lock held elsewhere is an error (`WouldBlock` / OS error).
 pub fn lock_file(path: &Path, wait: bool) -> io::Result<File> {
     let file = private_options().create(true).truncate(false).open(path)?;
     #[cfg(unix)]
@@ -274,7 +361,52 @@ pub fn lock_file(path: &Path, wait: bool) -> io::Result<File> {
             return Err(io::Error::last_os_error());
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        use std::os::windows::io::AsRawHandle;
+
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            h_event: *mut c_void,
+        }
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LockFileEx(
+                h_file: *mut c_void,
+                dw_flags: u32,
+                dw_reserved: u32,
+                n_number_of_bytes_to_lock_low: u32,
+                n_number_of_bytes_to_lock_high: u32,
+                lp_overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+
+        const LOCKFILE_FAIL_IMMEDIATELY: u32 = 0x0000_0001;
+        const LOCKFILE_EXCLUSIVE_LOCK: u32 = 0x0000_0002;
+        let flags = if wait {
+            LOCKFILE_EXCLUSIVE_LOCK
+        } else {
+            LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY
+        };
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 0,
+            offset_high: 0,
+            h_event: std::ptr::null_mut(),
+        };
+        // SAFETY: `file` owns a valid Windows handle for the duration of the call.
+        if unsafe { LockFileEx(file.as_raw_handle(), flags, 0, u32::MAX, u32::MAX, &mut ov) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = wait;
     Ok(file)
 }

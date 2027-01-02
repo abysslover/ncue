@@ -732,7 +732,7 @@ pub fn run_embed(
         light: options.light,
         ..Theme::default()
     };
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     let _broker = crate::cache_sock::serve_from_dashboard(Arc::clone(&ssh));
     let mut ui = UiState::new(probe_ssh);
     ui.compute = ComputeView::system();

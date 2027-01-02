@@ -93,17 +93,23 @@ A host application can show the dashboard inside its own tab: `ncue --embed --wi
 
 ## Resource broker (`pool` / `pick` / `release` / `policy`)
 
-Scripts and agents can ask which CPU or GPU is free. Every answer is one line of JSON and exit code `0` means `"ok":true`.
+Scripts and agents can query full hardware specs and route jobs across eligible hosts, GPUs, and Slurm nodes. Every answer is one line of JSON and exit code `0` means `"ok":true`.
 
 ```sh
-ncue pool                                                   # Cached hosts, GPUs, reservations, leases
-ncue pick --kind gpu --vram-gb 8 --claim --owner job1       # Choose and lease (default TTL 1800 s, max 14400 s)
+ncue pool                                                   # Cached HW specs, reservations, leases, recommendations
+ncue pick --kind gpu --vram-gb 8 --ram-gb 16 --cores 4 \
+          --strategy spread --claim --owner job1            # Load-balance and lease (default TTL 1800 s, max 14400 s)
+ncue pick --kind cpu --cores 8 --ram-gb 16 --allow-slurm    # Overflow to least-loaded Slurm compute slot if needed
 ncue release --owner job1                                   # Give the leases back
 ncue policy reserve --host box --gpu 7 --reason "llm"       # Never hand out this GPU
 ncue policy reserve --host box --reason "video"             # Never run jobs there (still monitored)
 ncue policy block --host shared-pc --reason "ask first"     # No automatic SSH connection at all
+ncue policy role --host box --role gpu-server               # Label a host role for `--role` routing
+ncue policy unrole --host box                               # Remove an explicit role label
 ```
 
-`--owner` defaults to `$LICO_SESSION`. The first request starts `ncue daemon`, which keeps host data in memory, listens on a Unix socket (`$NCUE_CACHE_SOCK`, else `/run/user/<uid>/ncue/cache.sock`) and exits after 30 idle minutes. An open window or `--embed` tab serves the socket itself. The same request can be sent to the socket as one JSON line with `op` set to `pool`, `pick`, `release`, `policy_list` or `policy_set`.
+`--owner` defaults to `$LICO_SESSION`. `--strategy` accepts `spread` (default: proportionally spreads leases across eligible nodes), `pack` (consolidates onto active nodes first), or `best-fit` (minimizes wasted VRAM/core/RAM headroom). Additional filters include `--ram-gb`, `--storage-gb`, `--role`, `--gpu-model`, and `--allow-slurm`.
 
-Reservations are stored in `~/.config/ncue/policy.json` (`$NCUE_POLICY_PATH` overrides it) and can be toggled with the `Reserve` and `R` buttons in the window. If the file cannot be read, nothing is picked and no remote host is connected to automatically. `pick` never chooses Slurm heads, jump-host nodes or hosts without Linux metrics. `reserve_cores` (default `1`) cores of every host are never handed out. The broker, windows and tabs connect to every discovered host, and `pick` may choose it. Reserve the hosts that must not run jobs and `block` the hosts that must not be connected to. A block also covers other aliases of the same `HostName` and hosts reached through it with `ProxyJump`; only an explicit `Re-Probe` or `ncue ssh <HOST>` connects to a blocked host. It does not stop a Slurm head from querying its own compute nodes. The broker needs Unix sockets; on Windows `pool` and `pick` answer once and cannot claim.
+The first request starts `ncue daemon`, which keeps host data in memory, serves a local-only IPC endpoint (`$NCUE_CACHE_SOCK`, else `/run/user/<uid>/ncue/cache.sock` on Linux, `@ncue-<hash>` abstract socket on Android, or a local-only Win32 Named Pipe under `%LOCALAPPDATA%\ncue\cache.sock` on Windows), and exits after 30 idle minutes. An open desktop window or `--embed` tab serves the endpoint itself. The same request can be sent as one JSON line with `op` set to `pool`, `pick`, `release`, `policy_list`, or `policy_set`.
+
+Reservations, no-connect blocks, and host roles are stored in `~/.config/ncue/policy.json` (`$NCUE_POLICY_PATH` overrides it) and reservations can be toggled with the `Reserve` and `R` buttons in the window. If the file cannot be read, nothing is picked and no remote host is connected to automatically. By default `pick` never chooses Slurm heads, jump-host nodes, or hosts without metrics; pass `--allow-slurm` to allow Slurm compute-node recommendations (`submit_hint`). `reserve_cores` (default `1`) cores of every host are never handed out. A block covers other aliases of the same `HostName` and hosts reached through it with `ProxyJump`; only an explicit `Re-Probe` or `ncue ssh <HOST>` connects to a blocked host.

@@ -10,15 +10,28 @@
 
 Node names match the `host` key that `dcue` records, so the two can be joined.
 
+## Completed (v0.0.13)
+
+1. **Hardware spec**: `pool` and `pick` describe each node as hardware (`os`, `arch`,
+   `kernel`, `role`, `cpu_model`, `cpu_total`/`cpu_usable`/`cpu_free`, `mem_total_mib`/
+   `mem_avail_mib`/`mem_free_mib`, `storage`, `active_leases`, `slurm_nodes`, GPU
+   model/VRAM/utilization/temperature/power, and reservations).
+2. **Load balancer**: `pick` routes and leases across eligible nodes using stated
+   minimums (`--vram-gb`, `--ram-gb`, `--cores`, `--storage-gb`, `--role`,
+   `--gpu-model`) and strategies (`spread`, `pack`, `best-fit`), tracks leased RAM to
+   prevent overcommit, exposes top-level `recommendations` (`gpu`, `cpu`, `slurm_cpu`,
+   `slurm_gpu`) in `pool`, and supports Slurm overflow routing via `--allow-slurm`.
+3. **Windows and Android parity**:
+   - Windows local-only Win32 Named Pipe broker IPC (`PIPE_REJECT_REMOTE_CLIENTS`)
+     with `LockFileEx` exclusive locks, `ncue daemon`, `--embed` broker serving, and
+     shared `Sampler` fast first-paint in the native Win32 GUI.
+   - Android (`aarch64-linux-android`) abstract Unix domain socket broker IPC and
+     `/apex` storage noise filtering.
+
 ## Planned
 
-1. **Hardware spec**: `pool` and `pick` describe each node as hardware (GPU model,
-   VRAM and free VRAM, CPU model, usable cores, RAM, storage, reservation and role).
-2. **Load balancer**: pick and lease a node from stated minimums (VRAM, RAM, cores),
-   spreading jobs across the nodes that satisfy them.
-3. **Windows**: once each feature above works on Linux, port it (local IPC for the
-   broker and embedded tab, hardware metrics, policy and routing).
-
-## Known gaps
-
-- The Windows desktop window still collects everything before its first paint.
+1. **Lico / DCUE broker integration**: consume `ncue pool` HW spec and `ncue pick`
+   load-balancing routing from Lico's host compute broker alongside DCUE software
+   catalogs.
+2. **macOS hardware backend**: native `sysctl`/`mach`/Metal metrics once macOS build
+   and verification hardware is available.
