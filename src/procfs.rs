@@ -382,6 +382,123 @@ impl ProcCollector {
         self.pss_deferred = true;
     }
 
+    /// Switches PSS enrichment to progressive per-tick budgeting (`PSS_STEADY_BUDGET_MS`)
+    /// so interactive frontends never stall a second frame with a 1-second CPU spike.
+    pub fn set_progressive_pss(&mut self) {
+        self.pss_primed = true;
+        self.pss_deferred = false;
+    }
+
+    /// Collects a non-blocking initial snapshot in a single `/proc` pass while priming
+    /// CPU tick baselines for the follow-up sample. Skips PSS, `cwd` readlinks, and
+    /// `statvfs` storage probes so the first frame paints in a few milliseconds.
+    pub fn sample_fast_initial(&mut self) -> LocalSnapshot {
+        let now = Instant::now();
+        let (curr_total, curr_cores) = read_proc_stat();
+        let cpu_cores_pct = vec![0.0; curr_cores.len()];
+        self.prev_total_cpu = Some(curr_total);
+        self.prev_core_cpu = curr_cores;
+        self.prev_instant = Some(now);
+        self.set_progressive_pss();
+
+        let mem = read_meminfo();
+        let uptime_sec = read_uptime();
+        let (load_1, load_5, load_15) = read_loadavg();
+
+        let mut new_ticks = HashMap::with_capacity(512);
+        let mut proc_total: u32 = 0;
+        let mut proc_running: u32 = 0;
+        let mut raw_procs: Vec<(u32, ParsedStat, u64)> = Vec::with_capacity(384);
+
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let Some(s) = fname.to_str() else { continue };
+                let Ok(pid) = s.parse::<u32>() else { continue };
+                let Ok(stat_raw) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+                    continue;
+                };
+                let Some(parsed) = parse_proc_stat(&stat_raw) else {
+                    continue;
+                };
+                proc_total += 1;
+                if parsed.state == 'R' {
+                    proc_running += 1;
+                }
+                let total_ticks = parsed.utime.saturating_add(parsed.stime);
+                new_ticks.insert(pid, total_ticks);
+                let rss_kib = parsed.rss_pages.saturating_mul(self.page_kib);
+                if rss_kib > 0 {
+                    raw_procs.push((pid, parsed, rss_kib));
+                }
+            }
+        }
+        self.prev_proc_ticks = new_ticks;
+
+        // Enrich cmdline/uid only for the heaviest processes so frame 1 stays < 5 ms.
+        raw_procs.sort_unstable_by_key(|b| std::cmp::Reverse(b.2));
+        const FAST_DETAIL_LIMIT: usize = 64;
+        let mut all_procs = Vec::with_capacity(raw_procs.len());
+        for (idx, (pid, parsed, rss_kib)) in raw_procs.into_iter().enumerate() {
+            let (user, swap_kib, cmdline) = if idx < FAST_DETAIL_LIMIT {
+                let (uid, swap_kib) = read_status_uid_swap(pid);
+                let user = self
+                    .uid_map
+                    .get(&uid)
+                    .cloned()
+                    .unwrap_or_else(|| uid.to_string());
+                let cmdline = read_cmdline(pid, &parsed.comm);
+                (user, swap_kib, cmdline)
+            } else {
+                (String::new(), 0, parsed.comm.clone())
+            };
+            let mem_pct = if mem.total_kib > 0 {
+                (rss_kib as f64 / mem.total_kib as f64) * 100.0
+            } else {
+                0.0
+            };
+            all_procs.push(ProcessInfo {
+                pid,
+                ppid: parsed.ppid,
+                user,
+                comm: parsed.comm,
+                cmdline,
+                cwd: String::new(),
+                state: parsed.state,
+                threads: parsed.threads,
+                rss_kib,
+                pss_kib: None,
+                swap_kib,
+                mem_pct,
+                cpu_pct: 0.0,
+                gpu_mem_mib: 0,
+                gpu_kind: String::new(),
+                gpu_devs: String::new(),
+            });
+        }
+
+        let command_groups = build_command_groups(&all_procs, mem.total_kib, 20);
+        let processes = select_top_processes(&mut all_procs, 180);
+
+        LocalSnapshot {
+            hostname: self.hostname.clone(),
+            kernel: self.kernel.clone(),
+            cpu_model: self.cpu_model.clone(),
+            uptime_sec,
+            load_1,
+            load_5,
+            load_15,
+            cpu_total_pct: 0.0,
+            cpu_cores_pct,
+            mem,
+            proc_total,
+            proc_running,
+            command_groups,
+            processes,
+            storage: Vec::new(),
+        }
+    }
+
     pub fn prime(&mut self) {
         let (tot, cores) = read_proc_stat();
         self.prev_total_cpu = Some(tot);

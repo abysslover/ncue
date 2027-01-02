@@ -3,7 +3,7 @@
 //! The host writes NDJSON operations to `stdin`; ncue answers on `stdout` with
 //! `LCEM` packets (XRGB32 frames and JSON events). No window or server is opened.
 
-use std::io::{BufRead, Write};
+use std::io::{BufRead, BufWriter, Write};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::thread;
@@ -143,18 +143,22 @@ pub struct EmbedSurface {
 }
 
 impl EmbedSurface {
-    pub fn new(width: u32, height: u32, requested_scale: f64, theme: Theme) -> Self {
-        let width = width.clamp(1, MAX_SIDE_PX);
-        let height = height.clamp(1, MAX_SIDE_PX);
+    fn compute_scale(width: u32, height: u32, requested_scale: f64) -> f64 {
         let requested = if requested_scale.is_finite() {
             requested_scale
         } else {
             1.0
         };
-        let scale = requested
+        requested
             .min(f64::from(width) / MIN_LOGICAL_W)
             .min(f64::from(height) / MIN_LOGICAL_H)
-            .clamp(0.25, 8.0);
+            .clamp(0.25, 8.0)
+    }
+
+    pub fn new(width: u32, height: u32, requested_scale: f64, theme: Theme) -> Self {
+        let width = width.clamp(1, MAX_SIDE_PX);
+        let height = height.clamp(1, MAX_SIDE_PX);
+        let scale = Self::compute_scale(width, height, requested_scale);
         Self {
             pixels: vec![theme.color(BG); width as usize * height as usize],
             width,
@@ -162,6 +166,21 @@ impl EmbedSurface {
             scale,
             theme,
         }
+    }
+
+    /// Reuses the existing pixel buffer across repaints to avoid multi-MiB per-frame allocations.
+    pub fn reset(&mut self, width: u32, height: u32, requested_scale: f64, theme: Theme) {
+        let width = width.clamp(1, MAX_SIDE_PX);
+        let height = height.clamp(1, MAX_SIDE_PX);
+        let scale = Self::compute_scale(width, height, requested_scale);
+        let bg = theme.color(BG);
+        let len = width as usize * height as usize;
+        self.pixels.resize(len, bg);
+        self.pixels.fill(bg);
+        self.width = width;
+        self.height = height;
+        self.scale = scale;
+        self.theme = theme;
     }
 
     pub fn logical_size(&self) -> (i32, i32) {
@@ -203,11 +222,38 @@ impl EmbedSurface {
     /// Area-coverage resampling keeps bitmap glyphs even at fractional scales.
     fn glyph(&mut self, x: i32, top: i32, rows: &[u16], cell_w: i32, pixel: u32) {
         let s = self.scale;
-        if s.fract() == 0.0 {
-            for (dy, bits) in rows.iter().enumerate() {
+        if s.fract() == 0.0 && s >= 1.0 {
+            let si = s as i32;
+            let stride = self.width as usize;
+            let w_lim = self.width as i32;
+            let h_lim = self.height as i32;
+            for (dy, &bits) in rows.iter().enumerate() {
+                if bits == 0 {
+                    continue;
+                }
+                let py0 = (top + dy as i32) * si;
+                let py1 = py0 + si;
+                if py1 <= 0 || py0 >= h_lim {
+                    continue;
+                }
+                let ry0 = py0.max(0) as usize;
+                let ry1 = py1.min(h_lim) as usize;
                 for dx in 0..cell_w {
                     if bits & (0x8000 >> dx) != 0 {
-                        self.fill_mapped(x + dx, top + dy as i32, 1, 1, pixel);
+                        let px0 = (x + dx) * si;
+                        let px1 = px0 + si;
+                        if px1 <= 0 || px0 >= w_lim {
+                            continue;
+                        }
+                        let rx0 = px0.max(0) as usize;
+                        let rx1 = px1.min(w_lim) as usize;
+                        if si == 1 {
+                            self.pixels[ry0 * stride + rx0] = pixel;
+                        } else {
+                            for row in ry0..ry1 {
+                                self.pixels[row * stride + rx0..row * stride + rx1].fill(pixel);
+                            }
+                        }
                     }
                 }
             }
@@ -348,25 +394,67 @@ pub fn encode_packet(kind: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Encodes a frame as run-length pairs, or raw pixels when that is not smaller.
-pub fn encode_frame(width: u32, height: u32, pixels: &[u32]) -> Vec<u8> {
-    let raw_len = 8 + pixels.len() * 4;
-    let mut payload = Vec::with_capacity(raw_len / 8);
-    payload.extend_from_slice(&width.to_le_bytes());
-    payload.extend_from_slice(&height.to_le_bytes());
-    let mut rest = pixels;
-    while let Some(&first) = rest.first() {
-        let run = rest.iter().take_while(|&&p| p == first).count();
-        payload.extend_from_slice(&(run as u32).to_le_bytes());
-        payload.extend_from_slice(&first.to_le_bytes());
-        rest = &rest[run..];
-        if payload.len() >= raw_len {
-            payload.truncate(8);
-            payload.extend(pixels.iter().flat_map(|p| p.to_le_bytes()));
-            return encode_packet(KIND_RAW, &payload);
+/// Encodes a frame as run-length pairs, or raw pixels when that is not smaller,
+/// writing directly into `out` (reusing its allocation across frames).
+pub fn encode_frame_into(width: u32, height: u32, pixels: &[u32], out: &mut Vec<u8>) {
+    let raw_payload_len = 8 + pixels.len() * 4;
+    out.clear();
+    let header_len = 12usize;
+    let initial_cap = header_len + (raw_payload_len / 8).max(64);
+    if out.capacity() < initial_cap {
+        out.reserve(initial_cap - out.capacity());
+    }
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&[VERSION, KIND_RLE, 0, 0]);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+
+    let mut kind = KIND_RLE;
+    if let Some((&first, tail)) = pixels.split_first() {
+        let mut cur = first;
+        let mut run: u32 = 1;
+        let mut exceeded = false;
+        for &p in tail {
+            if p == cur && run < u32::MAX {
+                run += 1;
+            } else {
+                out.extend_from_slice(&run.to_le_bytes());
+                out.extend_from_slice(&cur.to_le_bytes());
+                if out.len() - header_len >= raw_payload_len {
+                    exceeded = true;
+                    break;
+                }
+                cur = p;
+                run = 1;
+            }
+        }
+        if !exceeded {
+            out.extend_from_slice(&run.to_le_bytes());
+            out.extend_from_slice(&cur.to_le_bytes());
+            if out.len() - header_len >= raw_payload_len {
+                exceeded = true;
+            }
+        }
+        if exceeded {
+            kind = KIND_RAW;
+            out.truncate(header_len + 8);
+            out.reserve(pixels.len() * 4);
+            for &p in pixels {
+                out.extend_from_slice(&p.to_le_bytes());
+            }
         }
     }
-    encode_packet(KIND_RLE, &payload)
+    let payload_len = (out.len() - header_len) as u32;
+    out[5] = kind;
+    out[8..12].copy_from_slice(&payload_len.to_le_bytes());
+}
+
+/// Encodes a frame as run-length pairs, or raw pixels when that is not smaller.
+pub fn encode_frame(width: u32, height: u32, pixels: &[u32]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_frame_into(width, height, pixels, &mut out);
+    out
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -495,6 +583,7 @@ struct Session {
     scroll_zones: Vec<ScrollZone>,
     frame: Option<EmbedSurface>,
     sent: (u32, u32, Vec<u32>),
+    encode_buf: Vec<u8>,
     focused: bool,
     dirty: bool,
 }
@@ -502,12 +591,23 @@ struct Session {
 impl Session {
     /// Draws the current state, which also refreshes the click targets.
     fn render(&mut self) {
-        let mut surf = EmbedSurface::new(
-            self.options.width,
-            self.options.height,
-            self.options.scale,
-            self.theme,
-        );
+        let mut surf = match self.frame.take() {
+            Some(mut existing) => {
+                existing.reset(
+                    self.options.width,
+                    self.options.height,
+                    self.options.scale,
+                    self.theme,
+                );
+                existing
+            }
+            None => EmbedSurface::new(
+                self.options.width,
+                self.options.height,
+                self.options.scale,
+                self.theme,
+            ),
+        };
         let (w, h) = surf.logical_size();
         let snap = self.sampler.snapshot();
         let mut canvas = Canvas::new(&mut surf, w, h, self.ui.mouse_x, self.ui.mouse_y);
@@ -531,9 +631,13 @@ impl Session {
         if self.sent.0 == surf.width && self.sent.1 == surf.height && self.sent.2 == surf.pixels {
             return Ok(());
         }
-        out.write_all(&encode_frame(surf.width, surf.height, &surf.pixels))?;
+        encode_frame_into(surf.width, surf.height, &surf.pixels, &mut self.encode_buf);
+        out.write_all(&self.encode_buf)?;
         out.flush()?;
-        self.sent = (surf.width, surf.height, surf.pixels.clone());
+        self.sent.0 = surf.width;
+        self.sent.1 = surf.height;
+        self.sent.2.clear();
+        self.sent.2.extend_from_slice(&surf.pixels);
         Ok(())
     }
 
@@ -648,6 +752,8 @@ impl Session {
                     } else {
                         self.ui.clear_hover();
                         self.frame = None;
+                        self.sent = (0, 0, Vec::new());
+                        self.encode_buf = Vec::new();
                     }
                 }
             }
@@ -689,7 +795,8 @@ pub fn run_embed(
     probe_ssh: bool,
     options: EmbedOptions,
 ) -> Result<(), String> {
-    let mut out = std::io::stdout().lock();
+    let stdout = std::io::stdout();
+    let mut out = BufWriter::with_capacity(256 * 1024, stdout.lock());
     let ready = format!(
         r#"{{"ev":"ready","name":"ncue","version":"{}"}}"#,
         env!("CARGO_PKG_VERSION")
@@ -732,14 +839,12 @@ pub fn run_embed(
         light: options.light,
         ..Theme::default()
     };
-    #[cfg(any(unix, windows))]
-    let _broker = crate::cache_sock::serve_from_dashboard(Arc::clone(&ssh));
     let mut ui = UiState::new(probe_ssh);
     ui.compute = ComputeView::system();
     let mut session = Session {
         options,
         theme,
-        ssh,
+        ssh: Arc::clone(&ssh),
         sampler,
         ui,
         hits: Vec::new(),
@@ -747,9 +852,18 @@ pub fn run_embed(
         scroll_zones: Vec::new(),
         frame: None,
         sent: (0, 0, Vec::new()),
+        encode_buf: Vec::new(),
         focused: true,
         dirty: true,
     };
+    // Emit the initial fast frame before initializing the local broker socket so
+    // host cold-start latency stays below the loading-hint threshold.
+    if let Err(e) = session.flush(&mut out) {
+        eprintln!("ncue embed: host stopped reading ({e})");
+        return Ok(());
+    }
+    #[cfg(any(unix, windows))]
+    let _broker = crate::cache_sock::serve_from_dashboard(ssh);
     if let Err(e) = session.run(&rx, &mut out) {
         eprintln!("ncue embed: host stopped reading ({e})");
     }

@@ -272,6 +272,49 @@ fn embed_paints_before_the_slow_process_query_and_completes_it_without_waiting_a
 
 #[cfg(unix)]
 #[test]
+fn embed_first_frame_does_not_block_on_slow_nvidia_smi() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("ncue-slow-gpu-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let smi = dir.join("nvidia-smi");
+    // Even `--query-gpu` sleeps 1.5s; frame 1 must paint without waiting for it.
+    std::fs::write(
+        &smi,
+        "#!/bin/sh\nsleep 1.5\ncase \"$1\" in\n\
+         --query-gpu=*) echo '0, Fake GPU, 7, 3, 100, 1000, 30, 10.0, 100.0, 30, GPU-x' ;;\n\
+         pmon) echo '    0     1    C    100     0    fake' ;;\n\
+         esac\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&smi, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::var("PATH").unwrap_or_default();
+    let spawned = std::time::Instant::now();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ncue"))
+        .args(["--embed", "--width", "800", "--height", "600", "--interval", "60000"])
+        .args(["--no-probe-ssh", "--ssh-config", "/nonexistent/ncue_embed_test"])
+        .env("PATH", format!("{}:{path}", dir.display()))
+        .env("NCUE_CACHE_SOCK", dir.join("cache.sock"))
+        .env("NCUE_POLICY_PATH", dir.join("policy.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn embed");
+    let rx = packets(child.stdout.take().unwrap());
+    let first = wait(&rx, |kind, body| (kind != 3).then(|| body.to_vec()));
+    let waited = spawned.elapsed();
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!first.is_empty());
+    assert!(
+        waited < Duration::from_millis(500),
+        "first frame blocked on slow nvidia-smi: {waited:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn embed_close_does_not_wait_for_a_collection_in_progress() {
     let mut embed = SlowProcessQuery::spawn("close");
     embed.frame();

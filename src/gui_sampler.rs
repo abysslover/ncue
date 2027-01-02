@@ -12,10 +12,8 @@ use crate::procfs::{self_rss_kib, ProcCollector};
 use crate::ssh::SshManager;
 use crate::DashboardSnapshot;
 
-/// CPU usage needs two readings this far apart before the first frame.
-const PRIME_WINDOW: Duration = Duration::from_millis(90);
-/// Delay before the complete collection that follows the quick first one.
-const FOLLOW_UP_MS: u64 = 250;
+/// Async delta window before the first complete collection (CPU% + GPU + SSH + storage).
+const FOLLOW_UP_MS: u64 = 120;
 
 type GpuSample = (Vec<GpuInfo>, HashMap<u32, GpuPidUsage>);
 
@@ -43,10 +41,10 @@ pub struct Sampler {
 }
 
 impl Sampler {
-    /// Collects one snapshot synchronously, then keeps refreshing it every
-    /// `interval_ms`, calling `on_update` after each change. The first snapshot
-    /// has no GPU process lists and only partial PSS; a complete one follows
-    /// shortly. Dropping stops it.
+    /// Collects one fast, non-blocking snapshot synchronously (no sleep, no `nvidia-smi`,
+    /// no SSH `/proc` walk, no PSS pass), then fills in CPU%, GPU, storage, and SSH nodes
+    /// on the background thread after a short async delta window (`FOLLOW_UP_MS`).
+    /// Dropping stops the background thread without blocking.
     pub fn start(
         interval_ms: u64,
         ssh: Arc<SshManager>,
@@ -54,34 +52,15 @@ impl Sampler {
         on_update: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
         let mut proc = ProcCollector::new();
-        let mut gpu = GpuCollector::new();
-        proc.prime();
-        if probe_ssh {
-            ssh.probe_all_async();
-        } else {
-            ssh.probe_active_async();
-        }
-        // The first snapshot feeds the first frame, so it skips the slow parts
-        // (GPU process lists, the full PSS/PEB pass); the thread fills them in next.
-        #[cfg(unix)]
-        proc.defer_initial_pss();
-        #[cfg(windows)]
-        proc.defer_initial_details();
-        let primed = Instant::now();
-        let first_gpu = gpu.sample_cards();
-        thread::sleep(PRIME_WINDOW.saturating_sub(primed.elapsed()));
-        let mut collect = move |ssh: &SshManager, (gpus, gpu_pids): GpuSample| {
-            let local = proc.sample(&gpu_pids);
-            DashboardSnapshot {
-                timestamp_ms: now_ms(),
-                interval_ms,
-                self_rss_kib: self_rss_kib(),
-                local,
-                gpus,
-                nodes: ssh.snapshot_list(),
-            }
+        let initial = DashboardSnapshot {
+            timestamp_ms: now_ms(),
+            interval_ms,
+            self_rss_kib: self_rss_kib(),
+            local: proc.sample_fast_initial(),
+            gpus: Vec::new(),
+            nodes: ssh.snapshot_list(),
         };
-        let snapshot = Arc::new(Mutex::new(collect(&ssh, first_gpu)));
+        let snapshot = Arc::new(Mutex::new(initial));
         let shared = Arc::new(Shared::default());
         let mut next_wait_ms = interval_ms.min(FOLLOW_UP_MS);
         let thread_snapshot = Arc::clone(&snapshot);
@@ -90,6 +69,8 @@ impl Sampler {
             .name("ncue-gui-poll".into())
             .stack_size(512 * 1024)
             .spawn(move || {
+                let mut gpu: Option<GpuCollector> = None;
+                let mut ssh_started = false;
                 let mut last_disc = Instant::now();
                 let mut last_active_probe = Instant::now();
                 let mut last_focused_probe = Instant::now() - Duration::from_secs(10);
@@ -122,6 +103,17 @@ impl Sampler {
                     if state.parked.load(Ordering::Relaxed) {
                         continue;
                     }
+                    if !ssh_started {
+                        ssh.refresh_discovery();
+                        if probe_ssh {
+                            ssh.probe_all_async();
+                        } else {
+                            ssh.probe_active_async();
+                        }
+                        ssh_started = true;
+                        last_disc = Instant::now();
+                        last_active_probe = Instant::now();
+                    }
                     if state.paused.load(Ordering::Relaxed) {
                         if forced {
                             thread_snapshot.lock().unwrap().nodes = ssh.snapshot_list();
@@ -143,10 +135,23 @@ impl Sampler {
                         }
                         last_focused_probe = Instant::now();
                     }
-                    let next = collect(&ssh, gpu.sample());
+                    let (gpus, gpu_pids): GpuSample =
+                        gpu.get_or_insert_with(GpuCollector::new).sample();
                     if state.stop.load(Ordering::Relaxed) {
                         break;
                     }
+                    let local = proc.sample(&gpu_pids);
+                    if state.stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let next = DashboardSnapshot {
+                        timestamp_ms: now_ms(),
+                        interval_ms,
+                        self_rss_kib: self_rss_kib(),
+                        local,
+                        gpus,
+                        nodes: ssh.snapshot_list(),
+                    };
                     *thread_snapshot.lock().unwrap() = next;
                     on_update();
                 }

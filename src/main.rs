@@ -298,7 +298,11 @@ fn main() {
         return;
     }
 
-    let ssh_mgr = Arc::new(SshManager::new(cli.ssh_config, cli.nodes));
+    let ssh_mgr = Arc::new(if matches!(cli.mode, Mode::Embed | Mode::Gui) {
+        SshManager::new_deferred(cli.ssh_config, cli.nodes)
+    } else {
+        SshManager::new(cli.ssh_config, cli.nodes)
+    });
 
     match cli.mode {
         Mode::Embed => {

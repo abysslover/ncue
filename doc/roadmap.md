@@ -10,6 +10,16 @@
 
 Node names match the `host` key that `dcue` records, so the two can be joined.
 
+## Completed (v0.0.14)
+
+1. **Fast non-blocking startup (`--embed` and native GUI)**:
+   - Deferred SSH discovery (`SshManager::new_deferred`) so `ready` emits in `< 2 ms`.
+   - Single-pass initial `/proc` / Win32 snapshot (`sample_fast_initial`) with zero
+     prime sleep, zero synchronous `nvidia-smi`, progressive per-tick PSS budgeting
+     (removing the 1 s frame-2 CPU spike), reusable `EmbedSurface` / RLE frame
+     buffers, and post-first-frame broker socket startup (`frame 1` ~24 ms on Linux,
+     well below Lico's 120 ms cold-start hint threshold).
+
 ## Completed (v0.0.13)
 
 1. **Hardware spec**: `pool` and `pick` describe each node as hardware (`os`, `arch`,

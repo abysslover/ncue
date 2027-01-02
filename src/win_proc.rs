@@ -387,6 +387,45 @@ impl ProcCollector {
         self.defer_initial_details = true;
     }
 
+    /// Collects a non-blocking initial snapshot in a single process pass while priming
+    /// CPU baselines for the follow-up sample. Skips PEB/SID lookups and volume queries
+    /// so the first frame paints immediately without blocking on a prime sleep.
+    pub fn sample_fast_initial(&mut self) -> LocalSnapshot {
+        let now = Instant::now();
+        self.prev_sys_cpu = read_sys_cpu();
+        self.prev_cores = read_core_cpu(self.num_cpus);
+        let cpu_cores_pct = vec![0.0; self.num_cpus];
+        let mem = read_meminfo();
+        let uptime_sec = unsafe { GetTickCount64() } / 1000;
+
+        let empty_gpu = HashMap::new();
+        let (mut all_procs, new_ticks, proc_total, proc_running) =
+            self.scan_processes(1.0, mem.total_kib, &empty_gpu, true);
+        self.prev_proc_ticks = new_ticks;
+        self.prev_instant = Some(now);
+
+        let command_groups = build_command_groups(&all_procs, mem.total_kib, 20);
+        let processes = select_top_processes(&mut all_procs, 180);
+
+        LocalSnapshot {
+            hostname: self.hostname.clone(),
+            kernel: self.kernel.clone(),
+            cpu_model: self.cpu_model.clone(),
+            uptime_sec,
+            load_1: 0.0,
+            load_5: 0.0,
+            load_15: 0.0,
+            cpu_total_pct: 0.0,
+            cpu_cores_pct,
+            mem,
+            proc_total,
+            proc_running,
+            command_groups,
+            processes,
+            storage: Vec::new(),
+        }
+    }
+
     pub fn prime(&mut self) {
         self.prev_sys_cpu = read_sys_cpu();
         self.prev_cores = read_core_cpu(self.num_cpus);

@@ -1989,13 +1989,30 @@ impl SshManager {
         Self::with_policy(ssh_config_override, extra_nodes, policy_path())
     }
 
+    /// Creates a manager without scanning `/proc` or SSH config on the caller thread.
+    /// Interactive frontends (`--embed`, native GUI) use this so handshake and first frame
+    /// never block on process enumeration; the sampler background thread runs discovery.
+    pub fn new_deferred(ssh_config_override: Option<PathBuf>, extra_nodes: Vec<String>) -> Self {
+        Self::with_policy_deferred(ssh_config_override, extra_nodes, policy_path())
+    }
+
     pub fn with_policy(
         ssh_config_override: Option<PathBuf>,
         extra_nodes: Vec<String>,
         policy: Option<PathBuf>,
     ) -> Self {
+        let mgr = Self::with_policy_deferred(ssh_config_override, extra_nodes, policy);
+        mgr.refresh_discovery();
+        mgr
+    }
+
+    pub fn with_policy_deferred(
+        ssh_config_override: Option<PathBuf>,
+        extra_nodes: Vec<String>,
+        policy: Option<PathBuf>,
+    ) -> Self {
         let ssh_config = resolve_ssh_config_path(ssh_config_override.as_deref());
-        let mgr = Self {
+        Self {
             policy,
             ssh_config,
             extra_nodes,
@@ -2003,9 +2020,7 @@ impl SshManager {
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             pool: Arc::new(Mutex::new(HashMap::new())),
             probe_state: Arc::new(Mutex::new(HashMap::new())),
-        };
-        mgr.refresh_discovery();
-        mgr
+        }
     }
 
     /// Read again on every call, so a change applies to running windows.
