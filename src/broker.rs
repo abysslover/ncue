@@ -144,7 +144,7 @@ fn gpu_state(g: &crate::gpu::GpuInfo) -> GpuState {
     }
 }
 
-fn remote_state(n: &RemoteNodeSnapshot, now_ms: u64) -> HostState {
+fn remote_state(n: &RemoteNodeSnapshot, now_ms: u64, blocked: bool) -> HostState {
     let age_ms = now_ms.saturating_sub(n.updated_ms);
     let available = if n.mem_available_kib > 0 {
         n.mem_available_kib
@@ -154,14 +154,16 @@ fn remote_state(n: &RemoteNodeSnapshot, now_ms: u64) -> HostState {
     HostState {
         host: n.alias.clone(),
         machine: n.hostname.clone(),
-        reachable: n.status == "online" && age_ms <= REMOTE_FRESH_MS,
+        reachable: !blocked && n.status == "online" && age_ms <= REMOTE_FRESH_MS,
         age_ms,
         // A host never probed has no known size.
         cpu_total: if n.updated_ms == 0 { 0 } else { n.cpu_count },
         cpu_busy_pct: n.cpu_pct,
         mem_avail_mib: available / 1024,
         gpus: n.gpus.iter().map(gpu_state).collect(),
-        unschedulable: if n.slurm.is_some() {
+        unschedulable: if blocked {
+            Some("on the no-connect list")
+        } else if n.slurm.is_some() {
             Some("Slurm manages it: submit jobs through Slurm")
         } else if n.jump_host.is_some() {
             Some("reached through a jump host: schedule through it")
@@ -243,12 +245,11 @@ impl Broker {
                             discovered = Instant::now();
                         }
                         let now = unix_now().1;
-                        let off_limits = broker.off_limits();
                         for n in ssh.snapshot_list() {
                             let age = now.saturating_sub(n.updated_ms);
-                            let due = (n.status == "online" && age > REMOTE_REFRESH_MS)
-                                || (n.status == "offline" && age > OFFLINE_RETRY_MS);
-                            if due && !off_limits(&n) {
+                            if (n.status == "online" && age > REMOTE_REFRESH_MS)
+                                || (n.status == "offline" && age > OFFLINE_RETRY_MS)
+                            {
                                 ssh.refresh_one(&n.alias);
                             }
                         }
@@ -262,24 +263,11 @@ impl Broker {
         self.signal.notify_all();
     }
 
-    /// Reserving a whole host also means never connecting to it, so an
-    /// unreadable policy stops all remote probing.
-    fn off_limits(&self) -> impl Fn(&RemoteNodeSnapshot) -> bool {
-        let policy = Policy::load(&self.policy_path);
-        move |n| match &policy {
-            Ok(p) => p.find(&[&n.alias], &n.hostname, None).is_some(),
-            Err(_) => true,
-        }
-    }
-
-    /// Probes every host the policy allows, without waiting.
+    /// Probes every host the policy lets it connect to, without waiting.
     pub fn warm_up(&self) {
         let Some(ssh) = &self.ssh else { return };
-        let off_limits = self.off_limits();
         for n in ssh.snapshot_list() {
-            if !off_limits(&n) {
-                ssh.refresh_one(&n.alias);
-            }
+            ssh.refresh_one(&n.alias);
         }
     }
 
@@ -289,13 +277,13 @@ impl Broker {
         if only == Some(LOCAL_HOST) {
             return;
         }
-        let off_limits = self.off_limits();
+        let blocked = ssh.blocked();
         let started = Instant::now();
         while started.elapsed() < PROBE_WAIT {
             let now = unix_now().1;
             let mut pending = false;
             for n in ssh.snapshot_list() {
-                let wanted = !off_limits(&n)
+                let wanted = !blocked.covers(&n.alias)
                     && match only {
                         Some(alias) => n.alias == alias,
                         None => n.jump_host.is_none(),
@@ -303,7 +291,9 @@ impl Broker {
                 let stale = n.status == "online"
                     && now.saturating_sub(n.updated_ms) > REMOTE_FRESH_MS;
                 if wanted && (n.updated_ms == 0 || n.status == "probing" || (fresh && stale)) {
-                    ssh.refresh_one(&n.alias);
+                    if n.status != "probing" {
+                        ssh.refresh_one(&n.alias);
+                    }
                     pending = true;
                 }
             }
@@ -319,11 +309,12 @@ impl Broker {
         let mut hosts = vec![self.local.lock().unwrap().state(LOCAL_MAX_AGE)];
         if let Some(ssh) = &self.ssh {
             let now = unix_now().1;
+            let blocked = ssh.blocked();
             let mut remote: Vec<HostState> = ssh
                 .snapshot_list()
                 .iter()
                 .filter(|n| n.alias != LOCAL_HOST)
-                .map(|n| remote_state(n, now))
+                .map(|n| remote_state(n, now, blocked.covers(&n.alias)))
                 .collect();
             remote.sort_by(|a, b| a.host.cmp(&b.host));
             hosts.extend(remote);
@@ -561,12 +552,20 @@ impl Broker {
     fn policy_set(&self, req: &Value) -> String {
         let text = |k: &str| req.get(k).and_then(Value::as_str).unwrap_or_default();
         let host = text("host");
-        let Some(reserved) = req.get("reserved").and_then(Value::as_bool) else {
-            return error_json("bad_request", "policy_set needs reserved: true or false");
-        };
         if host.is_empty() {
             return error_json("bad_request", "policy_set needs a host");
         }
+        if let Some(blocked) = req.get("blocked").and_then(Value::as_bool) {
+            return match policy::update(&self.policy_path, |p| {
+                p.set_blocked(host, blocked, text("reason"));
+            }) {
+                Ok(p) => policy_json(&p),
+                Err(e) => error_json("policy_invalid", &e),
+            };
+        }
+        let Some(reserved) = req.get("reserved").and_then(Value::as_bool) else {
+            return error_json("bad_request", "policy_set needs reserved or blocked: true or false");
+        };
         let gpu = match req.get("gpu").filter(|v| **v != Value::Null) {
             None => None,
             Some(v) => match v.as_u64().and_then(|n| u32::try_from(n).ok()) {

@@ -816,7 +816,7 @@ pub fn run_native_win_gui(
                 }
                 if last_focused_probe.elapsed() >= Duration::from_secs(3) {
                     if let Some(ref alias) = *sampler_remote.lock().unwrap() {
-                        sampler_ssh.probe_one_async(alias);
+                        sampler_ssh.probe_viewed_async(alias);
                     }
                     last_focused_probe = Instant::now();
                 }

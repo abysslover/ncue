@@ -869,7 +869,7 @@ pub mod common {
                     }
                     eff.focused_remote_changed = true;
                     eff.force_refresh = true;
-                    ssh.probe_one_async(alias);
+                    ssh.probe_viewed_async(alias);
                 }
                 HitAction::FocusJump(jump, node) => {
                     let alias = ssh.ensure_jump_node(jump, node);
@@ -881,7 +881,7 @@ pub mod common {
                     }
                     eff.focused_remote_changed = true;
                     eff.force_refresh = true;
-                    ssh.probe_one_async(&alias);
+                    ssh.probe_viewed_async(&alias);
                 }
                 HitAction::Sort(s) => {
                     self.sort = *s;
@@ -2225,6 +2225,16 @@ pub mod common {
                         ACCENT,
                         TEXT,
                         format!("Probing SSH host `{}`... (auto-refreshing)", rn.alias),
+                    )
+                } else if rn.status == "blocked" {
+                    (
+                        ACCENT_BG,
+                        ACCENT,
+                        TEXT,
+                        format!(
+                            "`{}` is on the no-connect list  |  press Re-Probe to connect once",
+                            rn.alias
+                        ),
                     )
                 } else {
                     (

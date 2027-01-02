@@ -19,8 +19,9 @@ Resource broker (answers are JSON):
   ncue release [--owner ID] [--lease LEASE_ID]
   ncue policy list
   ncue policy reserve|unreserve --host H [--gpu N] [--reason TEXT]
-                                         Reserving a whole host also stops
-                                         the broker from connecting to it
+  ncue policy block|unblock --host H [--reason TEXT]
+                                         No automatic SSH connection to H
+                                         from windows, tabs or the broker
   ncue daemon [--fg]                     Serve the cache socket (exits after 30 idle minutes)
 
 OPTIONS:
@@ -100,7 +101,8 @@ fn request_line(o: &Options) -> Result<String, String> {
         ("release", _) => "release",
         ("policy", Some("list")) => "policy_list",
         ("policy", Some("reserve" | "unreserve")) => "policy_set",
-        _ => return Err("use: ncue policy list|reserve|unreserve".to_string()),
+        ("policy", Some("block" | "unblock")) if o.gpu.is_none() => "policy_set",
+        _ => return Err("use: ncue policy list|reserve|unreserve|block|unblock".to_string()),
     };
     let owner = o.owner.clone().or_else(|| {
         std::env::var("LICO_SESSION")
@@ -133,8 +135,10 @@ fn request_line(o: &Options) -> Result<String, String> {
     if op == "pick" {
         j.field_bool("claim", o.claim);
     }
-    if op == "policy_set" {
-        j.field_bool("reserved", o.action.as_deref() == Some("reserve"));
+    match o.action.as_deref() {
+        Some(a @ ("reserve" | "unreserve")) => j.field_bool("reserved", a == "reserve"),
+        Some(a @ ("block" | "unblock")) => j.field_bool("blocked", a == "block"),
+        _ => {}
     }
     j.obj_end();
     Ok(j.finish())

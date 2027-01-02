@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::gpu::{GpuInfo, GpuPidUsage, GpuProcess};
 use crate::json::Json;
+use crate::policy::{policy_path, Policy};
 use crate::procfs::{
     build_command_groups, clean_cpu_model, compute_storage_used_pct, finalize_storage_mounts,
     is_ignored_storage_mount, resolve_real_home, CommandGroup, LocalSnapshot, MemInfo,
@@ -1889,7 +1890,57 @@ pub fn probe_ssh_host(
     snap
 }
 
+/// Aliases ncue must not connect to by itself: the policy's no-connect hosts,
+/// other aliases of their addresses, and hosts reached through one of them.
+/// An unreadable policy blocks every host.
+#[derive(Default)]
+pub struct Blocked {
+    everything: bool,
+    names: HashSet<String>,
+}
+
+impl Blocked {
+    fn new(policy: &Result<Policy, String>, configs: &[SshHostConfig]) -> Self {
+        let Ok(policy) = policy else {
+            return Self {
+                everything: true,
+                ..Self::default()
+            };
+        };
+        let mut names: HashSet<String> = policy.blocked.iter().map(|b| b.host.clone()).collect();
+        let mut known = usize::MAX;
+        while !names.is_empty() && known != names.len() {
+            known = names.len();
+            for c in configs {
+                let jumps = c.proxy_jump.as_deref().is_some_and(|p| {
+                    p.split(',')
+                        .any(|hop| names.contains(strip_user_port(hop.trim())))
+                });
+                let address = c.hostname.as_deref();
+                if names.contains(&c.alias) || address.is_some_and(|a| names.contains(a)) {
+                    names.insert(c.alias.clone());
+                    names.extend(address.map(str::to_string));
+                } else if jumps {
+                    names.insert(c.alias.clone());
+                }
+            }
+        }
+        Self {
+            everything: false,
+            names,
+        }
+    }
+
+    /// `alias` is a host or `<head>/<node>`.
+    pub fn covers(&self, alias: &str) -> bool {
+        self.everything
+            || self.names.contains(alias)
+            || alias.split('/').any(|part| self.names.contains(part))
+    }
+}
+
 pub struct SshManager {
+    policy: Option<PathBuf>,
     ssh_config: Option<PathBuf>,
     extra_nodes: Vec<String>,
     nodes: Arc<Mutex<BTreeMap<String, RemoteNodeSnapshot>>>,
@@ -1910,8 +1961,17 @@ impl Drop for SshManager {
 
 impl SshManager {
     pub fn new(ssh_config_override: Option<PathBuf>, extra_nodes: Vec<String>) -> Self {
+        Self::with_policy(ssh_config_override, extra_nodes, policy_path())
+    }
+
+    pub fn with_policy(
+        ssh_config_override: Option<PathBuf>,
+        extra_nodes: Vec<String>,
+        policy: Option<PathBuf>,
+    ) -> Self {
         let ssh_config = resolve_ssh_config_path(ssh_config_override.as_deref());
         let mgr = Self {
+            policy,
             ssh_config,
             extra_nodes,
             nodes: Arc::new(Mutex::new(BTreeMap::new())),
@@ -1921,6 +1981,39 @@ impl SshManager {
         };
         mgr.refresh_discovery();
         mgr
+    }
+
+    /// Read again on every call, so a change applies to running windows.
+    pub fn blocked(&self) -> Blocked {
+        let Some(path) = &self.policy else {
+            return Blocked::default();
+        };
+        let configs = self
+            .ssh_config
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|raw| parse_ssh_config(&raw))
+            .unwrap_or_default();
+        Blocked::new(&Policy::load(path), &configs)
+    }
+
+    /// Marks no-connect hosts without data and closes their idle sessions.
+    fn apply_blocked(&self) {
+        let blocked = self.blocked();
+        for (alias, node) in self.nodes.lock().unwrap().iter_mut() {
+            if node.status == "idle" && blocked.covers(alias) {
+                node.status = "blocked".to_string();
+            } else if node.status == "blocked" && !blocked.covers(alias) {
+                node.status = "idle".to_string();
+            }
+        }
+        let mut pool = self.pool.lock().unwrap();
+        let closing: Vec<String> = pool.keys().filter(|a| blocked.covers(a)).cloned().collect();
+        for alias in closing {
+            if let Some(session) = pool.remove(&alias) {
+                session.close();
+            }
+        }
     }
 
     pub fn refresh_discovery(&self) {
@@ -2012,6 +2105,8 @@ impl SshManager {
         for (alias, node) in map.iter_mut() {
             node.active_sessions = active_counts.get(alias).copied().unwrap_or(0);
         }
+        drop(map);
+        self.apply_blocked();
     }
 
     pub fn snapshot_list(&self) -> Vec<RemoteNodeSnapshot> {
@@ -2088,13 +2183,23 @@ impl SshManager {
         alias
     }
 
+    /// A connection the person asked for by name: no-connect does not apply.
     pub fn probe_one_async(&self, alias: &str) {
         self.probe_one_async_mode(alias, ProbeMode::Full);
     }
 
+    /// Follows the host on screen; skips no-connect hosts.
+    pub fn probe_viewed_async(&self, alias: &str) {
+        if !self.blocked().covers(alias) {
+            self.probe_one_async(alias);
+        }
+    }
+
     /// Refreshes host metrics only, without the full process list.
     pub fn refresh_one(&self, alias: &str) {
-        self.probe_one_async_mode(alias, ProbeMode::Summary);
+        if !self.blocked().covers(alias) {
+            self.probe_one_async_mode(alias, ProbeMode::Summary);
+        }
     }
 
     fn probe_one_async_mode(&self, alias: &str, mode: ProbeMode) {
@@ -2114,7 +2219,7 @@ impl SshManager {
             if !flight.insert(alias.clone()) {
                 return;
             }
-            if entry.status == "idle" {
+            if entry.status == "idle" || entry.status == "blocked" {
                 entry.status = "probing".to_string();
             }
             entry.clone()
@@ -2151,10 +2256,12 @@ impl SshManager {
     }
 
     pub fn probe_active_async(&self) {
+        let blocked = self.blocked();
         let targets: Vec<String> = {
             let map = self.nodes.lock().unwrap();
             map.values()
                 .filter(|n| n.active_sessions > 0 || n.source == "cli")
+                .filter(|n| !blocked.covers(&n.alias))
                 .map(|n| n.alias.clone())
                 .collect()
         };
@@ -2164,10 +2271,11 @@ impl SshManager {
     }
 
     pub fn probe_all_async(&self) {
+        let blocked = self.blocked();
         let targets: Vec<String> = {
             let map = self.nodes.lock().unwrap();
             map.values()
-                .filter(|n| n.jump_host.is_none())
+                .filter(|n| n.jump_host.is_none() && !blocked.covers(&n.alias))
                 .map(|n| n.alias.clone())
                 .collect()
         };
@@ -2244,12 +2352,14 @@ impl SshManager {
     }
 
     pub fn probe_blocking_targets(&self, all: bool) {
+        let blocked = self.blocked();
         let targets: Vec<String> = {
             let map = self.nodes.lock().unwrap();
             map.values()
                 .filter(|n| {
                     n.active_sessions > 0 || n.source == "cli" || (all && n.jump_host.is_none())
                 })
+                .filter(|n| !blocked.covers(&n.alias))
                 .map(|n| n.alias.clone())
                 .collect()
         };
@@ -2357,7 +2467,7 @@ fn status_rank(s: &str) -> u8 {
     match s {
         "online" => 0,
         "probing" => 1,
-        "idle" => 2,
+        "idle" | "blocked" => 2,
         _ => 3,
     }
 }

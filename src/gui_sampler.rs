@@ -116,7 +116,7 @@ impl Sampler {
                     }
                     if last_focused_probe.elapsed() >= Duration::from_secs(3) {
                         if let Some(ref alias) = *state.focused_remote.lock().unwrap() {
-                            ssh.probe_one_async(alias);
+                            ssh.probe_viewed_async(alias);
                         }
                         last_focused_probe = Instant::now();
                     }

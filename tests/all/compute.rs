@@ -281,6 +281,12 @@ mod socket {
         assert_eq!(mode(&dir.join("run")), 0o700);
 
         let pick = ["pick", "--kind", "cpu", "--cores", "1", "--claim", "--json"];
+        let block = ["policy", "block", "--host", "shared", "--reason", "ask"];
+        let (code, listed) = run(&dir, &block);
+        assert_eq!(code, 0, "{listed:?}");
+        assert_eq!(count(listed.get("policy").unwrap(), "no_connect_hosts"), 1);
+        let (_, listed) = run(&dir, &["policy", "unblock", "--host", "shared"]);
+        assert_eq!(count(listed.get("policy").unwrap(), "no_connect_hosts"), 0);
         let reserve = ["policy", "reserve", "--host", "local", "--reason", "mine"];
         assert_eq!(run(&dir, &reserve).0, 0);
         let (code, refused) = run(&dir, &pick);
@@ -465,7 +471,11 @@ fn an_unreadable_policy_stops_remote_probing() {
     let config = dir.join("ssh_config");
     fs::write(&config, "Host box\n  HostName 127.0.0.1\n  Port 1\n").unwrap();
     fs::write(dir.join("policy.json"), "broken").unwrap();
-    let ssh = Arc::new(SshManager::new(Some(config), Vec::new()));
+    let ssh = Arc::new(SshManager::with_policy(
+        Some(config),
+        Vec::new(),
+        Some(dir.join("policy.json")),
+    ));
     let broker = Broker::new(
         Some(Arc::clone(&ssh)),
         dir.join("policy.json"),
@@ -481,6 +491,53 @@ fn an_unreadable_policy_stops_remote_probing() {
         .iter()
         .skip(1)
         .all(|h| h.get("cpu_free").and_then(Value::as_u64) == Some(0)));
-    assert!(ssh.snapshot_list().iter().all(|n| n.status == "idle"));
+    assert!(ssh.snapshot_list().iter().all(|n| n.status == "blocked"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn no_connect_hosts_are_never_contacted_but_reserved_ones_are() {
+    let dir = temp_dir("noconnect");
+    let config = dir.join("ssh_config");
+    fs::write(
+        &config,
+        "Host shared shared-alias\n  HostName 127.0.0.2\n  Port 1\n\
+         Host behind\n  HostName 10.255.255.1\n  ProxyJump me@shared:22\n\
+         Host further\n  HostName 10.255.255.2\n  ProxyJump behind\n\
+         Host busy\n  HostName 127.0.0.3\n  Port 1\n",
+    )
+    .unwrap();
+    let path = dir.join("policy.json");
+    update(&path, |p| {
+        p.set_blocked("shared", true, "ask first");
+        p.set("busy", "", None, true, "video");
+    })
+    .unwrap();
+    assert_eq!(Policy::load(&path).unwrap().blocked[0].host, "shared");
+
+    let ssh = SshManager::with_policy(Some(config), Vec::new(), Some(path.clone()));
+    let blocked = ssh.blocked();
+    for alias in ["shared", "shared-alias", "behind", "further", "shared/node1", "head/shared"] {
+        assert!(blocked.covers(alias), "{alias}");
+    }
+    assert!(!blocked.covers("busy"), "a reservation is not a block");
+    for alias in ["shared", "shared-alias", "behind", "further"] {
+        ssh.refresh_one(alias);
+        ssh.probe_viewed_async(alias);
+    }
+    ssh.refresh_discovery();
+    let status = |name: &str| {
+        let nodes = ssh.snapshot_list();
+        let node = nodes.iter().find(|n| n.alias == name).expect("listed");
+        node.status.clone()
+    };
+    assert_eq!(status("shared"), "blocked");
+    assert_eq!(status("further"), "blocked");
+
+    update(&path, |p| p.set_blocked("shared", false, "")).unwrap();
+    ssh.refresh_discovery();
+    assert_eq!(status("shared"), "idle");
+    fs::write(&path, r#"{"schema":"ncue.policy/v1","no_connect_hosts":[{}]}"#).unwrap();
+    assert!(ssh.blocked().covers("busy"), "unreadable blocks everything");
     fs::remove_dir_all(dir).unwrap();
 }

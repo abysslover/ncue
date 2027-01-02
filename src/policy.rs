@@ -31,11 +31,20 @@ impl Reservation {
     }
 }
 
+/// A host ncue never connects to by itself. Reserving is about running jobs;
+/// this is about connecting at all.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Block {
+    pub host: String,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Policy {
     /// Cores of every host that are never handed out.
     pub reserve_cores: u32,
     pub reservations: Vec<Reservation>,
+    pub blocked: Vec<Block>,
 }
 
 impl Default for Policy {
@@ -43,6 +52,7 @@ impl Default for Policy {
         Self {
             reserve_cores: 1,
             reservations: Vec::new(),
+            blocked: Vec::new(),
         }
     }
 }
@@ -70,6 +80,17 @@ impl Policy {
                 host: host.to_string(),
                 machine: machine.to_string(),
                 gpu,
+                reason: reason.to_string(),
+            });
+        }
+    }
+
+    /// Adds, replaces or removes one no-connect host.
+    pub fn set_blocked(&mut self, host: &str, blocked: bool, reason: &str) {
+        self.blocked.retain(|b| b.host != host);
+        if blocked {
+            self.blocked.push(Block {
+                host: host.to_string(),
                 reason: reason.to_string(),
             });
         }
@@ -116,6 +137,18 @@ impl Policy {
                 });
             }
         }
+        if let Some(list) = doc.get("no_connect_hosts") {
+            let Value::Arr(items) = list else {
+                return Err("no_connect_hosts must be an array".to_string());
+            };
+            for item in items {
+                let text = |name: &str| item.get(name).and_then(Value::as_str).unwrap_or_default();
+                if text("host").is_empty() {
+                    return Err("no_connect_hosts entry without a host".to_string());
+                }
+                policy.set_blocked(text("host"), true, text("reason"));
+            }
+        }
         Ok(policy)
     }
 
@@ -139,6 +172,14 @@ impl Policy {
             }
             j.arr_end();
         }
+        j.field_arr_begin("no_connect_hosts");
+        for b in &self.blocked {
+            j.obj_begin();
+            j.field_str("host", &b.host);
+            j.field_str("reason", &b.reason);
+            j.obj_end();
+        }
+        j.arr_end();
         j.obj_end();
     }
 
